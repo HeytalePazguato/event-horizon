@@ -12,7 +12,7 @@ import { runSetupOpenCodeHooks, isOpenCodeHooksInstalled, removeOpenCodeHooks } 
 import { runSetupCopilotHooks, isCopilotHooksInstalled, removeCopilotHooks } from './setupCopilotHooks.js';
 import { setupCursorHooks, isCursorHooksInstalled, removeCursorHooks, registerCursorMcpServer } from './setupCursorHooks.js';
 import type { SkillInfo } from './skillScanner.js';
-import { planBoardManager, roleManager, agentProfiler, sharedKnowledge, spawnRegistry, setWebviewSelectedPlanId, getProjectGraphStore, getProjectGraphLifecycle, onProjectGraphLifecycleReady } from './eventServer.js';
+import { planBoardManager, roleManager, agentProfiler, sharedKnowledge, spawnRegistry, setWebviewSelectedPlanId, getProjectGraphStore, getProjectGraphLifecycle, onProjectGraphLifecycleReady, webviewPlanId } from './eventServer.js';
 import { getDatabase, resetBroadcastHashes } from './extension.js';
 import { GraphQueryEngine } from './projectGraph/queryEngine.js';
 import { isRecommendationAction } from '@event-horizon/core';
@@ -492,7 +492,7 @@ function wireUniverseWebview(
     // activation that ref is still null. Without this line, any entries written before the
     // webview mounts (including auto-seeded instruction files) never reach the UI.
     // Use the active plan ID so the correct plan's knowledge entries are shown.
-    const activePlanForKnowledge = planBoardManager.getPlan()?.id;
+    const activePlanForKnowledge = webviewPlanId();
     const knowledgeEntries = sharedKnowledge.getAllEntries(activePlanForKnowledge);
     void webview.postMessage({
       type: 'knowledge-update',
@@ -785,13 +785,13 @@ function wireUniverseWebview(
     } else if (msg?.type === 'knowledge-add') {
       const validUntil = typeof msg.validUntil === 'number' ? msg.validUntil : undefined;
       const tier = (msg.tier === 'L0' || msg.tier === 'L1' || msg.tier === 'L2') ? msg.tier : undefined;
-      sharedKnowledge.write(msg.key as string, msg.value as string, msg.scope as 'workspace' | 'plan', 'user', 'user', undefined, validUntil, tier);
+      sharedKnowledge.write(msg.key as string, msg.value as string, msg.scope as 'workspace' | 'plan', 'user', 'user', webviewPlanId(), validUntil, tier);
     } else if (msg?.type === 'knowledge-edit') {
       const validUntil = typeof msg.validUntil === 'number' ? msg.validUntil : undefined;
       const tier = (msg.tier === 'L0' || msg.tier === 'L1' || msg.tier === 'L2') ? msg.tier : undefined;
-      sharedKnowledge.write(msg.key as string, msg.value as string, msg.scope as 'workspace' | 'plan', 'user', 'user', undefined, validUntil, tier);
+      sharedKnowledge.write(msg.key as string, msg.value as string, msg.scope as 'workspace' | 'plan', 'user', 'user', webviewPlanId(), validUntil, tier);
     } else if (msg?.type === 'knowledge-delete') {
-      sharedKnowledge.delete(msg.key as string, msg.scope as 'workspace' | 'plan', 'user');
+      sharedKnowledge.delete(msg.key as string, msg.scope as 'workspace' | 'plan', 'user', webviewPlanId());
     } else if (msg?.type === 'search-events') {
       // Persistence-backed event search with MemPalace-style sanitization
       void (async () => {

@@ -1,18 +1,10 @@
 import * as fsp from 'fs/promises';
 import * as path from 'path';
+import { findWorktree, isInside, realProjectDir } from './projectRoot.js';
 
 export const MAX_PLAN_FILE_BYTES = 1_048_576;
 
 export type PlanPathResult = { ok: true; absPath: string } | { ok: false; error: string };
-
-const norm = (p: string): string => (process.platform === 'win32' ? p.toLowerCase() : p);
-
-function isInside(realFolder: string, realFile: string): boolean {
-  const rel = path.relative(norm(realFolder), norm(realFile));
-  // Compare whole segments: a sibling entry named `..foo` is inside, `..` / `..\x` is not.
-  const escapes = rel === '..' || rel.startsWith('..' + path.sep);
-  return rel !== '' && !escapes && !path.isAbsolute(rel);
-}
 
 async function exists(p: string): Promise<boolean> {
   try {
@@ -24,12 +16,25 @@ async function exists(p: string): Promise<boolean> {
 }
 
 /**
- * Resolve a user-supplied plan path to a real absolute path contained in one
- * of the workspace folders. Symlinks are resolved before the containment check.
+ * Resolve a user-supplied plan path to a real absolute path contained in a
+ * workspace folder, the agent's project or the agent's git worktree. Symlinks
+ * are resolved before the containment check.
  */
-export async function resolvePlanPath(input: string, workspaceFolders: string[]): Promise<PlanPathResult> {
+export async function resolvePlanPath(
+  input: string,
+  workspaceFolders: string[],
+  agent?: { cwd: string; projectRoot: string },
+  homeDir?: string,
+): Promise<PlanPathResult> {
   if (!input || !input.trim()) return { ok: false, error: 'Plan path is empty' };
-  if (!workspaceFolders || workspaceFolders.length === 0) {
+
+  // The agent states its own folders, so a filesystem root or the home folder gives no access.
+  const agentCwd = agent ? await realProjectDir(agent.cwd, homeDir) : null;
+  const agentRoot = agent ? await realProjectDir(agent.projectRoot, homeDir) : null;
+  const worktree = agentCwd ? await findWorktree(agentCwd, homeDir) : null;
+  const agentBases = [agentCwd, agentRoot].filter((f): f is string => f !== null);
+
+  if (agentBases.length === 0 && (!workspaceFolders || workspaceFolders.length === 0)) {
     return { ok: false, error: 'No workspace folders are open; cannot resolve plan path' };
   }
   if (path.extname(input).toLowerCase() !== '.md') {
@@ -40,7 +45,7 @@ export async function resolvePlanPath(input: string, workspaceFolders: string[])
   if (path.isAbsolute(input)) {
     candidates = [path.normalize(input)];
   } else {
-    candidates = workspaceFolders.map((f) => path.resolve(f, input));
+    candidates = [...agentBases, ...workspaceFolders].map((f) => path.resolve(f, input));
   }
 
   let found: string | null = null;
@@ -57,13 +62,17 @@ export async function resolvePlanPath(input: string, workspaceFolders: string[])
   }
 
   let contained = false;
-  for (const f of workspaceFolders) {
+  const agentAllowed = [agentRoot, worktree].filter((f): f is string => f !== null);
+  for (const f of [...workspaceFolders, ...agentAllowed]) {
     try {
       const realFolder = await fsp.realpath(f);
       if (isInside(realFolder, realFile)) { contained = true; break; }
     } catch { /* unreadable folder — skip */ }
   }
-  if (!contained) return { ok: false, error: 'Plan path is outside the workspace folders' };
+  if (!contained) {
+    const scope = agent ? 'the workspace folders and your project' : 'the workspace folders';
+    return { ok: false, error: `Plan path is outside ${scope}` };
+  }
 
   if (path.extname(realFile).toLowerCase() !== '.md') {
     return { ok: false, error: 'Plan file must have a .md extension (symlink target is not .md)' };

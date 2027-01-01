@@ -5,6 +5,7 @@
 
 import { describe, it, expect, beforeAll } from 'vitest';
 import { TreeSitterExtractor } from '../../projectGraph/treeSitterExtractor.js';
+import { extractRationale } from '../../projectGraph/commentExtractor.js';
 
 const FILE = '/workspace/Test.cs';
 
@@ -95,6 +96,54 @@ class OrderRepo {}
     const docstring = (cls!.properties as Record<string, unknown>).docstring as string | undefined;
     expect(docstring).toBeDefined();
     expect(docstring).toContain('Repository for orders');
+  });
+
+  const docstringOf = async (source: string, label: string) => {
+    const { nodes } = await ex.extract(FILE, source);
+    const node = nodes.find((n) => n.label === label);
+    return (node?.properties as Record<string, unknown> | undefined)?.docstring;
+  };
+
+  it('XML doc comments preceding a method attach as docstring', async () => {
+    const source = `
+class OrderRepo {
+  /// <summary>
+  /// Finds an order.
+  /// </summary>
+  public Order Find(int id) { return null; }
+}`;
+    expect(await docstringOf(source, 'Find')).toBe('/// <summary>\n/// Finds an order.\n/// </summary>');
+  });
+
+  it('XML doc comments preceding an interface attach as docstring', async () => {
+    const source = `
+/// <summary>Order storage.</summary>
+interface IOrderRepo {}
+`;
+    expect(await docstringOf(source, 'IOrderRepo')).toBe('/// <summary>Order storage.</summary>');
+  });
+
+  it('XML doc comments attach to a class with an attribute in between', async () => {
+    const source = `
+/// <summary>Cached repository.</summary>
+[Serializable]
+class CachedRepo {}
+`;
+    expect(await docstringOf(source, 'CachedRepo')).toBe('/// <summary>Cached repository.</summary>');
+  });
+
+  it('TODO and WHY lines inside XML doc comments are extracted as rationale', async () => {
+    const source = `
+/// TODO: page the results
+/// WHY: the API is slow
+class OrderRepo {}
+`;
+    const { nodes: codeNodes } = await ex.extract(FILE, source);
+    const { nodes } = await extractRationale(FILE, source, codeNodes);
+    expect(nodes.map((n) => [n.sourceLocation, n.label])).toEqual([
+      ['2-2', 'page the results'],
+      ['3-3', 'the API is slow'],
+    ]);
   });
 
   it('interface with extends produces extends edges (not implements)', async () => {

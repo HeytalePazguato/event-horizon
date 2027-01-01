@@ -30,9 +30,11 @@ import type { PlanBoard, TaskStatus } from './planBoard.js';
 import type { MergeDiff } from './planMerge.js';
 import { queryPlan, taskDetail, type PlanQueryField } from './planQuery.js';
 import { resolvePlanPath, readPlanFile } from './planPathResolver.js';
+import { isInside, resolveProjectRoot } from './projectRoot.js';
 import * as vscode from 'vscode';
 import { exec } from 'child_process';
 import { createHash } from 'crypto';
+import * as path from 'path';
 
 // ── JSON-RPC types ──────────────────────────────────────────────────────────
 
@@ -138,11 +140,11 @@ export const MCP_TOOLS: McpToolDef[] = [
   // ── Plan coordination tools ──────────────────────────────────────────────
   {
     name: 'eh_load_plan',
-    description: 'Load a plan from a markdown file. Pass file_path (relative to the workspace or absolute inside it). EH reads and watches the file; edits to the file are picked up automatically, so do not call this again after editing it. Loading a path that is already loaded merges by task ID (claims and notes are kept). Returns a compact summary (no task list); use eh_get_plan to read tasks. `content` is a legacy fallback for when no file exists.',
+    description: 'Load a plan from a markdown file. Pass file_path (relative to your own working directory, or an absolute path in your project). Your project does not have to be open in the editor. EH reads and watches the file; edits to the file are picked up automatically, so do not call this again after editing it. Loading a path that is already loaded merges by task ID (claims and notes are kept). Returns a compact summary (no task list); use eh_get_plan to read tasks. `content` is a legacy fallback for when no file exists.',
     inputSchema: {
       type: 'object',
       properties: {
-        file_path: { type: 'string', description: 'Path to the plan .md file inside the workspace (preferred)' },
+        file_path: { type: 'string', description: 'Path to the plan .md file (preferred): relative to your own working directory, or an absolute path in your project or an open workspace folder' },
         agent_id: { type: 'string', description: 'Your agent/session ID' },
         plan_id: { type: 'string', description: 'Optional: ID of an existing inline (content-loaded) plan to bind to file_path. Its state is merged and kept.' },
         content: { type: 'string', description: 'Legacy fallback: markdown content of the plan. Ignored when file_path is given. Do not paste plan content when a file exists.' },
@@ -152,12 +154,12 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'eh_get_plan',
-    description: 'Get a plan by ID, or the most recently loaded plan if no ID given. Default output is compact: each task has only id, title, status, assignee, blockedBy, plus plan-wide counts and a revision number. Filter with status / task_ids, add columns with fields, and pass since_revision with the last revision you saw to get only tasks changed since then, plus removed: [ids] for tasks deleted since then (unchanged: true when nothing changed). Use eh_get_task for one task\'s full detail.',
+    description: 'Get a plan by ID, or your own plan if no ID is given (never the plan of another project). Default output is compact: each task has only id, title, status, assignee, blockedBy, plus plan-wide counts and a revision number. Filter with status / task_ids, add columns with fields, and pass since_revision with the last revision you saw to get only tasks changed since then, plus removed: [ids] for tasks deleted since then (unchanged: true when nothing changed). Use eh_get_task for one task\'s full detail.',
     inputSchema: {
       type: 'object',
       properties: {
         agent_id: { type: 'string', description: 'Your agent/session ID' },
-        plan_id: { type: 'string', description: 'Plan ID (optional — defaults to the most recently loaded plan)' },
+        plan_id: { type: 'string', description: 'Plan ID (optional — defaults to your own plan: the one you hold a task in, orchestrate, or the latest of your project)' },
         status: { type: 'array', items: { type: 'string', enum: ['pending', 'claimed', 'in_progress', 'done', 'failed', 'blocked', 'cancelling', 'aborted'] }, description: 'Only return tasks with one of these statuses' },
         task_ids: { type: 'array', items: { type: 'string' }, description: 'Only return these task IDs' },
         since_revision: { type: 'number', description: 'Only return tasks changed after this revision. Pass the revision from your last eh_get_plan / eh_load_plan / eh_update_task response.' },
@@ -174,7 +176,7 @@ export const MCP_TOOLS: McpToolDef[] = [
       properties: {
         task_id: { type: 'string', description: 'Task ID from the plan' },
         agent_id: { type: 'string', description: 'Your agent/session ID' },
-        plan_id: { type: 'string', description: 'Plan ID (optional — defaults to the most recently loaded plan)' },
+        plan_id: { type: 'string', description: 'Plan ID (optional — defaults to your own plan: the one you hold a task in, orchestrate, or the latest of your project)' },
       },
       required: ['task_id', 'agent_id'],
     },
@@ -188,7 +190,7 @@ export const MCP_TOOLS: McpToolDef[] = [
         task_id: { type: 'string', description: 'Task ID to cancel' },
         reason: { type: 'string', description: 'Why the task is being cancelled (shown to the assignee)' },
         agent_id: { type: 'string', description: 'Your agent/session ID (must be the plan orchestrator)' },
-        plan_id: { type: 'string', description: 'Plan ID (optional — defaults to the most recently loaded plan)' },
+        plan_id: { type: 'string', description: 'Plan ID (optional — defaults to your own plan: the one you hold a task in, orchestrate, or the latest of your project)' },
       },
       required: ['task_id', 'reason', 'agent_id'],
     },
@@ -214,7 +216,7 @@ export const MCP_TOOLS: McpToolDef[] = [
         agent_id: { type: 'string', description: 'Your agent/session ID' },
         agent_name: { type: 'string', description: 'Human-readable agent name' },
         agent_type: { type: 'string', description: 'Your agent type (claude-code, opencode, copilot). Required when task_id is omitted for auto-selection.' },
-        plan_id: { type: 'string', description: 'Plan ID (optional — defaults to the most recently loaded plan)' },
+        plan_id: { type: 'string', description: 'Plan ID (optional — defaults to your own plan: the one you hold a task in, orchestrate, or the latest of your project)' },
       },
       required: ['agent_id'],
     },
@@ -231,7 +233,7 @@ export const MCP_TOOLS: McpToolDef[] = [
         agent_name: { type: 'string', description: 'Human-readable agent name' },
         status: { type: 'string', enum: ['in_progress', 'done', 'failed', 'blocked', 'aborted'], description: 'New task status' },
         note: { type: 'string', description: 'Optional note for other agents' },
-        plan_id: { type: 'string', description: 'Plan ID (optional — defaults to the most recently loaded plan)' },
+        plan_id: { type: 'string', description: 'Plan ID (optional — defaults to your own plan: the one you hold a task in, orchestrate, or the latest of your project)' },
       },
       required: ['agent_id', 'status'],
     },
@@ -363,7 +365,7 @@ export const MCP_TOOLS: McpToolDef[] = [
       properties: {
         agent_id: { type: 'string', description: 'Your agent/session ID' },
         task_id: { type: 'string', description: 'Task ID to verify (must be in done status)' },
-        plan_id: { type: 'string', description: 'Plan ID (optional, defaults to active plan)' },
+        plan_id: { type: 'string', description: 'Plan ID (optional, defaults to your own plan: the one you hold a task in, orchestrate, or the latest of your project)' },
       },
       required: ['agent_id', 'task_id'],
     },
@@ -376,7 +378,7 @@ export const MCP_TOOLS: McpToolDef[] = [
       properties: {
         agent_id: { type: 'string', description: 'Your agent/session ID' },
         task_id: { type: 'string', description: 'ID of the failed task to retry' },
-        plan_id: { type: 'string', description: 'Plan ID (optional, defaults to active plan)' },
+        plan_id: { type: 'string', description: 'Plan ID (optional, defaults to your own plan: the one you hold a task in, orchestrate, or the latest of your project)' },
       },
       required: ['agent_id', 'task_id'],
     },
@@ -390,7 +392,7 @@ export const MCP_TOOLS: McpToolDef[] = [
         agent_id: { type: 'string', description: 'The agent ID to get recommendations for' },
         agent_name: { type: 'string', description: 'Agent display name' },
         agent_type: { type: 'string', description: 'REQUIRED. Agent runtime type: claude-code, opencode, copilot, or cursor. NOT a role name like "implementer".' },
-        plan_id: { type: 'string', description: 'Plan ID (optional, defaults to active plan)' },
+        plan_id: { type: 'string', description: 'Plan ID (optional, defaults to your own plan: the one you hold a task in, orchestrate, or the latest of your project)' },
       },
       required: ['agent_id', 'agent_type'],
     },
@@ -405,8 +407,8 @@ export const MCP_TOOLS: McpToolDef[] = [
         agent_name: { type: 'string', description: 'Your display name' },
         key: { type: 'string', description: 'Knowledge key (e.g. "auth-findings", "tech-stack")' },
         value: { type: 'string', description: 'Knowledge value' },
-        scope: { type: 'string', enum: ['workspace', 'plan'], description: 'Scope: workspace (persistent) or plan (scoped to active plan). Defaults to plan.' },
-        plan_id: { type: 'string', description: 'Plan ID for plan-scoped entries (optional, defaults to active plan)' },
+        scope: { type: 'string', enum: ['workspace', 'plan'], description: 'Scope: workspace (persistent) or plan (scoped to one plan). Defaults to plan.' },
+        plan_id: { type: 'string', description: 'Plan ID for plan-scoped entries (optional, defaults to your own plan). Not needed for workspace scope.' },
         valid_until: { type: 'string', description: 'Expiration timestamp (ISO 8601 string or epoch ms). Entry will be excluded from reads after this time. Omit for no expiration.' },
         tier: { type: 'string', enum: ['L0', 'L1', 'L2'], description: 'MemPalace loading tier. L0 = critical identity (~50-100 tok), L1 = essentials (workspace default, ~500-800 tok), L2 = on-demand (plan default). Use L0 sparingly — every L0 entry costs tokens in every agent session.' },
       },
@@ -415,13 +417,13 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'eh_read_shared',
-    description: 'Read shared knowledge entries. Returns merged workspace + active plan entries. By default excludes expired entries.',
+    description: 'Read shared knowledge entries. Returns workspace entries merged with those of your own plan, or of plan_id when given. By default excludes expired entries.',
     inputSchema: {
       type: 'object',
       properties: {
         agent_id: { type: 'string', description: 'Your agent/session ID' },
         key: { type: 'string', description: 'Specific key to read (optional, omit for all entries)' },
-        plan_id: { type: 'string', description: 'Plan ID (optional, defaults to active plan)' },
+        plan_id: { type: 'string', description: 'Plan ID (optional, defaults to your own plan: the one you hold a task in, orchestrate, or the latest of your project)' },
         include_expired: { type: 'boolean', description: 'Include expired entries (default: false)' },
       },
       required: ['agent_id'],
@@ -434,7 +436,7 @@ export const MCP_TOOLS: McpToolDef[] = [
       type: 'object',
       properties: {
         agent_id: { type: 'string', description: 'Your agent/session ID' },
-        plan_id: { type: 'string', description: 'Plan ID (optional, defaults to active plan)' },
+        plan_id: { type: 'string', description: 'Plan ID (optional, defaults to your own plan: the one you hold a task in, orchestrate, or the latest of your project)' },
       },
       required: ['agent_id'],
     },
@@ -448,7 +450,7 @@ export const MCP_TOOLS: McpToolDef[] = [
         agent_id: { type: 'string', description: 'Your agent/session ID' },
         key: { type: 'string', description: 'Knowledge key to delete' },
         scope: { type: 'string', enum: ['workspace', 'plan'], description: 'Scope of the entry to delete' },
-        plan_id: { type: 'string', description: 'Plan ID for plan-scoped entries (optional)' },
+        plan_id: { type: 'string', description: 'Plan ID for plan-scoped entries (optional, defaults to your own plan). Not needed for workspace scope.' },
       },
       required: ['agent_id', 'key', 'scope'],
     },
@@ -463,7 +465,7 @@ export const MCP_TOOLS: McpToolDef[] = [
       type: 'object',
       properties: {
         agent_id: { type: 'string', description: 'Your agent/session ID' },
-        plan_id: { type: 'string', description: 'Plan ID (optional, defaults to active plan)' },
+        plan_id: { type: 'string', description: 'Plan ID (optional, defaults to your own plan: the one you hold a task in, orchestrate, or the latest of your project)' },
       },
       required: ['agent_id'],
     },
@@ -480,7 +482,7 @@ export const MCP_TOOLS: McpToolDef[] = [
         prompt: { type: 'string', description: 'REQUIRED. Detailed instruction for the agent. Must tell it what task to work on and how. Example: "You are assigned task 1.1 (Build auth module). Run /eh:work-on-plan to claim and implement it. The plan is already loaded."' },
         cwd: { type: 'string', description: 'Working directory (defaults to workspace root)' },
         model: { type: 'string', description: 'Model override (e.g. claude-sonnet-4-20250514). Optional — defaults to the CLI default.' },
-        plan_id: { type: 'string', description: 'Plan ID to associate with the spawned agent' },
+        plan_id: { type: 'string', description: 'Plan ID to associate with the spawned agent (optional, defaults to your own plan)' },
         task_id: { type: 'string', description: 'Task ID the agent should work on' },
         interactive: { type: 'boolean', description: 'When true, spawn in interactive REPL mode so the user can type follow-up prompts. Default false (batch -p mode, correct for orchestrated work).' },
       },
@@ -531,7 +533,7 @@ export const MCP_TOOLS: McpToolDef[] = [
         task_id: { type: 'string', description: 'Task ID to reassign' },
         new_agent_id: { type: 'string', description: 'New agent ID to assign' },
         new_agent_name: { type: 'string', description: 'New agent display name' },
-        plan_id: { type: 'string', description: 'Plan ID (optional, defaults to active plan)' },
+        plan_id: { type: 'string', description: 'Plan ID (optional, defaults to your own plan: the one you hold a task in, orchestrate, or the latest of your project)' },
       },
       required: ['agent_id', 'task_id', 'new_agent_id'],
     },
@@ -543,7 +545,7 @@ export const MCP_TOOLS: McpToolDef[] = [
       type: 'object',
       properties: {
         agent_id: { type: 'string', description: 'Your agent/session ID (must be orchestrator)' },
-        plan_id: { type: 'string', description: 'Plan ID (optional, defaults to active plan)' },
+        plan_id: { type: 'string', description: 'Plan ID (optional, defaults to your own plan: the one you hold a task in, orchestrate, or the latest of your project)' },
       },
       required: ['agent_id'],
     },
@@ -555,7 +557,7 @@ export const MCP_TOOLS: McpToolDef[] = [
       type: 'object',
       properties: {
         agent_id: { type: 'string', description: 'Your agent/session ID (must be orchestrator)' },
-        plan_id: { type: 'string', description: 'Plan ID (optional, defaults to active plan)' },
+        plan_id: { type: 'string', description: 'Plan ID (optional, defaults to your own plan: the one you hold a task in, orchestrate, or the latest of your project)' },
         strategy: { type: 'string', enum: ['round-robin', 'least-busy', 'capability-match', 'dependency-first'], description: 'Assignment strategy. If omitted, uses the plan\'s configured strategy (or capability-match as fallback).' },
       },
       required: ['agent_id'],
@@ -635,7 +637,7 @@ export const MCP_TOOLS: McpToolDef[] = [
       type: 'object',
       properties: {
         agent_id: { type: 'string', description: 'Your agent/session ID' },
-        plan_id: { type: 'string', description: 'Plan ID (optional, defaults to active plan)' },
+        plan_id: { type: 'string', description: 'Plan ID (optional, defaults to your own plan: the one you hold a task in, orchestrate, or the latest of your project)' },
       },
       required: ['agent_id'],
     },
@@ -947,6 +949,22 @@ export interface McpServerDeps {
   onPlanClosed?: (planId: string) => void;
 }
 
+/**
+ * Reads workspace knowledge only. Undefined would also read the store's shared
+ * bucket of entries written without a plan, which may come from any project.
+ */
+export const NO_PLAN_ID = '';
+
+/** `plan_id` of a tool call; an empty one counts as missing. */
+function planIdArg(args: Record<string, unknown>): string | undefined {
+  const id = args.plan_id;
+  return id === undefined || id === null || id === '' ? undefined : String(id);
+}
+
+function openFolders(): string[] {
+  return (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath);
+}
+
 export class McpServer {
   private deps: McpServerDeps;
   private currentRescan: Promise<void> | null = null;
@@ -1042,6 +1060,55 @@ export class McpServer {
     }
 
     return rawId; // No match — return as-is
+  }
+
+  /**
+   * The plan an agent means when it names none. Takes the agent ID as given:
+   * the guess of `resolveAgentId` may be an agent of another project.
+   */
+  async defaultPlanFor(agentId: string): Promise<PlanBoard | null> {
+    const { agentStateManager, planBoardManager } = this.deps;
+    const own = planBoardManager.getDefaultPlan(agentId, null);
+    if (own) return own;
+    const cwd = agentStateManager.getAgent(agentId)?.cwd;
+    if (cwd) {
+      const root = await resolveProjectRoot(cwd, openFolders());
+      return planBoardManager.getDefaultPlan(agentId, root);
+    }
+    // The first tool call can arrive before any hook event has reported a cwd.
+    const active = planBoardManager.getAllPlans().filter((p) => p.status === 'active');
+    return active.length === 1 ? active[0] : null;
+  }
+
+  /** The named plan, whatever its project, else the agent's default plan. */
+  private async planFor(agentId: string, planId?: string): Promise<PlanBoard | null> {
+    return planId ? this.deps.planBoardManager.getPlan(planId) : this.defaultPlanFor(agentId);
+  }
+
+  /** Error fields for a call whose plan could not be found. */
+  private noPlan(planId?: string): { error: string; plans?: Array<{ plan_id: string; name: string; project: string | null }> } {
+    if (planId) return { error: `Plan not found: ${planId}` };
+    const plans = this.deps.planBoardManager.getAllPlans()
+      .filter((p) => p.status !== 'archived')
+      .map((p) => ({ plan_id: p.id, name: p.name, project: p.projectRoot }));
+    return {
+      error: plans.length > 0
+        ? 'You have no default plan; pass the plan_id of one of the available plans.'
+        : 'No plan loaded. Use eh_load_plan first.',
+      plans,
+    };
+  }
+
+  /**
+   * True when the agent orchestrates any plan. `isOrchestrator` also promotes
+   * the caller on the only active plan; here that plan must be the caller's.
+   */
+  private mayOrchestrate(agentId: string, plan: PlanBoard | null): boolean {
+    const { planBoardManager } = this.deps;
+    if (planBoardManager.getAllOrchestratorAgentIds().has(agentId)) return true;
+    const active = planBoardManager.getAllPlans().filter((p) => p.status === 'active');
+    return plan !== null && active.length === 1 && active[0].id === plan.id
+      && planBoardManager.isOrchestrator(agentId, plan.id);
   }
 
   /**
@@ -1290,8 +1357,12 @@ export class McpServer {
         const rebindId = typeof args.plan_id === 'string' && args.plan_id ? args.plan_id : undefined;
 
         if (!rawPath && !content) {
-          throw new Error('Pass file_path (path to the plan .md inside the workspace). `content` is only a legacy fallback.');
+          throw new Error('Pass file_path (path to the plan .md inside your project). `content` is only a legacy fallback.');
         }
+
+        const folders = openFolders();
+        const agentCwd = agentStateManager.getAgent(agentId)?.cwd;
+        const agentRoot = agentCwd ? await resolveProjectRoot(agentCwd, folders) : null;
 
         let board: PlanBoard;
         let diff: MergeDiff | null = null;
@@ -1299,8 +1370,8 @@ export class McpServer {
         let absPath: string | null = null;
 
         if (rawPath) {
-          const folders = (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath);
-          const resolved = await resolvePlanPath(rawPath, folders);
+          const agent = agentCwd && agentRoot ? { cwd: agentCwd, projectRoot: agentRoot } : undefined;
+          const resolved = await resolvePlanPath(rawPath, folders, agent);
           if (!resolved.ok) {
             return { loaded: false, error: resolved.error };
           }
@@ -1312,21 +1383,26 @@ export class McpServer {
             return { loaded: false, error: `Failed to read plan file: ${err instanceof Error ? err.message : String(err)}` };
           }
 
+          // A file in another open folder belongs to that folder's project, not to the loader's.
+          const planRoot = agentRoot && isInside(agentRoot, absPath)
+            ? agentRoot
+            : await resolveProjectRoot(path.dirname(absPath), folders);
+
           const rebindTarget = rebindId ? planBoardManager.getPlan(rebindId) : null;
           if (rebindId && rebindTarget && rebindTarget.id === rebindId && rebindTarget.sourceFile === 'inline') {
-            const res = planBoardManager.rebindPlan(rebindId, markdown, absPath);
+            const res = planBoardManager.rebindPlan(rebindId, markdown, absPath, planRoot);
             if (!res.success || !res.board) return { loaded: false, error: res.error ?? 'Rebind failed' };
             board = res.board;
             diff = res.diff ?? null;
             applied = res.applied ?? true;
           } else {
-            const res = planBoardManager.loadOrMergePlan(markdown, absPath, agentId);
+            const res = planBoardManager.loadOrMergePlan(markdown, absPath, agentId, planRoot);
             board = res.board;
             diff = res.diff;
             applied = res.applied;
           }
         } else {
-          board = planBoardManager.loadPlan(content!, 'inline', agentId);
+          board = planBoardManager.loadPlan(content!, 'inline', agentId, agentRoot);
         }
 
         // Auto-assign orchestrator role to the agent that loaded the plan
@@ -1360,10 +1436,11 @@ export class McpServer {
       }
 
       case 'eh_get_plan': {
-        const planId = args.plan_id as string | undefined;
-        const plan = planBoardManager.getPlan(planId);
+        const planId = planIdArg(args);
+        const plan = await this.planFor(args.agent_id as string, planId);
         if (!plan) {
-          return { loaded: false, message: planId ? `Plan not found: ${planId}` : 'No plan loaded. Use eh_load_plan first.' };
+          const { error, ...rest } = this.noPlan(planId);
+          return { loaded: false, message: error, ...rest };
         }
         const strArray = (v: unknown): string[] | undefined =>
           Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : undefined;
@@ -1376,11 +1453,11 @@ export class McpServer {
       }
 
       case 'eh_get_task': {
-        const planId = args.plan_id as string | undefined;
+        const planId = planIdArg(args);
         const taskId = args.task_id as string;
-        const plan = planBoardManager.getPlan(planId);
+        const plan = await this.planFor(args.agent_id as string, planId);
         if (!plan) {
-          return { found: false, error: planId ? `Plan not found: ${planId}` : 'No plan loaded' };
+          return { found: false, ...this.noPlan(planId) };
         }
         const task = taskDetail(plan, taskId);
         if (!task) return { found: false, plan_id: plan.id, error: `Task not found: ${taskId}` };
@@ -1388,11 +1465,13 @@ export class McpServer {
       }
 
       case 'eh_cancel_task': {
-        const planId = args.plan_id as string | undefined;
+        const planId = planIdArg(args);
         const taskId = args.task_id as string;
         const agentId = args.agent_id as string;
         const reason = args.reason as string;
-        const result = planBoardManager.cancelTask(planId, taskId, agentId, reason);
+        const plan = await this.planFor(agentId, planId);
+        if (!plan) return { success: false, ...this.noPlan(planId) };
+        const result = planBoardManager.cancelTask(plan.id, taskId, agentId, reason);
         if (!result.success) return { success: false, error: result.error };
         return { success: true, status: result.status, assignee: result.assignee ?? null };
       }
@@ -1418,7 +1497,7 @@ export class McpServer {
         const agentId = args.agent_id as string;
         const agentName = (args.agent_name as string) ?? agentId;
         const agentType = args.agent_type as string | undefined;
-        const planId = args.plan_id as string | undefined;
+        const planId = planIdArg(args);
 
         // Opportunistically link this session UUID to a recent unlinked spawn
         // so eh_stop_agent(sessionId) can find the underlying process later.
@@ -1432,11 +1511,8 @@ export class McpServer {
           if (!agentType) {
             throw new Error('agent_type is required when task_id is omitted (for auto-selection)');
           }
-
-          const plan = planBoardManager.getPlan(planId);
-          if (!plan) {
-            return { claimed: false, error: planId ? `Plan not found: ${planId}` : 'No plan loaded' };
-          }
+          const plan = await this.planFor(agentId, planId);
+          if (!plan) return { claimed: false, ...this.noPlan(planId) };
 
           const { roleManager: rm, agentProfiler: ap } = this.deps;
           const getMetrics = this.deps.getMetrics;
@@ -1500,7 +1576,7 @@ export class McpServer {
           const best = scored[0];
           taskId = best.task.id;
 
-          const claimResult = planBoardManager.claimTask(taskId, agentId, agentName, planId);
+          const claimResult = planBoardManager.claimTask(taskId, agentId, agentName, plan.id);
           if (!claimResult.success) {
             return { claimed: false, error: claimResult.error, plan_id: claimResult.planId, task: claimResult.task ? { id: claimResult.task.id, status: claimResult.task.status, assignee: claimResult.task.assigneeName } : undefined };
           }
@@ -1516,7 +1592,9 @@ export class McpServer {
           };
         }
 
-        const result = planBoardManager.claimTask(taskId, agentId, agentName, planId);
+        const plan = await this.planFor(agentId, planId);
+        if (!plan) return { claimed: false, ...this.noPlan(planId) };
+        const result = planBoardManager.claimTask(taskId, agentId, agentName, plan.id);
         if (!result.success) {
           return { claimed: false, error: result.error, plan_id: result.planId, task: result.task ? { id: result.task.id, status: result.task.status, assignee: result.task.assigneeName } : undefined };
         }
@@ -1528,7 +1606,7 @@ export class McpServer {
         const agentName = (args.agent_name as string) ?? agentId;
         const status = args.status as string;
         const note = args.note as string | undefined;
-        const planId = args.plan_id as string | undefined;
+        const planId = planIdArg(args);
 
         const taskIds: string[] = Array.isArray(args.task_ids)
           ? args.task_ids.filter((x): x is string => typeof x === 'string' && x !== '')
@@ -1542,7 +1620,12 @@ export class McpServer {
           throw new Error(`Invalid status: ${status}. Must be one of: ${validStatuses.join(', ')}`);
         }
 
-        return planBoardManager.updateTasks(taskIds, agentId, status as TaskStatus, note, agentName, planId);
+        const plan = await this.planFor(agentId, planId);
+        if (!plan) {
+          const missing = this.noPlan(planId);
+          return { updated: [], failed: taskIds.map((id) => ({ id, error: missing.error })), revision: 0, ...missing };
+        }
+        return planBoardManager.updateTasks(taskIds, agentId, status as TaskStatus, note, agentName, plan.id);
       }
 
       case 'eh_archive_plan': {
@@ -1689,10 +1772,10 @@ export class McpServer {
 
       case 'eh_verify_task': {
         const taskId = args.task_id as string;
-        const planId = args.plan_id as string | undefined;
-        const plan = planBoardManager.getPlan(planId);
+        const planId = planIdArg(args);
+        const plan = await this.planFor(args.agent_id as string, planId);
         if (!plan) {
-          return { verified: false, error: planId ? `Plan not found: ${planId}` : 'No plan loaded' };
+          return { verified: false, ...this.noPlan(planId) };
         }
         const task = plan.tasks.find((t) => t.id === taskId);
         if (!task) {
@@ -1709,7 +1792,7 @@ export class McpServer {
         }
 
         // Execute verify command
-        const cwd = this.deps.workspaceRoot ?? process.cwd();
+        const cwd = plan.projectRoot ?? this.deps.workspaceRoot ?? process.cwd();
         try {
           const result = await new Promise<{ exitCode: number; output: string }>((resolve) => {
             exec(task.verifyCommand!, { cwd, timeout: 60_000, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
@@ -1757,8 +1840,10 @@ export class McpServer {
 
       case 'eh_retry_task': {
         const taskId = args.task_id as string;
-        const planId = args.plan_id as string | undefined;
-        const result = planBoardManager.retryTask(taskId, planId);
+        const planId = planIdArg(args);
+        const plan = await this.planFor(args.agent_id as string, planId);
+        if (!plan) return { retried: false, ...this.noPlan(planId) };
+        const result = planBoardManager.retryTask(taskId, plan.id);
         if (!result.success) {
           return { retried: false, error: result.error };
         }
@@ -1790,10 +1875,10 @@ export class McpServer {
       case 'eh_recommend_task': {
         const agentId = args.agent_id as string;
         const agentType = args.agent_type as string;
-        const planId = args.plan_id as string | undefined;
-        const plan = planBoardManager.getPlan(planId);
+        const planId = planIdArg(args);
+        const plan = await this.planFor(agentId, planId);
         if (!plan) {
-          return { recommendation: null, error: 'No plan loaded' };
+          return { recommendation: null, ...this.noPlan(planId) };
         }
 
         const { roleManager: rm, agentProfiler: ap } = this.deps;
@@ -1900,7 +1985,8 @@ export class McpServer {
         const key = args.key as string;
         const value = args.value as string;
         const scope = (args.scope as 'workspace' | 'plan') ?? 'plan';
-        const planId = args.plan_id as string | undefined;
+        const planId = planIdArg(args) ?? (scope === 'workspace' ? undefined : (await this.defaultPlanFor(agentId))?.id);
+        if (scope !== 'workspace' && !planId) return { written: false, key, scope, ...this.noPlan() };
         // Parse valid_until — accept ISO 8601 string or epoch ms
         let validUntil: number | undefined;
         if (args.valid_until) {
@@ -1917,7 +2003,7 @@ export class McpServer {
       case 'eh_read_shared': {
         const { sharedKnowledge } = this.deps;
         const key = args.key as string | undefined;
-        const planId = args.plan_id as string | undefined;
+        const planId = planIdArg(args) ?? (await this.defaultPlanFor(args.agent_id as string))?.id ?? NO_PLAN_ID;
         const includeExpired = args.include_expired === true;
         const entries = sharedKnowledge.read(key, planId, includeExpired);
         return {
@@ -1937,7 +2023,7 @@ export class McpServer {
 
       case 'eh_get_shared_summary': {
         const { sharedKnowledge } = this.deps;
-        const planId = args.plan_id as string | undefined;
+        const planId = planIdArg(args) ?? (await this.defaultPlanFor(args.agent_id as string))?.id ?? NO_PLAN_ID;
         return { summary: sharedKnowledge.getSummary(planId) };
       }
 
@@ -1946,7 +2032,8 @@ export class McpServer {
         const agentId = args.agent_id as string;
         const key = args.key as string;
         const scope = args.scope as 'workspace' | 'plan';
-        const planId = args.plan_id as string | undefined;
+        const planId = planIdArg(args) ?? (scope === 'workspace' ? undefined : (await this.defaultPlanFor(agentId))?.id);
+        if (scope !== 'workspace' && !planId) return { deleted: false, key, scope, ...this.noPlan() };
         const deleted = sharedKnowledge.delete(key, scope, agentId, planId);
         return { deleted, key, scope };
       }
@@ -1956,9 +2043,11 @@ export class McpServer {
       case 'eh_claim_orchestrator': {
         const rawAgentId = args.agent_id as string;
         const agentId = this.resolveAgentId(rawAgentId);
-        const planId = args.plan_id as string | undefined;
+        const planId = planIdArg(args);
         const connectedIds = new Set(this.deps.agentStateManager.getAllAgents().map((a) => a.id));
-        const result = planBoardManager.claimOrchestrator(agentId, planId, connectedIds);
+        const plan = await this.planFor(rawAgentId, planId);
+        if (!plan) return { claimed: false, ...this.noPlan(planId) };
+        const result = planBoardManager.claimOrchestrator(agentId, plan.id, connectedIds);
         if (!result.success) {
           return { claimed: false, error: result.error };
         }
@@ -1971,10 +2060,13 @@ export class McpServer {
 
       case 'eh_spawn_agent': {
         const agentId = this.resolveAgentId(args.agent_id as string);
-        if (!planBoardManager.isOrchestrator(agentId)) {
+        // Authority, runtime and cwd below are those of the resolved agent, so the plan is too.
+        const explicitPlanId = planIdArg(args);
+        const plan = await this.planFor(agentId, explicitPlanId);
+        if (!this.mayOrchestrate(agentId, plan)) {
+          if (!plan) return this.noPlan(explicitPlanId);
           // Include diagnostic info to help debug orchestrator mismatches
-          const activePlan = planBoardManager.getPlan();
-          const orchId = activePlan?.orchestratorAgentId ?? '(no plan loaded)';
+          const orchId = plan.orchestratorAgentId ?? '(none)';
           return { error: `Only the orchestrator can spawn agents. Your agent_id="${agentId}" but the orchestrator is "${orchId}". Use eh_claim_orchestrator first, then use the SAME agent_id in all subsequent calls.` };
         }
         const { spawnRegistry } = this.deps;
@@ -2015,16 +2107,16 @@ export class McpServer {
         if (!cwd && orchestrator?.cwd) cwd = orchestrator.cwd;
 
         const model = args.model as string | undefined;
-        const planId = args.plan_id as string | undefined;
+        // Without a default plan (all archived) the worker is spawned without one.
+        const planId = explicitPlanId ?? plan?.id;
         const taskId = args.task_id as string | undefined;
         const interactive = args.interactive === true;
 
         // Budget precheck: under hard enforcement, refuse to spawn when the
         // target plan is already over budget — before spending on a new agent.
-        const budgetPlanId = planBoardManager.getPlan(planId)?.id ?? planId;
-        if (budgetPlanId && this.deps.budgetManager?.shouldHalt(budgetPlanId)) {
-          const remaining = this.deps.budgetManager.getRemaining(budgetPlanId).remaining;
-          return { error: 'budget_exceeded', planId: budgetPlanId, remaining };
+        if (planId && this.deps.budgetManager?.shouldHalt(planId)) {
+          const remaining = this.deps.budgetManager.getRemaining(planId).remaining;
+          return { error: 'budget_exceeded', planId, remaining };
         }
 
         // Sync skills before spawning
@@ -2038,7 +2130,7 @@ export class McpServer {
 
       case 'eh_stop_agent': {
         const agentId = this.resolveAgentId(args.agent_id as string);
-        if (!planBoardManager.isOrchestrator(agentId)) {
+        if (!this.mayOrchestrate(agentId, await this.defaultPlanFor(agentId))) {
           return { error: 'Only the orchestrator can stop agents.' };
         }
         const { spawnRegistry } = this.deps;
@@ -2052,7 +2144,7 @@ export class McpServer {
 
       case 'eh_stop_all_workers': {
         const agentId = this.resolveAgentId(args.agent_id as string);
-        if (!planBoardManager.isOrchestrator(agentId)) {
+        if (!this.mayOrchestrate(agentId, await this.defaultPlanFor(agentId))) {
           return { error: 'Only the orchestrator can stop all workers.' };
         }
         const { spawnRegistry } = this.deps;
@@ -2074,17 +2166,15 @@ export class McpServer {
 
       case 'eh_reassign_task': {
         const agentId = this.resolveAgentId(args.agent_id as string);
-        if (!planBoardManager.isOrchestrator(agentId)) {
+        const planId = planIdArg(args);
+        const board = await this.planFor(args.agent_id as string, planId);
+        if (!board) return { reassigned: false, ...this.noPlan(planId) };
+        if (!this.mayOrchestrate(agentId, board)) {
           return { error: 'Only the orchestrator can reassign tasks.' };
         }
         const taskId = args.task_id as string;
         const newAgentId = args.new_agent_id as string;
         const newAgentName = (args.new_agent_name as string) ?? newAgentId;
-        const planId = args.plan_id as string | undefined;
-        const board = planBoardManager.getPlan(planId);
-        if (!board) {
-          return { reassigned: false, error: planId ? `Plan not found: ${planId}` : 'No plan loaded' };
-        }
         const task = board.tasks.find((t) => t.id === taskId);
         if (!task) {
           return { reassigned: false, error: `Task not found: ${taskId}` };
@@ -2096,7 +2186,7 @@ export class McpServer {
         task.claimedAt = null;
         board.lastUpdatedAt = Date.now();
         // Re-claim for new agent
-        const claimResult = planBoardManager.claimTask(taskId, newAgentId, newAgentName, planId);
+        const claimResult = planBoardManager.claimTask(taskId, newAgentId, newAgentName, board.id);
         if (!claimResult.success) {
           return { reassigned: false, error: claimResult.error };
         }
@@ -2108,10 +2198,11 @@ export class McpServer {
 
       case 'eh_get_team_status': {
         const agentId = args.agent_id as string;
-        if (!planBoardManager.isOrchestrator(agentId)) {
-          return { error: 'Only the orchestrator can get team status.' };
+        const planId = planIdArg(args);
+        const board = await this.planFor(agentId, planId);
+        if (!this.mayOrchestrate(agentId, board)) {
+          return board ? { error: 'Only the orchestrator can get team status.' } : this.noPlan(planId);
         }
-        const planId = args.plan_id as string | undefined;
         const agents = this.deps.agentStateManager.getAllAgents();
         const getMetrics = this.deps.getMetrics;
         // Pull context layers per agent (CIP Phase 3) so orchestrator sees who's near limit
@@ -2119,9 +2210,7 @@ export class McpServer {
 
         const agentInfos = agents.map((a) => {
           const m = getMetrics?.(a.id);
-          const currentTask = planId
-            ? planBoardManager.getPlan(planId)?.tasks.find((t) => t.assignee === a.id && (t.status === 'claimed' || t.status === 'in_progress'))
-            : null;
+          const currentTask = board?.tasks.find((t) => t.assignee === a.id && (t.status === 'claimed' || t.status === 'in_progress'));
           const ctx = contextLayers[a.id];
           return {
             id: a.id,
@@ -2139,7 +2228,6 @@ export class McpServer {
         });
 
         let planProgress = null;
-        const board = planBoardManager.getPlan(planId);
         if (board) {
           const done = board.tasks.filter((t) => t.status === 'done').length;
           planProgress = {
@@ -2151,18 +2239,16 @@ export class McpServer {
           };
         }
 
-        return { agents: agentInfos, planProgress };
+        return { agents: agentInfos, planProgress, ...(board ? {} : this.noPlan(planId)) };
       }
 
       case 'eh_auto_assign': {
         const agentId = args.agent_id as string;
-        if (!planBoardManager.isOrchestrator(agentId)) {
+        const planId = planIdArg(args);
+        const board = await this.planFor(agentId, planId);
+        if (!board) return { assigned: [], ...this.noPlan(planId) };
+        if (!this.mayOrchestrate(agentId, board)) {
           return { error: 'Only the orchestrator can auto-assign tasks.' };
-        }
-        const planId = args.plan_id as string | undefined;
-        const board = planBoardManager.getPlan(planId);
-        if (!board) {
-          return { assigned: [], error: planId ? `Plan not found: ${planId}` : 'No plan loaded' };
         }
 
         // Use plan's configured strategy, or override via param, fallback to capability-match
@@ -2302,7 +2388,7 @@ export class McpServer {
 
       case 'eh_sync_skills': {
         const agentId = args.agent_id as string;
-        if (!planBoardManager.isOrchestrator(agentId)) {
+        if (!this.mayOrchestrate(agentId, await this.defaultPlanFor(agentId))) {
           return { error: 'Only the orchestrator can sync skills.' };
         }
         const targetType = args.target_agent_type as string;
@@ -2330,7 +2416,7 @@ export class McpServer {
 
       case 'eh_create_worktree': {
         const agentId = args.agent_id as string;
-        if (!planBoardManager.isOrchestrator(agentId)) {
+        if (!this.mayOrchestrate(agentId, await this.defaultPlanFor(agentId))) {
           return { error: 'Only the orchestrator can create worktrees.' };
         }
         const { worktreeManager } = this.deps;
@@ -2349,7 +2435,7 @@ export class McpServer {
 
       case 'eh_remove_worktree': {
         const agentId = args.agent_id as string;
-        if (!planBoardManager.isOrchestrator(agentId)) {
+        if (!this.mayOrchestrate(agentId, await this.defaultPlanFor(agentId))) {
           return { error: 'Only the orchestrator can remove worktrees.' };
         }
         const { worktreeManager } = this.deps;
@@ -2368,11 +2454,11 @@ export class McpServer {
       }
 
       case 'eh_get_budget': {
-        const planId = args.plan_id as string | undefined;
+        const planId = planIdArg(args);
         const { budgetManager } = this.deps;
         if (!budgetManager) return { error: 'Budget manager not available' };
-        const board = planBoardManager.getPlan(planId);
-        if (!board) return { error: planId ? `Plan not found: ${planId}` : 'No plan loaded' };
+        const board = await this.planFor(args.agent_id as string, planId);
+        if (!board) return this.noPlan(planId);
         const summary = budgetManager.getRemaining(board.id);
         const breakdown = budgetManager.getBreakdown(board.id);
         return {

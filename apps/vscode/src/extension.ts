@@ -8,7 +8,7 @@ import * as path from 'path';
 import { EventBus, MetricsEngine, AgentStateManager } from '@event-horizon/core';
 import type { AgentEvent } from '@event-horizon/core';
 import { openUniversePanel } from './webviewProvider';
-import { startEventServer, stopEventServer, setFileLockingEnabled, setReadInterception, releaseAgentLocks, initMcpServer, fileActivityTracker, lockManager, planBoardManager, messageQueue, roleManager, agentProfiler, sharedKnowledge, spawnRegistry, sessionStore, heartbeatManager, budgetManager, traceStore, modelTierManager, tokenAnalyzer, setAuthToken, getAuthToken, setExtensionRoot, wsBroadcast, setEventSearchEngine, setMcpOnEvent, setMcpPurgeStaleAgents, setProjectGraphLifecycle, setProjectGraphScanner, setProjectGraphQueryEngine, setEventBridgeOnSharedKnowledge, setActiveBridge, webviewSelectedPlanId, _getMcpServer } from './eventServer';
+import { startEventServer, stopEventServer, setFileLockingEnabled, setReadInterception, releaseAgentLocks, initMcpServer, fileActivityTracker, lockManager, planBoardManager, messageQueue, roleManager, agentProfiler, sharedKnowledge, spawnRegistry, sessionStore, heartbeatManager, budgetManager, traceStore, modelTierManager, tokenAnalyzer, setAuthToken, getAuthToken, setExtensionRoot, wsBroadcast, setEventSearchEngine, setMcpOnEvent, setMcpPurgeStaleAgents, setProjectGraphLifecycle, setProjectGraphScanner, setProjectGraphQueryEngine, setEventBridgeOnSharedKnowledge, setActiveBridge, webviewPlanId, _getMcpServer } from './eventServer';
 import { EventSearchEngine } from './eventSearch';
 import { notifyOrchestratorsOfFailure } from './orchestratorNotifier';
 import { Watchdog } from './watchdog';
@@ -646,16 +646,10 @@ export function activate(context: vscode.ExtensionContext): void {
     }
   }
 
-  /** Get the effective plan ID for knowledge queries — selected plan, active plan, or null. */
-  function getEffectivePlanId(): string | undefined {
-    if (webviewSelectedPlanId) return webviewSelectedPlanId;
-    return planBoardManager.getPlan()?.id ?? undefined;
-  }
-
   /** Broadcast current knowledge to the webview using the effective plan ID. */
   function broadcastKnowledge(): void {
     if (!webviewRef.current) return;
-    const entries = sharedKnowledge.getAllEntries(getEffectivePlanId());
+    const entries = sharedKnowledge.getAllEntries(webviewPlanId());
     webviewRef.current.postMessage({ type: 'knowledge-update', workspace: entries.workspace, plan: entries.plan });
   }
 

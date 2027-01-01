@@ -4,6 +4,16 @@ All notable changes to the Event Horizon VS Code extension will be documented in
 
 ## [Unreleased]
 
+### Changed
+- **Tools without `plan_id` use the agent's own plan.** That is the plan where it holds a task, then one it orchestrates, then the latest of its project. If there is none, the tool returns an error that lists the available plans. Before, it used the most recently loaded plan, even one of another project.
+- **`eh_verify_task` runs in the plan's project folder**, not in the first folder of the window.
+
+### Fixed
+- **Plans of other projects could not be loaded.** `eh_load_plan` refused a plan with "Plan path is outside the workspace folders" when the agent's project was open in a different window from the one running the server. It now also accepts files in the agent's own project, including git worktrees.
+- **Plans loaded from `content` replaced each other.** Each one now gets its own ID, based on its title.
+- **Plan notes added in the Knowledge tab were not saved to the plan.** They are now saved to the plan the tab shows.
+- **An agent could become orchestrator of another project's plan** when that was the only active plan.
+
 ## [3.4.0] — 2026-11-17
 
 ### Added

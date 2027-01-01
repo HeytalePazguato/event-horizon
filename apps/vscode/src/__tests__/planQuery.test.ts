@@ -40,6 +40,7 @@ function makeBoard(n = 100): PlanBoard {
     id: 'plan-x',
     name: 'Plan X',
     sourceFile: 'docs/plan.md',
+    projectRoot: null,
     status: 'active',
     tasks: Array.from({ length: n }, (_, i) => makeTask(i + 1)),
     createdAt: 0,
