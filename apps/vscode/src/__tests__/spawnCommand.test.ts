@@ -12,6 +12,9 @@ import { launch, launchInTerminal, readCmdLauncher, resolveCommand, type Resolve
 import { ClaudeCodeSpawner, CursorSpawner, OpenCodeSpawner, SpawnRegistry, type SpawnBackend, type SpawnOpts } from '../spawnRegistry.js';
 import { WorktreeManager } from '../worktreeManager.js';
 
+// These tests start real programs, which takes seconds on a busy computer.
+vi.setConfig({ testTimeout: 60_000 });
+
 // The real one would write into the user's Cursor settings.
 vi.mock('../setupCursorHooks.js', () => ({
   isCursorHooksInstalled: async () => true,
@@ -259,7 +262,9 @@ describe('resolveCommand', () => {
     installCli('tool');
     expect(path.dirname(resolveCommand('tool')!.fullPath)).toBe(bin);
     expect(resolveCommand('tool', bin)).toBeNull();
-    vi.stubEnv('PATH', ['', '.', path.relative(process.cwd(), bin)].join(path.delimiter));
+    // There is no relative path to another drive of Windows.
+    const relative = path.relative(process.cwd(), bin);
+    vi.stubEnv('PATH', ['', '.', ...(path.isAbsolute(relative) ? [] : [relative])].join(path.delimiter));
     expect(resolveCommand('tool')).toBeNull();
   });
 
