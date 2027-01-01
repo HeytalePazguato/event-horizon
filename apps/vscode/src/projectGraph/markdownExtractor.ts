@@ -1,5 +1,6 @@
 import * as crypto from 'crypto';
 import * as path from 'path';
+import { moduleId } from './graphPaths.js';
 import type { GraphNode, GraphEdge } from './index.js';
 
 const SOURCE_EXTENSIONS = new Set([
@@ -22,9 +23,9 @@ export function extractMarkdown(
   const edges: GraphEdge[] = [];
   const emittedEdgeIds = new Set<string>();
 
-  const moduleId = `module:${filePath}`;
+  const ownId = moduleId(filePath);
   nodes.push({
-    id: moduleId,
+    id: ownId,
     label: path.basename(filePath),
     type: 'module',
     sourceFile: filePath,
@@ -60,7 +61,7 @@ export function extractMarkdown(
 
   const lines = source.split('\n');
 
-  for (const line of lines) {
+  for (const [index, line] of lines.entries()) {
     const headingMatch = line.match(/^(#{1,6})\s+(.*)/);
     if (headingMatch) {
       const level = headingMatch[1].length;
@@ -77,6 +78,7 @@ export function extractMarkdown(
         label: text,
         type: 'doc_section',
         sourceFile: filePath,
+        sourceLocation: String(index + 1),
         properties: { level, slug },
         tag: 'INFERRED',
         confidence: 0.9,
@@ -100,7 +102,7 @@ export function extractMarkdown(
       continue;
     }
 
-    const contextId = currentSection ? currentSection.id : moduleId;
+    const contextId = currentSection ? currentSection.id : ownId;
 
     // Inline backtick identifiers
     const backtickRe = /`([A-Za-z_$][A-Za-z0-9_$]*)`/g;
@@ -127,7 +129,7 @@ export function extractMarkdown(
       const rel = path.relative(repoRoot, absTarget);
       if (rel.startsWith('..')) continue;
 
-      emitEdge(contextId, `module:${absTarget}`, 0.7);
+      emitEdge(contextId, moduleId(absTarget), 0.7);
     }
   }
 

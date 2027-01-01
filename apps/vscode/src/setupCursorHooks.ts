@@ -9,6 +9,7 @@ import * as fsp from 'fs/promises';
 import * as path from 'path';
 import * as os from 'os';
 import { getAuthToken } from './eventServer.js';
+import { WORKER_HEADER } from './mcpOAuth.js';
 import { EH_PORT, assertPortNotBusy, pointsAtEh } from './port.js';
 import { hookScriptsCurrent, reportCommand, runsHookScript, writeHookScripts } from './hookScripts.js';
 
@@ -174,6 +175,10 @@ export async function setupCursorHooks(): Promise<void> {
 /**
  * Register Event Horizon as an MCP server in ~/.cursor/mcp.json.
  * Reads existing config, merges our entry without overwriting other servers.
+ *
+ * The header lets workers in without a sign-in: the variable exists only in
+ * their environment. Cursor's editor sends its name instead of a value, which
+ * the server ignores, and signs in.
  */
 export async function registerCursorMcpServer(): Promise<void> {
   const mcpJsonPath = path.join(os.homedir(), '.cursor', 'mcp.json');
@@ -186,12 +191,15 @@ export async function registerCursorMcpServer(): Promise<void> {
   try {
     const raw = await fsp.readFile(mcpJsonPath, 'utf8');
     config = JSON.parse(raw);
-  } catch {
-    // File doesn't exist or is invalid — start fresh
+  } catch (err) {
+    // A file with an error still has the user's other servers in it.
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
   }
 
   const servers = (config.mcpServers ?? {}) as Record<string, unknown>;
-  servers['event-horizon'] = { url: mcpUrl };
+  const entry = { url: mcpUrl, headers: { [WORKER_HEADER]: '${env:EH_WORKER_KEY}' } };
+  if (JSON.stringify(servers['event-horizon']) === JSON.stringify(entry)) return;
+  servers['event-horizon'] = entry;
   config.mcpServers = servers;
 
   const dir = path.dirname(mcpJsonPath);

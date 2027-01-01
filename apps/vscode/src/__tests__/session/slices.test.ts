@@ -21,6 +21,7 @@ import { SpawnRegistry, type SpawnedAgentInfo } from '../../spawnRegistry';
 import { TokenAnalyzer } from '../../tokenAnalyzer';
 import { TraceStore } from '../../traceStore';
 import { WorktreeManager } from '../../worktreeManager';
+import { NO_MCP_CLIENTS } from '../../mcpClients';
 import { NO_VERIFY_APPROVALS } from '../../verifyApprovals';
 
 const overJson = <T>(data: T): T => JSON.parse(JSON.stringify(data)) as T;
@@ -47,6 +48,7 @@ function createManagers(): SharedManagers {
     fileActivity: new FileActivityTracker(),
     hostMemory: new HostMemory(),
     verifyApprovals: new StateHolder(NO_VERIFY_APPROVALS),
+    mcpClients: new StateHolder(NO_MCP_CLIENTS),
     medals: new StateHolder({ unlockedAchievements: [], achievementTiers: {}, achievementCounts: {} }),
     singularity: new StateHolder<Record<string, unknown> | null>(null),
     signingToken: new StateHolder<string | null>(null),
@@ -89,6 +91,7 @@ const CHANGES: { [K in keyof SharedManagers]: (manager: SharedManagers[K]) => un
   fileActivity: (m) => m.record({ filePath: 'a.ts', agentId: 'a1', agentName: 'One', action: 'edit', timestamp: 1000 }),
   hostMemory: (m) => m.transcripts.set('a1', { path: '/t.jsonl', bytes: 5 }),
   verifyApprovals: (m) => m.set({ always: [{ project: '/p', command: 'pnpm test' }], next: [] }),
+  mcpClients: (m) => m.set({ programs: [{ id: 'p', kind: 'login', name: 'X', since: 1, lastUsed: null }], refused: [], allowed: [], ask: false }),
   medals: (m) => m.set({ unlockedAchievements: ['first'], achievementTiers: { first: 1 }, achievementCounts: { first: 3 } }),
   singularity: (m) => m.set({ planetsSwallowed: 2 }),
   signingToken: (m) => m.set('secret-token'),

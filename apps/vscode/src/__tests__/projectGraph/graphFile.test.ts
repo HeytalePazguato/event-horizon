@@ -6,6 +6,7 @@ import * as os from 'os';
 import * as path from 'path';
 import initSqlJs, { type Database, type SqlJsStatic } from 'sql.js';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { staleNote } from '../../projectGraph/freshness.js';
 import { ProjectGraphLifecycle } from '../../projectGraph/lifecycle.js';
 import { ProjectGraphDB } from '../../projectGraph/projectGraphDb.js';
 import { runLimited } from '../limitedProcess.js';
@@ -187,6 +188,11 @@ describe('a graph file of an earlier version', () => {
     const store = await lifecycle.attachIfExists(ws);
     expect(store?.getStats()).toEqual({ nodeCount: 1, edgeCount: 0, fileCount: 0 });
     expect(store?.searchNodes('a')).toHaveLength(1);
+    expect(store && staleNote(store, new Set(), [])).toMatch(/older version.*eh:optimize-context/);
+    const built = await lifecycle.build(ws, async (fresh) => staleNote(fresh, new Set(), []) ?? 'current');
+    expect(built).toBe('current');
+    lifecycle.closeAll();
+    expect((await lifecycle.attachIfExists(ws))?.isCurrent).toBe(true);
     lifecycle.closeAll();
   });
 

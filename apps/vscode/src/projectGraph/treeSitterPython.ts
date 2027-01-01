@@ -14,6 +14,7 @@
 import type { Node as TSNode } from 'web-tree-sitter';
 import type { GraphNode } from './index.js';
 import type { ExtractionContext } from './treeSitterExtractor.js';
+import { UNKNOWN, chainOfSource } from './typeChain.js';
 
 const RATIONALE_MARKERS = /^\s*#\s*(TODO|FIXME|WHY|HACK|XXX)[:\s]/i;
 
@@ -42,17 +43,7 @@ function walkPyNode(
       if (fn) {
         ctx.pushNode(fn);
         if (classScope) {
-          ctx.pushEdge({
-            id: `member_of:${fn.id}:${classScope.id}`,
-            sourceId: fn.id,
-            targetId: classScope.id,
-            relationType: 'member_of',
-            tag: 'EXTRACTED',
-            confidence: 1.0,
-            sourceFile: ctx.filePath,
-            sourceLocation: fn.sourceLocation,
-            createdAt: ctx.now,
-          });
+          ctx.addMember(fn, classScope);
         }
         ranges.push({
           startLine: node.startPosition.row + 1,
@@ -60,7 +51,7 @@ function walkPyNode(
           node: fn,
         });
         const body = node.childForFieldName('body');
-        if (body) walkPyNode(body, ctx, fn, classScope, ranges);
+        if (body) walkPyFunction(node, body, ctx, fn, classScope, ranges);
       }
       return;
     }
@@ -92,17 +83,7 @@ function walkPyNode(
         if (fn) {
           ctx.pushNode(fn);
           if (classScope) {
-            ctx.pushEdge({
-              id: `member_of:${fn.id}:${classScope.id}`,
-              sourceId: fn.id,
-              targetId: classScope.id,
-              relationType: 'member_of',
-              tag: 'EXTRACTED',
-              confidence: 1.0,
-              sourceFile: ctx.filePath,
-              sourceLocation: fn.sourceLocation,
-              createdAt: ctx.now,
-            });
+            ctx.addMember(fn, classScope);
           }
           ranges.push({
             startLine: node.startPosition.row + 1,
@@ -110,7 +91,7 @@ function walkPyNode(
             node: fn,
           });
           const body = innerFn.childForFieldName('body');
-          if (body) walkPyNode(body, ctx, fn, classScope, ranges);
+          if (body) walkPyFunction(innerFn, body, ctx, fn, classScope, ranges);
         }
         return;
       }
@@ -146,40 +127,49 @@ function walkPyNode(
       return;
     }
     case 'assignment': {
-      // Phase 12 Tier 2: `x: Foo = ...` → record { x: Foo } so calls
-      // like `x.method()` later in the same file can upgrade to
-      // `Foo.method`. Untyped assignments fall through and Tier 1
-      // (bare receiver name) handles them.
+      // `x: Foo = ...`, `x = Foo()` and the same for `self.x` tell a type.
       const left = node.childForFieldName('left');
-      const typeAnno = node.childForFieldName('type');
-      if (left && left.type === 'identifier' && typeAnno) {
-        const t = pyTypeName(typeAnno);
-        if (t) ctx.localTypes.set(left.text, t);
-      }
-      break;
-    }
-    case 'typed_parameter': {
-      // `def f(p: Foo):` — same idea applied to parameters.
-      const ident = firstChildOfType(node, 'identifier');
-      const typeAnno = node.childForFieldName('type');
-      if (ident && typeAnno) {
-        const t = pyTypeName(typeAnno);
-        if (t) ctx.localTypes.set(ident.text, t);
-      }
-      break;
-    }
-    case 'typed_default_parameter': {
-      const ident = firstChildOfType(node, 'identifier');
-      const typeAnno = node.childForFieldName('type');
-      if (ident && typeAnno) {
-        const t = pyTypeName(typeAnno);
-        if (t) ctx.localTypes.set(ident.text, t);
+      const type = pyTypeName(node.childForFieldName('type')) ?? pyChain(node.childForFieldName('right'), ctx);
+      if (left?.type === 'identifier' && scope === classScope) {
+        ctx.setField(classScope, left.text, type);
+      } else if (left?.type === 'identifier') {
+        // A name of the module keeps what it means for the other functions.
+        if (scope !== ctx.moduleNode || type !== UNKNOWN) ctx.localTypes.set(left.text, type);
+      } else if (left?.type === 'attribute' && classScope && left.childForFieldName('object')?.text === 'self') {
+        ctx.setField(classScope, left.childForFieldName('attribute')?.text ?? '', type);
       }
       break;
     }
   }
 
   for (const c of node.namedChildren) if (c) walkPyNode(c, ctx, scope, classScope, ranges);
+}
+
+/** The parameters and variables of a function are not known outside of it. */
+function walkPyFunction(
+  node: TSNode,
+  body: TSNode,
+  ctx: ExtractionContext,
+  fn: GraphNode,
+  classScope: GraphNode | null,
+  ranges: ScopeRange[],
+): void {
+  const returns = pyTypeName(node.childForFieldName('return_type'));
+  if (returns) fn.properties.returns = returns;
+  ctx.localTypes.inBlock(() => {
+    for (const param of node.childForFieldName('parameters')?.namedChildren ?? []) {
+      const name = param?.type === 'identifier' ? param : param && firstChildOfType(param, 'identifier');
+      if (!name || name.text === 'self' || name.text === 'cls') continue;
+      ctx.localTypes.set(name.text, pyTypeName(param?.childForFieldName('type') ?? null) ?? UNKNOWN);
+    }
+    walkPyNode(body, ctx, fn, classScope, ranges);
+  });
+}
+
+/** What a value is, as a text of `typeChain`. */
+function pyChain(value: TSNode | null, ctx: ExtractionContext): string {
+  if (value?.type !== 'call' && value?.type !== 'identifier' && value?.type !== 'attribute') return UNKNOWN;
+  return chainOfSource(value.text, (name) => ctx.localTypes.get(name));
 }
 
 /**
@@ -309,155 +299,46 @@ function processPyClassHeritage(decl: TSNode, ctx: ExtractionContext, owner: Gra
     if (!c) continue;
     const name = pyAttributeName(c);
     if (!name) continue;
-    const refId = `py:class_ref:${name}`;
-    ctx.ensureRef(refId, name, 'class');
-    ctx.pushEdge({
-      id: `extends:${owner.id}:${name}`,
-      sourceId: owner.id,
-      targetId: refId,
-      relationType: 'extends',
-      tag: 'EXTRACTED',
-      confidence: 1.0,
-      sourceFile: ctx.filePath,
-      sourceLocation: owner.sourceLocation,
-      createdAt: ctx.now,
-    });
+    ctx.addHeritage(owner, name, 'extends', 'class_ref');
   }
 }
 
 function processPyImport(node: TSNode, ctx: ExtractionContext, isFromImport: boolean): void {
-  const startLine = node.startPosition.row + 1;
-  const fromModule = isFromImport ? node.childForFieldName('module_name')?.text : undefined;
-  // Each imported name produces its own edge so downstream queries can see
-  // exactly which symbols were brought in.
+  const fromNode = isFromImport ? node.childForFieldName('module_name') : null;
+  const from = fromNode?.text.replace(/\s+/g, '');
+  const imports = (ctx.names.imports ??= {});
   for (const c of node.namedChildren) {
-    if (!c) continue;
-    if (c.type === 'aliased_import') {
-      const inner = c.firstNamedChild;
-      if (inner && (inner.type === 'dotted_name' || inner.type === 'identifier')) {
-        emitPyImport(ctx, ctx.moduleNode, inner.text, fromModule, startLine);
-      }
+    // import_from_statement also has the from-module as a child; skip it.
+    if (!c || c.id === fromNode?.id) continue;
+    if (c.type === 'wildcard_import' && from) {
+      ctx.addImport(joinPyModule(from, '*'), node);
+      (ctx.names.exportsAllOf ??= []).push(from);
       continue;
     }
-    if (c.type === 'dotted_name' || c.type === 'identifier') {
-      // import_from_statement also has the from-module as a child; skip it.
-      if (isFromImport && c === node.childForFieldName('module_name')) continue;
-      emitPyImport(ctx, ctx.moduleNode, c.text, fromModule, startLine);
-    }
-    if (c.type === 'wildcard_import' && fromModule) {
-      emitPyImport(ctx, ctx.moduleNode, '*', fromModule, startLine);
-    }
+    const name = (c.type === 'aliased_import' ? c.childForFieldName('name') : c)?.text;
+    if (!name || (c.type !== 'aliased_import' && c.type !== 'dotted_name')) continue;
+    const alias = c.childForFieldName('alias')?.text;
+    // One edge per imported name, so that queries can see which ones were brought in.
+    ctx.addImport(from ? joinPyModule(from, name) : name, node);
+    if (from) imports[alias ?? name] = `${from}#${name}`;
+    // `import a.b` declares `a`, which is the package.
+    else if (alias || !name.includes('.')) imports[alias ?? name] = `${name}#*`;
   }
 }
 
-function emitPyImport(
-  ctx: ExtractionContext,
-  source: GraphNode,
-  name: string,
-  fromModule: string | undefined,
-  startLine: number,
-): void {
-  const fullPath = fromModule ? `${fromModule}.${name}` : name;
-  const refId = `module_ref:${fullPath}`;
-  ctx.ensureRef(refId, fullPath, 'module', { sourceFile: fullPath });
-  const properties = fromModule ? { from: fromModule, name } : { name };
-  void properties; // currently not stored in the edge; kept for future expansion
-  ctx.pushEdge({
-    id: `import:${source.id}:${startLine}:${fullPath}`,
-    sourceId: source.id,
-    targetId: refId,
-    relationType: 'imports',
-    tag: 'EXTRACTED',
-    confidence: 1.0,
-    sourceFile: ctx.filePath,
-    sourceLocation: String(startLine),
-    createdAt: ctx.now,
-  });
-}
+const joinPyModule = (module: string, name: string): string => `${module}${module.endsWith('.') ? '' : '.'}${name}`;
 
 function processPyCall(node: TSNode, ctx: ExtractionContext, scope: GraphNode): void {
   const fn = node.childForFieldName('function');
-  if (!fn) return;
-  const callee = pyQualifiedCallee(fn);
-  if (!callee) return;
-  let { qualified, receiver } = callee;
-  const { bare } = callee;
-  // Phase 12 Tier 2: instance-call upgrade. Same rule as TS — if the
-  // receiver is a plain identifier with a known declared type, swap
-  // it for the type name.
-  if (
-    receiver
-    && receiver !== 'self'
-    && receiver !== 'cls'
-    && !receiver.includes('.')
-  ) {
-    const declaredType = ctx.localTypes.get(receiver);
-    if (declaredType) {
-      receiver = declaredType;
-      qualified = `${declaredType}.${bare}`;
-    }
+  if (fn?.type === 'identifier') {
+    const local = ctx.localTypes.get(fn.text);
+    if (local === undefined) ctx.addCall(scope, fn.text, node);
+    else if (local !== UNKNOWN) ctx.addCall(scope, local, node);
+  } else if (fn?.type === 'attribute') {
+    const method = fn.childForFieldName('attribute')?.text;
+    const owner = fn.childForFieldName('object');
+    if (method && owner) ctx.addMethodCall(scope, chainOfSource(owner.text, (name) => ctx.localTypes.get(name)), method, node);
   }
-  const startLine = node.startPosition.row + 1;
-  const startCol = node.startPosition.column;
-  const refId = `py:func_ref:${qualified}`;
-  const ref = ctx.ensureRef(refId, bare, 'function');
-  if (receiver) {
-    ref.properties = { ...ref.properties, receiver };
-  } else {
-    ref.properties = { ...ref.properties, callerFile: ctx.filePath };
-  }
-  ctx.pushEdge({
-    id: `call:${scope.id}:${startLine}:${startCol}:${qualified}`,
-    sourceId: scope.id,
-    targetId: refId,
-    relationType: 'calls',
-    tag: 'EXTRACTED',
-    confidence: 1.0,
-    sourceFile: ctx.filePath,
-    sourceLocation: String(startLine),
-    createdAt: ctx.now,
-  });
-}
-
-interface PyQualifiedCallee {
-  qualified: string;
-  receiver?: string;
-  bare: string;
-}
-
-/**
- * Phase 12 Tier 1: like the TS extractor's extractQualifiedCallee but for
- * Python's `attribute` / `identifier` / `subscript` callee shapes. Handles
- * `obj.method`, `Cls.method`, `self.method`, and bare `fn()`.
- */
-function pyQualifiedCallee(node: TSNode | null): PyQualifiedCallee | null {
-  if (!node) return null;
-  if (node.type === 'identifier') {
-    return { qualified: node.text, bare: node.text };
-  }
-  if (node.type === 'attribute') {
-    const objField = node.childForFieldName('object');
-    const attr = node.childForFieldName('attribute');
-    if (!attr) return null;
-    const bare = attr.text;
-    const receiver = objField ? objField.text : undefined;
-    return {
-      qualified: receiver ? `${receiver}.${bare}` : bare,
-      receiver,
-      bare,
-    };
-  }
-  if (node.type === 'call') {
-    const fn = node.childForFieldName('function');
-    if (fn) return pyQualifiedCallee(fn);
-  }
-  if (node.type === 'subscript') {
-    const value = node.childForFieldName('value');
-    if (value) return pyQualifiedCallee(value);
-  }
-  const first = node.firstNamedChild;
-  if (first) return pyQualifiedCallee(first);
-  return null;
 }
 
 function extractPyParams(paramsNode: TSNode | null): string[] {

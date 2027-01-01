@@ -3,7 +3,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { McpServer, FileActivityTracker, type McpServerDeps } from '../mcpServer.js';
+import { McpServer, FileActivityTracker, MCP_TOOLS, type McpServerDeps } from '../mcpServer.js';
 import { LockManager } from '../lockManager.js';
 import { AgentStateManager } from '@event-horizon/core';
 import { PlanBoardManager, type PlanBoard } from '../planBoard.js';
@@ -386,10 +386,7 @@ describe('eh_query_graph', () => {
   it('search op returns matching nodes', async () => {
     const res = await graphCall({ op: 'search', query: 'parseToken' });
     const content = (res.result as { content: Array<{ text: string }> }).content[0];
-    const nodes = JSON.parse(content.text);
-    expect(Array.isArray(nodes)).toBe(true);
-    expect(nodes.length).toBeGreaterThan(0);
-    expect(nodes[0].label).toBe('parseToken');
+    expect(JSON.parse(content.text).found).toEqual({ '/src/auth.ts': ['parseToken'] });
   });
 
   it('search op returns error when query missing', async () => {
@@ -406,29 +403,24 @@ describe('eh_query_graph', () => {
     expect(parsed.error).toContain('node_id is required');
   });
 
-  it('callers op returns empty array for leaf node', async () => {
+  it('callers op returns no rows for leaf node', async () => {
     const res = await graphCall({ op: 'callers', node_id: 'fn:parseToken' });
     const content = (res.result as { content: Array<{ text: string }> }).content[0];
-    const nodes = JSON.parse(content.text);
-    expect(Array.isArray(nodes)).toBe(true);
-    expect(nodes).toHaveLength(0);
+    expect(JSON.parse(content.text)).toMatchObject({ of: 'parseToken /src/auth.ts', callers: {} });
   });
 
   it('explain op returns full node detail', async () => {
     const res = await graphCall({ op: 'explain', node_id: 'fn:parseToken' });
     const content = (res.result as { content: Array<{ text: string }> }).content[0];
     const result = JSON.parse(content.text);
-    expect(result.node).not.toBeNull();
-    expect(result.node.label).toBe('parseToken');
-    expect(Array.isArray(result.in)).toBe(true);
-    expect(Array.isArray(result.out)).toBe(true);
+    expect(result.node).toBe('parseToken /src/auth.ts');
+    expect(result).not.toHaveProperty('stale');
   });
 
-  it('explain op returns null for unknown node', async () => {
+  it('explain op says that a node is unknown', async () => {
     const res = await graphCall({ op: 'explain', node_id: 'fn:nonexistent' });
     const content = (res.result as { content: Array<{ text: string }> }).content[0];
-    const result = JSON.parse(content.text);
-    expect(result).toBeNull();
+    expect(JSON.parse(content.text).error).toContain('Not in the graph: fn:nonexistent');
   });
 
   it('path op returns error when source_id missing', async () => {
@@ -445,12 +437,10 @@ describe('eh_query_graph', () => {
     expect(parsed.error).toContain('file_path is required');
   });
 
-  it('recent_activity op returns empty result for unknown file', async () => {
+  it('recent_activity op says that a file is unknown', async () => {
     const res = await graphCall({ op: 'recent_activity', file_path: '/src/auth.ts' });
     const content = (res.result as { content: Array<{ text: string }> }).content[0];
-    const result = JSON.parse(content.text);
-    expect(Array.isArray(result.agents)).toBe(true);
-    expect(Array.isArray(result.activities)).toBe(true);
+    expect(JSON.parse(content.text).error).toContain('Not in the graph: /src/auth.ts');
   });
 });
 
@@ -1369,5 +1359,17 @@ describe('plan tools with two projects', () => {
     expect((await t('eh_verify_task', { agent_id: 'agent-b', task_id: '1.2' })).error).toContain('cannot ask');
     (server as unknown as { deps: McpServerDeps }).deps.permitVerify = async () => ({ allowed: true });
     expect((await t('eh_verify_task', { agent_id: 'agent-b', task_id: '1.2' })).verified).toBe(true);
+  });
+});
+
+describe('tool definitions', () => {
+  it('keep the descriptions that many tools repeat short', () => {
+    const count = new Map<string, number>();
+    for (const { inputSchema } of MCP_TOOLS) {
+      for (const { description } of Object.values(inputSchema.properties as Record<string, { description?: string }>)) {
+        if (description) count.set(description, (count.get(description) ?? 0) + 1);
+      }
+    }
+    expect([...count].filter(([text, times]) => times > 3 && text.length > 75)).toEqual([]);
   });
 });

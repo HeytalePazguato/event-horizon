@@ -48,10 +48,10 @@ function isProgramFile(file: string): boolean {
   }
 }
 
-/** Absolute path of a program on PATH. Relative entries and `cwd` itself do not count. */
-export function findProgram(name: string, cwd?: string): string | null {
+/** Absolute path of a program on PATH, or else in one of `folders`. Relative entries and `cwd` itself do not count. */
+export function findProgram(name: string, cwd?: string, folders: readonly string[] = []): string | null {
   const names = isWindows() && !path.extname(name) ? ['.exe', '.com', '.cmd', '.bat'].map((ext) => name + ext) : [name];
-  for (const entry of (process.env.PATH ?? '').split(path.delimiter)) {
+  for (const entry of [...(process.env.PATH ?? '').split(path.delimiter), ...folders]) {
     const dir = entry.trim().replace(/^"(.*)"$/, '$1');
     if (!path.isAbsolute(dir) || (cwd && path.relative(dir, cwd) === '')) continue;
     const found = names.map((n) => path.join(dir, n)).find(isProgramFile);
@@ -99,14 +99,36 @@ export function readCmdLauncher(
   return null;
 }
 
-/** Finds a program on PATH. Null when it is not installed. */
-export function resolveCommand(name: string, cwd?: string): ResolvedCommand | null {
-  const fullPath = findProgram(name, cwd);
+/**
+ * What the Windows launcher of the Cursor agent CLI starts: the newest folder in
+ * `versions` has its own Node. Run through cmd.exe and PowerShell instead, the
+ * agent would live on when its worker is stopped. Null for any other launcher.
+ */
+function readCursorLauncher(file: string, content: string): Pick<ResolvedCommand, 'bin' | 'prefix' | 'env'> | null {
+  if (!/\\cursor-agent\.ps1" %\*\s*$/m.test(content)) return null;
+  const dir = path.dirname(file);
+  let names: string[] = [];
+  try { names = fs.readdirSync(path.join(dir, 'versions')); } catch { /* the program is next to the launcher */ }
+  const versions = names.flatMap((name) => {
+    const [, year, month, day, time = ''] = /^(\d{4})\.(\d{1,2})\.(\d{1,2})(-\d{2}-\d{2}-\d{2})?-[a-f0-9]+$/.exec(name) ?? [];
+    return year ? [{ name, key: `${year}${month.padStart(2, '0')}${day.padStart(2, '0')}${time}` }] : [];
+  }).sort((a, b) => (a.key < b.key ? 1 : -1));
+  for (const folder of [dir, ...versions.map(({ name }) => path.join(dir, 'versions', name))]) {
+    const [bin, script] = [path.join(folder, 'node.exe'), path.join(folder, 'index.js')];
+    if (isProgramFile(bin) && isProgramFile(script)) return { bin, prefix: [script], env: { CURSOR_INVOKED_AS: path.basename(file) } };
+  }
+  return null;
+}
+
+/** Finds a program on PATH, or else in one of `folders`. Null when it is not installed. */
+export function resolveCommand(name: string, cwd?: string, folders?: readonly string[]): ResolvedCommand | null {
+  const fullPath = findProgram(name, cwd, folders);
   if (!fullPath) return null;
   if (!isWindows() || !/\.(cmd|bat)$/i.test(fullPath)) return { fullPath, bin: fullPath, prefix: [] };
   let content = '';
   try { content = fs.readFileSync(fullPath, 'utf8'); } catch { /* cmd.exe reports it */ }
-  const target = readCmdLauncher(fullPath, content, isProgramFile, () => findProgram('node.exe', cwd));
+  const target = readCmdLauncher(fullPath, content, isProgramFile, () => findProgram('node.exe', cwd))
+    ?? readCursorLauncher(fullPath, content);
   return target ? { fullPath, ...target } : { fullPath, bin: system32('cmd.exe'), prefix: [], viaCmd: true };
 }
 

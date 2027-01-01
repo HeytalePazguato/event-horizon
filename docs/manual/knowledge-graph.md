@@ -66,7 +66,7 @@ The project graph is a **queryable map of your codebase** — functions, classes
 
 | Extracted from | What lands in the graph |
 |----------------|-------------------------|
-| **Code** (TS, JS, TSX, PHP, Python, C#) | Functions, classes, methods, interfaces, imports, calls, extends/implements — via tree-sitter |
+| **Code** (TS, JS, TSX, PHP, Python, C#) | Functions, classes, methods, interfaces, imports, calls, extends/implements, via tree-sitter. Imports lead to the file, and method calls to the method of the right class where the types tell it |
 | **Markdown** | Headings, links to source files, backticked identifier references |
 | **Code comments** | `// WHY:`, TODO, FIXME markers and JSDoc/TSDoc tags, attached to the function or class they describe |
 | **Agent activity** | `task.complete` events become activity nodes linked to the files they touched |
@@ -134,4 +134,39 @@ Agents query the graph with the [graph MCP tools](mcp-tools.md#project-graph):
 | `eh_rescan_files` | Re-extract specific files only |
 | `eh_build_graph` / `eh_scan_status` | Start a scan / poll its progress |
 
-The `eh:research` and `eh:debug` skills query the graph before falling back to grep — so a built graph makes those workflows sharper, and they degrade gracefully when no graph exists.
+The `eh:research`, `eh:debug`, `eh:work-on-plan` and `eh:orchestrate` skills use the graph where it costs fewer tokens than grep, and they also work without a graph.
+
+### Answers of `eh_query_graph`
+
+Answers are short, because agents pay for each token:
+
+```json
+{
+  "relativeTo": "/home/me/shop",
+  "of": "Cart.save src/cart.ts:42",
+  "callers": {
+    "src/checkout.ts": ["Checkout.pay:18,31"],
+    "src/__tests__/cart.test.ts": ["top level:12"]
+  }
+}
+```
+
+- Paths count from `relativeTo`. Each row is a name with its line. For `callers` the lines are those of the calls.
+- A `?` after a row means that the target was found by its name alone.
+- `node_id` accepts what the answers show: `save`, `Cart.save`, `src/cart.ts`, `src/cart.ts:save` or `src/cart.ts:42`. If a name has several meanings, the answer lists them.
+- `callers` and `callees` go one step. Pass `depth` for more.
+- Long lists come in parts. Pass `nextOffset` as `offset` for the next one.
+- Calls into libraries and built-in functions are only counted, as `unresolved`.
+- `search` takes names or plain words and puts the best matches first: names before comments, source before tests.
+
+### When grep is better
+
+The graph does not contain constants, text, JSX elements, or types in annotations. Calls through callbacks and some interfaces are missing. For these, and for a name that occurs only a few times, grep is the better or cheaper choice.
+
+### Curated context
+
+`eh_curate_context` returns the files, functions, calls and knowledge entries that matter for a task. `token_budget` (default 4000, at least 200) covers the whole answer, counted as four characters per token. `cut` says how many entries did not fit, and `cached` lists files that `eh_get_cached_read` can return.
+
+### Graphs that are out of date
+
+Answers have a `stale` note (`note` in a curated context) when files changed since the scan, and name those of the answer. `eh_rescan_files` updates them. A graph that an older version of Event Horizon built still opens, but it misses many calls and imports. The note then says to run `/eh:optimize-context`, which builds it again.

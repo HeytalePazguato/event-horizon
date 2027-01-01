@@ -36,6 +36,7 @@ import { SpawnRegistry } from '../../spawnRegistry';
 import { TokenAnalyzer } from '../../tokenAnalyzer';
 import { TraceStore } from '../../traceStore';
 import { serveTabs } from '../../webviewProvider';
+import { NO_MCP_CLIENTS } from '../../mcpClients';
 import { NO_VERIFY_APPROVALS } from '../../verifyApprovals';
 
 vi.setConfig({ testTimeout: 20_000 });
@@ -92,6 +93,7 @@ function createManagers(): HostManagers {
     fileActivity: new FileActivityTracker(),
     hostMemory: new HostMemory(),
     verifyApprovals: new StateHolder(NO_VERIFY_APPROVALS),
+    mcpClients: new StateHolder(NO_MCP_CLIENTS),
     medals: new StateHolder(readMedals(null)),
     singularity: new StateHolder<Record<string, unknown> | null>(null),
   };
@@ -193,7 +195,7 @@ async function createHost(windows: Record<string, string[]> = { a: [projectA], b
     /** Which of the functions the graph of the caller contains. */
     async labels(args: Record<string, unknown>, names = ['alpha', 'beta', 'shared']): Promise<string[]> {
       const found = await Promise.all(names.map((query) => call('eh_query_graph', { op: 'search', query, type: 'function', ...args })));
-      return names.filter((name, i) => (found[i] as Array<{ label: string }>).some((n) => n.label === name));
+      return names.filter((name, i) => Object.values((found[i] as { found: Record<string, string[]> }).found).flat().some((row) => row.split(':')[0] === name));
     },
     last: (windowId: string, type: string) => shown[windowId].filter((m) => m.type === type).at(-1),
     count: (windowId: string, type: string) => shown[windowId].filter((m) => m.type === type).length,
@@ -230,14 +232,13 @@ describe('graph tools', () => {
     expect(await host.labels({ cwd: projectB })).toEqual(['beta', 'shared']);
 
     const curated = await host.call('eh_curate_context', { agent_id: 'agent-b', task_description: 'change `shared` and `alpha`' });
-    const files = curated.subgraph.nodes.map((n: { sourceFile?: string }) => n.sourceFile).filter(Boolean);
-    expect(files.length).toBeGreaterThan(0);
-    expect(files.every((file: string) => file.startsWith(projectB))).toBe(true);
+    expect(curated.relativeTo).toBe(projectB);
+    expect(Object.keys(curated.files)).toEqual(['beta.ts']);
 
     await host.call('eh_extract_concepts', { agent_id: 'agent-b', source_file: 'x.md', nodes: [{ label: 'Betaconcept', type: 'concept', confidence: 0.9 }] });
     const concept = { op: 'search', query: 'Betaconcept' };
-    expect(await host.call('eh_query_graph', { agent_id: 'agent-b', ...concept })).toMatchObject([{ workspace: projectB }]);
-    expect(await host.call('eh_query_graph', { agent_id: 'agent-a', ...concept })).toEqual([]);
+    expect(await host.call('eh_query_graph', { agent_id: 'agent-b', ...concept })).toMatchObject({ found: { 'x.md': ['concept Betaconcept'] } });
+    expect(await host.call('eh_query_graph', { agent_id: 'agent-a', ...concept })).toMatchObject({ found: {} });
   });
 
   it('rescan files of the own project only, relative to the folder of the agent', async () => {
@@ -247,9 +248,12 @@ describe('graph tools', () => {
     const worktreeFile = path.join(projectA, '.eh-worktrees', 'w', 'alpha.ts');
     fs.mkdirSync(path.dirname(worktreeFile), { recursive: true });
     fs.writeFileSync(worktreeFile, 'export function alphaCopy() {}\n');
+    const question = { agent_id: 'agent-a', op: 'search', query: 'alpha' };
+    expect((await host.call('eh_query_graph', question)).stale).toMatch(/1 files changed.*of this answer: alpha\.ts/);
     const summary = await host.call('eh_rescan_files', { agent_id: 'agent-a', paths: ['alpha.ts', path.join(projectB, 'beta.ts'), worktreeFile] });
     expect(summary).toMatchObject({ filesProcessed: 1, skipReasons: { outsideProject: 2 } });
     expect(await host.labels({ agent_id: 'agent-a' }, ['alpha', 'alphaNew', 'alphaCopy', 'beta'])).toEqual(['alphaNew']);
+    expect(await host.call('eh_query_graph', question)).not.toHaveProperty('stale');
   });
 
   it('ask for cwd when an agent without a known project could mean several', async () => {

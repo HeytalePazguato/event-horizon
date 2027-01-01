@@ -1,3 +1,4 @@
+import { MCP_TOOLS } from '../mcpServer';
 import { describe, it, expect } from 'vitest';
 import { getBundledSkills } from '../bundledSkills.js';
 
@@ -27,6 +28,26 @@ describe('getBundledSkills', () => {
     const createPlan = getBundledSkills().find((s) => s.dirName === 'eh-create-plan');
     expect(createPlan).toBeDefined();
     expect(createPlan!.content).toContain('name: eh:create-plan');
+  });
+
+  it('examples pass every parameter that the tool requires', () => {
+    const wrong = getBundledSkills().flatMap(({ dirName, content }) =>
+      [...content.matchAll(/(eh_[a-z_]+)\(\{([^}]*)\}/g)].flatMap(([call, name, args]) => {
+        const required = MCP_TOOLS.find((tool) => tool.name === name)?.inputSchema.required as string[] | undefined;
+        if (!required) return [`${dirName}: unknown tool in ${call}`];
+        // All tools of plans and graphs work for the caller, whose id they need.
+        const expected = /graph|context|rescan/.test(name) ? [...new Set([...required, ...(name === 'eh_build_graph' ? [] : ['agent_id'])])] : required;
+        return expected.filter((param) => !new RegExp(`\\b${param}\\b`).test(args)).map((param) => `${dirName}: ${param} missing in ${call}`);
+      }));
+    expect(wrong).toEqual([]);
+  });
+
+  it('tell when the graph is cheaper than grep and when it is not', () => {
+    for (const name of ['eh-work-on-plan', 'eh-orchestrate', 'eh-research', 'eh-debug']) {
+      const { content } = getBundledSkills().find((s) => s.dirName === name)!;
+      expect(content, name).toMatch(/costs? less than/);
+      expect(content, name).toMatch(/[Uu]se grep/);
+    }
   });
 
   describe('plan file sync wording', () => {

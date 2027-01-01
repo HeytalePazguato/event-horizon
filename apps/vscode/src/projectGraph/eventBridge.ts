@@ -1,6 +1,7 @@
 import * as path from 'path';
 import type { AgentEvent } from '@event-horizon/core';
-import { pathKey, realPath } from '../projectRoot.js';
+import { pathKey } from '../projectRoot.js';
+import { findModule } from './graphPaths.js';
 import type { ProjectGraphLifecycle, ProjectGraphStore } from './index.js';
 import type { KnowledgeEntry } from '../sharedKnowledge.js';
 
@@ -161,7 +162,7 @@ export class EventBridge implements GraphSink {
       ? rawPath
       : path.join(this.workspaceFolder, rawPath);
 
-    const moduleNodeId = this.moduleNodeId(store, absPath);
+    const moduleNodeId = findModule(store, absPath)?.id;
 
     // Never create edges to non-existent nodes (covers empty-graph case too)
     if (!moduleNodeId) {
@@ -183,16 +184,6 @@ export class EventBridge implements GraphSink {
       confidence: 1.0,
       createdAt: now,
     });
-  }
-
-  /** Module IDs contain the path as the scanner found it, with forward slashes. */
-  private moduleNodeId(store: ProjectGraphStore, file: string): string | undefined {
-    for (const spelling of [file, realPath(file)]) {
-      for (const id of [`module:${spelling}`, `module:${spelling.replace(/\\/g, '/')}`]) {
-        if (store.getNodeById(id)) return id;
-      }
-    }
-    return undefined;
   }
 
   private ensureActivityNode(store: ProjectGraphStore, event: AgentEvent): string {
@@ -260,7 +251,7 @@ export class EventBridge implements GraphSink {
     while ((match = backtickPattern.exec(entry.value)) !== null) {
       const identifier = match[1].trim();
       if (!identifier) continue;
-      const hits = store.searchNodes(identifier, { type: 'function' });
+      const hits = store.getNodesByLabel(identifier, 'function');
       for (const node of hits) {
         store.upsertEdge({
           id: `edge:${nodeId}:${node.id}:references`,

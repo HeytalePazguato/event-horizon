@@ -12,7 +12,7 @@ import * as vscode from 'vscode';
 import { MetricsEngine, AgentStateManager } from '@event-horizon/core';
 import { createUniverseTab, postToTab, serveTabs } from './webviewProvider';
 import { EH_PORT } from './port';
-import { startEventServer, stopEventServer, setServing, setHostLink, setCommitBarrier, markReportsSeen, deliverStoredReport, setFileLockingEnabled, setReadInterception, initMcpServer, fileActivityTracker, lockManager, planBoardManager, messageQueue, roleManager, agentProfiler, sharedKnowledge, spawnRegistry, sessionStore, heartbeatManager, worktreeManager, budgetManager, traceStore, modelTierManager, tokenAnalyzer, setAuthToken, setExtensionRoot, wsBroadcast, setMcpOnEvent, setMcpPurgeStaleAgents, setProjectGraph, setActiveBridge, _getMcpServer } from './eventServer';
+import { startEventServer, stopEventServer, setServing, setHostLink, setCommitBarrier, markReportsSeen, deliverStoredReport, setFileLockingEnabled, setReadInterception, initMcpServer, fileActivityTracker, lockManager, planBoardManager, messageQueue, roleManager, agentProfiler, sharedKnowledge, spawnRegistry, sessionStore, heartbeatManager, worktreeManager, budgetManager, traceStore, modelTierManager, tokenAnalyzer, setAuthToken, setExtensionRoot, wsBroadcast, setMcpOnEvent, setMcpPurgeStaleAgents, setMcpAccess, getAuthToken, setProjectGraph, setActiveBridge, _getMcpServer } from './eventServer';
 import { createHostServices, userHookSetup, type HostServices } from './hostServices';
 import { HostMemory } from './hostMemory';
 import type { McpServerDeps } from './mcpServer';
@@ -31,6 +31,8 @@ import { FileReadCache } from './fileReadCache';
 import { CostTracker } from './costTracker';
 import { NO_VERIFY_APPROVALS, VerifyApprovals } from './verifyApprovals';
 import { askAboutVerifyCommand, mustAskBeforeVerify } from './verifyQuestion';
+import { CREATE_KEY, McpClients, NO_MCP_CLIENTS } from './mcpClients';
+import { askAboutClient, createClientKey, tellLateAnswer } from './mcpClientQuestion';
 import { mayCache as mayCacheFile } from './secretScanner';
 import { createProjectIgnore } from './projectIgnore';
 
@@ -433,6 +435,32 @@ function connectMcpServer(services: HostServices, fileReadCache: FileReadCache, 
 
 const RELOAD_WINDOW = 'Reload Window';
 
+/** Lets the user decide which programs may use the MCP tools. */
+function connectMcpClients(context: vscode.ExtensionContext, shared: SharedSession, { mcpClients: state }: SharedManagers, windowId: string): void {
+  const clients = new McpClients({
+    windowId,
+    state,
+    windows: shared.registry,
+    requests: shared,
+    isHost: () => shared.coordinator.role === 'host',
+    secret: () => getAuthToken() ?? '',
+    ask: askAboutClient,
+    tellLate: tellLateAnswer,
+  });
+  setMcpAccess(clients);
+  const noteFocus = (): void => { if (vscode.window.state.focused) clients.noteFocus(); };
+  shared.coordinator.onRoleChange((role) => {
+    if (role !== 'host') clients.reset();
+    // A new host does not know where the user is.
+    noteFocus();
+  });
+  context.subscriptions.push(
+    vscode.window.onDidChangeWindowState(noteFocus),
+    vscode.commands.registerCommand('eventHorizon.createMcpKey', () =>
+      createClientKey(async (name) => await shared.request(CREATE_KEY, name) as string)),
+  );
+}
+
 /** One notice per problem, although the session keeps trying. A problem ends when this window is host or replica again. */
 function reportSessionProblems(shared: SharedSession): void {
   let shown: string | null = null;
@@ -481,6 +509,7 @@ export function activate(context: vscode.ExtensionContext): void {
     hostMemory: new HostMemory(),
     medals: new StateHolder(readMedals(null)),
     verifyApprovals: new StateHolder(NO_VERIFY_APPROVALS),
+    mcpClients: new StateHolder(NO_MCP_CLIENTS),
     singularity: new StateHolder<Record<string, unknown> | null>(null),
     signingToken: new StateHolder<string | null>(null),
   };
@@ -540,6 +569,7 @@ export function activate(context: vscode.ExtensionContext): void {
     ask: askAboutVerifyCommand,
   });
   connectMcpServer(services, fileReadCache, shared.registry, verifyApprovals);
+  connectMcpClients(context, shared, managers, windowId);
   serveTabs(bus, managers, services);
   followSettings(context, shared);
   createStatusBar(context, agentStateManager, shared);

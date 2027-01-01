@@ -283,8 +283,8 @@ Build and query the [project knowledge graph](knowledge-graph.md). Event Horizon
 |------|--------------|
 | `eh_build_graph` | Start a scan of your project's graph — returns a scan ID immediately (async) |
 | `eh_scan_status` | Poll the progress of a running scan |
-| `eh_query_graph` | Query the graph — search, callers, callees, neighbours, shortest path, explain, recent activity |
-| `eh_curate_context` | Get a task-aware, token-budgeted slice of the graph |
+| `eh_query_graph` | Query the graph: search by words, callers, callees, neighbours, shortest path, explain, recent activity. [Short answers](knowledge-graph.md#answers-of-eh_query_graph) with relative paths and lines |
+| `eh_curate_context` | Get the files, functions, calls and knowledge that matter for a task. The whole answer stays within `token_budget` |
 | `eh_extract_concepts` | Agent-driven LLM extraction of inferred concepts (opt-in, agent's own tokens) |
 | `eh_rescan_files` | Re-extract specific files only, without a full rebuild |
 
@@ -298,9 +298,9 @@ For reference, here's roughly which tools each [bundled skill](skills.md) leans 
 |-------|---------------|
 | `/eh:create-plan` | `eh_load_plan`, `eh_claim_orchestrator` |
 | `/eh:orchestrate` | `eh_spawn_agent`, `eh_auto_assign`, `eh_get_team_status`, `eh_reassign_task`, `eh_stop_agent` |
-| `/eh:work-on-plan` | `eh_recommend_task`, `eh_claim_task`, `eh_update_task`, `eh_acquire_lock`, `eh_verify_task` |
+| `/eh:work-on-plan` | `eh_recommend_task`, `eh_claim_task`, `eh_update_task`, `eh_acquire_lock`, `eh_verify_task`, `eh_curate_context`, `eh_query_graph` |
 | `/eh:verify-task` | `eh_get_plan`, `eh_verify_task`, `eh_update_task` |
 | `/eh:plan-status` | `eh_list_plans`, `eh_get_plan`, `eh_get_team_status` |
 | `/eh:optimize-context` | `eh_build_graph`, `eh_scan_status`, `eh_curate_context` |
-| `/eh:research` | `eh_query_graph`, `eh_search_events`, `eh_write_shared` |
+| `/eh:research` | `eh_curate_context`, `eh_query_graph`, `eh_search_events`, `eh_write_shared` |
 | `/eh:debug` | `eh_query_graph`, `eh_search_events` |

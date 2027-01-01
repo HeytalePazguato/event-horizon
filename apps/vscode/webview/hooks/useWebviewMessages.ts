@@ -197,6 +197,11 @@ export function useWebviewMessages(deps: WebviewMessageDeps): void {
         useCommandCenterStore.getState().setVerifyApprovals(data.approvals ?? []);
         return;
       }
+      if (msg?.type === 'mcp-clients-update') {
+        const data = msg as unknown as { clients?: import('@event-horizon/ui').McpClient[]; ask?: boolean };
+        useCommandCenterStore.getState().setMcpClients(data.clients ?? [], data.ask !== false);
+        return;
+      }
       if (msg?.type === 'init-settings') {
         const data = msg as unknown as {
           settings?: import('@event-horizon/ui').VisualSettings;

@@ -16,6 +16,7 @@ import { PlanBoardManager } from '../../planBoard';
 import type { EventJournal } from '../../session/eventJournal';
 import type { WebviewPayload } from '../../session/protocol';
 import { completeGeneration, createGeneration, DATABASE_FILE, UNSAVED_FILE, useGeneration } from '../../session/stateStore';
+import { NO_MCP_CLIENTS } from '../../mcpClients';
 import { NO_VERIFY_APPROVALS } from '../../verifyApprovals';
 
 // Above the deadlines of until(), whose errors say what was missing.
@@ -114,6 +115,7 @@ async function createWindow(windowId: string, { editor = windowId, state = {}, o
     fileActivity: server.fileActivityTracker,
     hostMemory: new HostMemory(),
     verifyApprovals: new StateHolder(NO_VERIFY_APPROVALS),
+    mcpClients: new StateHolder(NO_MCP_CLIENTS),
     medals: new StateHolder(readMedals(null)),
     singularity: new StateHolder<Record<string, unknown> | null>(null),
     signingToken: new StateHolder<string | null>(null),

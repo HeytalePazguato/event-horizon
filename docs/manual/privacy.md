@@ -42,6 +42,7 @@ All editors on your computer share one folder, `~/.event-horizon`, readable only
 | `window.key` | Key with which your windows recognize each other |
 | `outbox/` | [Stored reports](#stored-reports) |
 | Hook scripts, `eh-curl.conf`, backups | What the hooks need, including the access token |
+| `claude-worker-mcp.json` | How Claude Code workers reach the MCP tools. Contains no secret |
 
 Earlier versions kept data in each editor. It is added to this folder once, and the old files stay untouched.
 

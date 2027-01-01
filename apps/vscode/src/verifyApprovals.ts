@@ -214,16 +214,20 @@ export class VerifyApprovals {
       .finally(() => { if (this.shown.get(key) === entry) this.shown.delete(key); });
   }
 
-  /** Between two hosts there is nobody to take the answer, so this tries again. */
   private async send(answer: VerifyCommand & { answer: VerifyAnswer | 'closed' }): Promise<void> {
-    for (let i = 0; i < MAX_RETRIES; i++) {
-      try {
-        await this.options.requests.request(ANSWER, answer);
-        return;
-      } catch {
-        if (answer.answer === 'closed') return;
-        await new Promise<void>((resolve) => { setTimeout(resolve, this.options.retryMs ?? RETRY_MS).unref?.(); });
-      }
+    await retryUntilHost(() => this.options.requests.request(ANSWER, answer), answer.answer !== 'closed', this.options.retryMs);
+  }
+}
+
+/** Sends the user's answer. Between two hosts there is nobody to take it, so this tries again if it `matters`. */
+export async function retryUntilHost(send: () => Promise<unknown>, matters: boolean, retryMs = RETRY_MS): Promise<unknown> {
+  for (let i = 0; i < MAX_RETRIES; i++) {
+    try {
+      return await send();
+    } catch {
+      if (!matters) break;
+      await new Promise<void>((resolve) => { setTimeout(resolve, retryMs).unref?.(); });
     }
   }
+  return undefined;
 }

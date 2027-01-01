@@ -78,7 +78,9 @@ No accounts. No config files. No API keys. Everything runs on your machine.
 | **Claude Code** | Yes | Yes | Yes | Yes | Yes |
 | **OpenCode** | Yes | Yes | Yes | Yes | Yes |
 | **GitHub Copilot** | Yes | Yes | -- | -- | Partial |
-| **Cursor** | Yes | Yes | -- | Yes | Yes |
+| **Cursor** | Yes | Yes | -- | Yes* | Yes |
+
+\* Cursor workers need the separate Cursor agent CLI (`cursor-agent`). The editor alone is not enough.
 
 One-click connect for all agents. MCP server auto-registered. Hooks auto-updated on every activation. Mix and match agents freely -- Claude orchestrating OpenCode workers is a first-class workflow.
 

@@ -3,7 +3,7 @@
  * Part of the CommandCenterState store (Phase E — Store Split).
  */
 
-import type { VerifyApproval, VisualSettings, VisualAgentType, SkillInfo, MarketplaceEntry } from './types.js';
+import type { McpClient, VerifyApproval, VisualSettings, VisualAgentType, SkillInfo, MarketplaceEntry } from './types.js';
 import { DEFAULT_VISUAL_SETTINGS, DEFAULT_MARKETPLACES } from './types.js';
 
 export interface SettingsSlice {
@@ -38,6 +38,9 @@ export interface SettingsSlice {
   /** Verify commands that run without a question. */
   verifyApprovals: VerifyApproval[];
   setVerifyApprovals: (approvals: VerifyApproval[]) => void;
+  mcpClients: McpClient[];
+  askAboutClients: boolean;
+  setMcpClients: (clients: McpClient[], ask: boolean) => void;
   fileLocks: Record<string, { agentId: string; agentName: string; acquiredAt: number }>;
   setFileLocks: (locks: Record<string, { agentId: string; agentName: string; acquiredAt: number }>) => void;
   skills: SkillInfo[];
@@ -103,6 +106,9 @@ export function createSettingsSlice(set: SetFn): SettingsSlice {
     setAskBeforeVerify: (enabled) => set(() => ({ askBeforeVerify: enabled })),
     verifyApprovals: [],
     setVerifyApprovals: (approvals) => set(() => ({ verifyApprovals: approvals })),
+    mcpClients: [],
+    askAboutClients: true,
+    setMcpClients: (clients, ask) => set(() => ({ mcpClients: clients, askAboutClients: ask })),
     fileLocks: {},
     setFileLocks: (locks) => set(() => ({ fileLocks: locks })),
     skills: [],

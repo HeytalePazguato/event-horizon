@@ -16,6 +16,7 @@ import { EventSearchEngine } from './eventSearch.js';
 import { commandDocument } from './verifyCommand.js';
 import { mustAskBeforeVerify, setAskBeforeVerify } from './verifyQuestion.js';
 import { takeBackApproval } from './verifyApprovals.js';
+import { listClients, removeClient, setAskAboutClients } from './mcpClients.js';
 import type { HostManagers, HostServices } from './hostServices.js';
 import type { PlanBoard } from './planBoard.js';
 import type { RoleDefinition } from './roleManager.js';
@@ -537,7 +538,7 @@ export function serveTabs(
   managers: HostManagers,
   services: Pick<HostServices, 'database' | 'databaseProblem' | 'periodicUpdates' | 'graphs' | 'projectOfWindow' | 'openProjects' | 'onProjectsChange'>,
 ): void {
-  const { agents, metrics, costs, plans, roles, profiles, knowledge, workers, medals, singularity, verifyApprovals } = managers;
+  const { agents, metrics, costs, plans, roles, profiles, knowledge, workers, medals, singularity, verifyApprovals, mcpClients } = managers;
 
   // ── Content ──
 
@@ -580,6 +581,9 @@ export function serveTabs(
   });
   verifyApprovals.onChange(() => bus.publish(approvalsUpdate()));
 
+  const clientsUpdate = (): SharedMessage => ({ type: 'mcp-clients-update', clients: listClients(mcpClients), ask: mcpClients.get().ask });
+  mcpClients.onChange(() => bus.publish(clientsUpdate()));
+
   const connectedAgents = async (): Promise<SharedMessage> => ({ type: 'connected-agents', agentTypes: await getConnectedAgentTypes() });
 
   /**
@@ -620,6 +624,7 @@ export function serveTabs(
     reply(orchestratorUpdate());
     reply(rolesUpdate());
     reply(approvalsUpdate());
+    reply(clientsUpdate());
     const all = plans.getAllPlans();
     const shown = (planId && plans.getPlan(planId)) || all.find((p) => p.status === 'active') || all[0];
     if (shown) reply(plansUpdate(planView(shown)));
@@ -889,6 +894,12 @@ export function serveTabs(
       case 'verify-approval-remove':
         if (text(message.project) && text(message.command)) takeBackApproval(verifyApprovals, { project: message.project as string, command: message.command as string });
         return;
+      case 'mcp-client-remove':
+        if (text(message.id)) removeClient(mcpClients, message.id as string);
+        return;
+      case 'mcp-clients-ask':
+        if (typeof message.ask === 'boolean') setAskAboutClients(mcpClients, message.ask);
+        return;
       case 'search-events':
         reply(searchEvents(message));
         return;
@@ -1058,6 +1069,9 @@ export function createUniverseTab(
         });
         return;
       }
+      case 'mcp-key-create':
+        void vscode.commands.executeCommand('eventHorizon.createMcpKey');
+        return;
       case 'spawn-agent':
         spawnAgent(msg);
         return;

@@ -9,6 +9,7 @@ import type { CostTracker } from '../costTracker';
 import type { HeartbeatManager } from '../heartbeatManager';
 import type { HostMemory } from '../hostMemory';
 import type { LockManager } from '../lockManager';
+import type { McpClientsState } from '../mcpClients';
 import type { FileActivityTracker } from '../mcpServer';
 import type { MessageQueue } from '../messageQueue';
 import type { ModelTierManager } from '../modelTierManager';
@@ -91,6 +92,8 @@ export interface SharedManagers {
   medals: StateHolder<MedalState>;
   /** Which verify commands of plans may run. */
   verifyApprovals: StateHolder<VerifyState>;
+  /** Programs that may use the MCP tools. Contains no key, only its hash. */
+  mcpClients: StateHolder<McpClientsState>;
   /** Null until a tab has counted something. */
   singularity: StateHolder<Record<string, unknown> | null>;
   /**
@@ -163,6 +166,7 @@ const SLICES: { [K in keyof SharedManagers]: (manager: SharedManagers[K]) => Sli
   hostMemory: standard,
   medals: standard,
   verifyApprovals: standard,
+  mcpClients: standard,
   singularity: standard,
   signingToken: standard,
 };

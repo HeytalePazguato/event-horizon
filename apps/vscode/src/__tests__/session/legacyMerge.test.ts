@@ -32,6 +32,7 @@ import { SpawnRegistry } from '../../spawnRegistry';
 import { TokenAnalyzer } from '../../tokenAnalyzer';
 import { TraceStore } from '../../traceStore';
 import { WorktreeManager } from '../../worktreeManager';
+import { NO_MCP_CLIENTS } from '../../mcpClients';
 import { NO_VERIFY_APPROVALS } from '../../verifyApprovals';
 
 /** Every step that changes the disk counts; from step `failFrom` on all of them fail, like after a crash. */
@@ -102,6 +103,7 @@ function createManagers(): SharedManagers {
     fileActivity: new FileActivityTracker(),
     hostMemory: new HostMemory(),
     verifyApprovals: new StateHolder(NO_VERIFY_APPROVALS),
+    mcpClients: new StateHolder(NO_MCP_CLIENTS),
     medals: new StateHolder<MedalState>({ unlockedAchievements: [], achievementTiers: {}, achievementCounts: {} }),
     singularity: new StateHolder<Record<string, unknown> | null>(null),
     signingToken: new StateHolder<string | null>(null),

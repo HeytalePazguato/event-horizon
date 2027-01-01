@@ -10,6 +10,7 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { launch, launchInTerminal, readCmdLauncher, resolveCommand, type ResolvedCommand } from '../programs.js';
 import { ClaudeCodeSpawner, CursorSpawner, OpenCodeSpawner, SpawnRegistry, type SpawnBackend, type SpawnOpts } from '../spawnRegistry.js';
+import { workerOfKey } from '../mcpOAuth.js';
 import { WorktreeManager } from '../worktreeManager.js';
 
 // These tests start real programs, which takes seconds on a busy computer.
@@ -53,6 +54,10 @@ beforeEach(() => {
   fs.mkdirSync(bin);
   fs.mkdirSync(project);
   vi.stubEnv('PATH', [bin, path.dirname(process.execPath), process.env.PATH].join(path.delimiter));
+  // Cursor's CLI is also searched below these.
+  vi.stubEnv('HOME', dir);
+  vi.stubEnv('USERPROFILE', dir);
+  vi.stubEnv('LOCALAPPDATA', dir);
   vi.stubEnv('EH_TEST_VALUE', 'EXPANDED');
   vi.stubEnv('NoDefaultCurrentDirectoryInExePath', undefined);
   log = [];
@@ -84,7 +89,8 @@ function installCli(name: string, { launcher = 'npm', fail = false }: { launcher
     const fs = require('fs');
     const args = process.argv.slice(2);
     const input = process.env.EH_TEST_NO_INPUT ? '' : fs.readFileSync(0, 'utf8');
-    fs.writeFileSync(${JSON.stringify(path.join(dir, 'got.json'))}, JSON.stringify({ args, input, cwdSearch: process.env.NoDefaultCurrentDirectoryInExePath }));
+    fs.writeFileSync(${JSON.stringify(path.join(dir, 'got.json'))}, JSON.stringify({ args, input, cwdSearch: process.env.NoDefaultCurrentDirectoryInExePath,
+      workerKey: process.env.EH_WORKER_KEY, openCode: process.env.OPENCODE_CONFIG_CONTENT }));
     if (${fail}) {
       const text = input || args[args.length - 1];
       process.stderr.write('error: ' + text);
@@ -96,10 +102,12 @@ function installCli(name: string, { launcher = 'npm', fail = false }: { launcher
   else fs.writeFileSync(path.join(bin, name), `#!/bin/sh\nexec '${process.execPath}' '${path.join(bin, 'cli.js')}' "$@"\n`, { mode: 0o755 });
 }
 
-interface Got { args: string[]; input: string; cwdSearch?: string }
+interface Got { args: string[]; input: string; cwdSearch?: string; workerKey?: string; openCode?: string }
 const got = (): Got => JSON.parse(fs.readFileSync(path.join(dir, 'got.json'), 'utf8')) as Got;
 
-const BACKENDS = { 'claude-code': ['claude', ClaudeCodeSpawner], opencode: ['opencode', OpenCodeSpawner], cursor: ['cursor', CursorSpawner] } as const;
+const mcpConfig = (): string => path.join(dir, '.event-horizon', 'claude-worker-mcp.json');
+
+const BACKENDS = { 'claude-code': ['claude', ClaudeCodeSpawner], opencode: ['opencode', OpenCodeSpawner], cursor: ['cursor-agent', CursorSpawner] } as const;
 type Type = keyof typeof BACKENDS;
 
 function createRegistry(type: Type): SpawnRegistry {
@@ -142,7 +150,7 @@ describe('a prompt', () => {
   const launchers: Array<keyof typeof LAUNCHERS> = windows ? ['npm', 'other'] : ['npm'];
 
   for (const launcher of launchers) {
-    it.each(['claude-code', 'opencode'] as const)(`reaches %s through standard input (${launcher} launcher)`, async (type) => {
+    it.each(['claude-code', 'opencode', 'cursor'] as const)(`reaches %s through standard input (${launcher} launcher)`, async (type) => {
       installCli(BACKENDS[type][0], { launcher });
       for (const prompt of NASTY) {
         const { args, input } = await run(type, { prompt });
@@ -153,17 +161,6 @@ describe('a prompt', () => {
     }, 60_000);
   }
 
-  it('reaches Cursor as one argument that is no option', async () => {
-    installCli('cursor');
-    for (const prompt of NASTY) {
-      const { args } = await run('cursor', { prompt });
-      expect(args.slice(0, -1)).toEqual(['--cli', '-p']);
-      expect(arrived(prompt)).toContain(args[2]);
-      expect(args[2]).not.toMatch(/^(-|[\w-]+$)/);
-    }
-    expect(fs.readdirSync(project)).toEqual([]);
-  }, 60_000);
-
   it('reaches interactive Claude Code as the last argument, behind the options', async () => {
     installCli('claude');
     const registry = createRegistry('claude-code');
@@ -172,7 +169,7 @@ describe('a prompt', () => {
       // The editor would quote a list wrongly on Windows.
       expect(typeof terminals.at(-1)!.shellArgs).toBe(windows ? 'string' : 'object');
       const { args } = runTerminal(terminals.at(-1)!);
-      expect(args.slice(0, -1)).toEqual(['--allowedTools', expect.stringContaining('Edit,Write'), '--model', 'opus', '--']);
+      expect(args.slice(0, -1)).toEqual(['--mcp-config', mcpConfig(), '--allowedTools', expect.stringContaining('Edit,Write'), '--model', 'opus', '--']);
       expect(arrived(prompt)).toContain(args.at(-1));
       // A single word could be a command of the CLI.
       expect(args.at(-1)).not.toMatch(/^\w+$/);
@@ -181,13 +178,15 @@ describe('a prompt', () => {
   }, 60_000);
 
   it.runIf(windows)('is refused where only cmd.exe could pass it on and would change it', async () => {
-    installCli('cursor', { launcher: 'other' });
-    const registry = createRegistry('cursor');
+    installCli('claude', { launcher: 'other' });
+    const registry = createRegistry('claude-code');
     for (const prompt of ['5" & echo INJECTED>injected.txt', 'use %PATH%', 'two\nlines']) {
-      const result = await registry.spawn('cursor', { prompt, cwd: project });
+      const result = await registry.spawn('claude-code', { prompt, cwd: project, interactive: true });
       expect(result).toMatchObject({ status: 'error', message: expect.stringContaining('cannot be passed safely') });
     }
-    expect((await run('cursor', { prompt: 'a & b | c > d ^ e !PATH! \\' })).args[2]).toBe('a & b | c > d ^ e !PATH! \\');
+    const prompt = 'a & b | c > d ^ e !PATH! \\';
+    expect(await registry.spawn('claude-code', { prompt, cwd: project, interactive: true })).toMatchObject({ status: 'spawned' });
+    expect(runTerminal(terminals.at(-1)!).args.at(-1)).toBe(prompt);
     expect(fs.readdirSync(project)).toEqual([]);
   }, 30_000);
 
@@ -243,17 +242,128 @@ describe('a model name', () => {
   });
 });
 
+describe('the key of a worker', () => {
+  it.each(['claude-code', 'opencode', 'cursor'] as const)('reaches %s only through its environment, and belongs to it alone', async (type) => {
+    installCli(BACKENDS[type][0]);
+    const first = await run(type, {});
+    const second = await run(type, {});
+    expect(workerOfKey(first.workerKey, 'secret-token')).toMatch(/^\w+-\d+-\w+$/);
+    expect(second.workerKey).not.toBe(first.workerKey);
+    for (const { workerKey, args, openCode } of [first, second]) {
+      const files = fs.readdirSync(dir, { recursive: true, withFileTypes: true })
+        .filter((file) => file.isFile() && file.name !== 'got.json').map((file) => fs.readFileSync(path.join(file.parentPath, file.name), 'utf8'));
+      expect([...args, ...log, openCode, ...files].join('\n')).not.toContain(workerKey!.split('.')[1]);
+    }
+  });
+
+  it('is named in the MCP settings that Claude Code gets', async () => {
+    installCli('claude');
+    const { args } = await run('claude-code', {});
+    expect(args[args.indexOf('--mcp-config') + 1]).toBe(mcpConfig());
+    expect(JSON.parse(fs.readFileSync(mcpConfig(), 'utf8'))).toEqual({
+      mcpServers: { 'event-horizon': { type: 'http', url: '${EH_API_URL}/mcp', headers: { 'X-Event-Horizon-Worker': '${EH_WORKER_KEY}' } } },
+    });
+  });
+
+  it('is named in the settings that OpenCode gets, next to those of the user', async () => {
+    installCli('opencode');
+    vi.stubEnv('OPENCODE_CONFIG_CONTENT', '{"model":"x","mcp":{"own":{"type":"local"}}}');
+    expect(JSON.parse((await run('opencode', {})).openCode!)).toEqual({
+      model: 'x',
+      mcp: {
+        own: { type: 'local' },
+        'event-horizon': { type: 'remote', url: '{env:EH_API_URL}/mcp', enabled: true, headers: { 'X-Event-Horizon-Worker': '{env:EH_WORKER_KEY}' } },
+      },
+    });
+    vi.stubEnv('OPENCODE_CONFIG_CONTENT', '{ // comment\n}');
+    expect((await run('opencode', {})).openCode).toBe('{ // comment\n}');
+  });
+});
+
 describe('ClaudeCodeSpawner.buildCall', () => {
   it('asks for stream-json and names the role in batch mode', () => {
-    const { args } = ClaudeCodeSpawner.buildCall({ prompt: 'go', role: 'implementer' }, 'batch');
+    const { args } = ClaudeCodeSpawner.buildCall({ prompt: 'go', role: 'implementer' }, 'batch', 'mcp.json');
     expect(args.slice(0, 4)).toEqual(['-p', '--verbose', '--output-format', 'stream-json']);
     expect(args[args.indexOf('--append-system-prompt') + 1]).toContain('implementer');
     expect(args).not.toContain('--model');
   });
 
   it('stays readable in interactive mode', () => {
-    const { args } = ClaudeCodeSpawner.buildCall({ prompt: 'go' }, 'interactive');
-    expect(args).toEqual(['--allowedTools', expect.any(String), '--']);
+    const { args } = ClaudeCodeSpawner.buildCall({ prompt: 'go' }, 'interactive', 'mcp.json');
+    expect(args).toEqual(['--mcp-config', 'mcp.json', '--allowedTools', expect.any(String), '--']);
+  });
+});
+
+describe('OpenCode', () => {
+  it('is not replaced by crush, which has other options', async () => {
+    vi.stubEnv('PATH', bin);
+    installCli('crush');
+    expect(await createRegistry('opencode').spawn('opencode', { prompt: 'go', cwd: project })).toMatchObject({ status: 'unavailable' });
+    expect(fs.existsSync(path.join(dir, 'got.json'))).toBe(false);
+  });
+});
+
+describe('Cursor', () => {
+  const spawn = () => createRegistry('cursor').spawn('cursor', { prompt: 'go', cwd: project });
+
+  it('starts its agent CLI without a question and without trusting servers of the repository', async () => {
+    installCli('cursor-agent');
+    const options = ['-p', '--output-format', 'stream-json', '--force'];
+    expect((await run('cursor', {})).args).toEqual(options);
+    expect((await run('cursor', { model: 'sonnet-4' })).args).toEqual([...options, '--model', 'sonnet-4']);
+  });
+
+  it('never starts the editor or another program called agent', async () => {
+    vi.stubEnv('PATH', bin);
+    installCli('agent');
+    expect(await spawn()).toMatchObject({ status: 'unavailable', message: expect.stringMatching(/^The Cursor agent CLI \(cursor-agent\) is not installed.*cursor\.com\/install/) });
+    installCli('cursor');
+    expect(await createRegistry('cursor').getAvailableTypes()).toEqual([]);
+    expect(await spawn()).toMatchObject({ status: 'unavailable', message: expect.stringMatching(/^Only the Cursor editor is installed.*cursor\.com\/install/) });
+    expect(terminals).toEqual([]);
+    expect(fs.existsSync(path.join(dir, 'got.json'))).toBe(false);
+  });
+
+  it('is found where its installer puts it, also when PATH does not have that folder', async () => {
+    const folder = windows ? path.join(dir, 'cursor-agent') : path.join(dir, '.local', 'bin');
+    installCli('cursor-agent');
+    fs.mkdirSync(path.dirname(folder), { recursive: true });
+    fs.renameSync(bin, folder);
+    fs.mkdirSync(bin);
+    if (!windows) fs.writeFileSync(path.join(folder, 'cursor-agent'), `#!/bin/sh\nexec '${process.execPath}' '${path.join(folder, 'cli.js')}' "$@"\n`);
+    expect((await run('cursor', { prompt: 'found' })).input).toBe('found');
+  });
+
+  it('is not available when its name starts the Grok CLI', async () => {
+    vi.stubEnv('PATH', bin);
+    if (windows) {
+      fs.writeFileSync(path.join(bin, 'cursor-agent.cmd'), '@echo off\r\nrem cursor-agent-host-switch\r\n"%~dp0agent-host.exe" %*\r\n');
+    } else {
+      fs.writeFileSync(path.join(dir, 'agent-host'), '#!/bin/sh\n', { mode: 0o755 });
+      fs.symlinkSync(path.join(dir, 'agent-host'), path.join(bin, 'cursor-agent'));
+    }
+    expect(await spawn()).toMatchObject({ status: 'unavailable', message: expect.stringContaining('update --channel cursor') });
+  });
+
+  it.runIf(windows)('runs the newest version directly, so that stopping the worker stops it', async () => {
+    fs.writeFileSync(path.join(bin, 'cursor-agent.cmd'), [
+      '@echo off', 'setlocal enabledelayedexpansion', 'set "CURSOR_INVOKED_AS=%~nx0"', 'set "SCRIPT_DIR=%~dp0"',
+      '%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT_DIR%\\cursor-agent.ps1" %*', '',
+    ].join('\r\n'));
+    const names = ['2026.9.30-abc123', '2026.12.29-c9d2c23', '2026.12.29-10-20-30-c9d2c24', '2027.01.01-aaaaaa.new'];
+    for (const name of names) {
+      const folder = path.join(bin, 'versions', name);
+      fs.mkdirSync(folder, { recursive: true });
+      for (const file of ['node.exe', 'index.js']) fs.writeFileSync(path.join(folder, file), '');
+    }
+    const newest = path.join(bin, 'versions', names[2]);
+    expect(resolveCommand('cursor-agent')).toEqual({
+      fullPath: path.join(bin, 'cursor-agent.cmd'), bin: path.join(newest, 'node.exe'), prefix: [path.join(newest, 'index.js')],
+      env: { CURSOR_INVOKED_AS: 'cursor-agent.cmd' },
+    });
+    // Without a version only the launcher itself can tell what is wrong.
+    fs.rmSync(path.join(bin, 'versions'), { recursive: true });
+    expect(resolveCommand('cursor-agent')).toMatchObject({ viaCmd: true });
   });
 });
 

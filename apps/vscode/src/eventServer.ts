@@ -22,6 +22,9 @@ import {
   handleAuthorize as oauthHandleAuthorize,
   validateAccessToken,
   LOOPBACK_HOSTS,
+  WORKER_HEADER,
+  workerOfKey,
+  type McpAccess,
 } from './mcpOAuth.js';
 import { REPORT_ID } from './hookOutbox.js';
 import { REPORT_EVENT_PREFIX } from './hostMemory.js';
@@ -74,6 +77,13 @@ export function setServing(value: boolean): void {
 /** Awaited before the answers of /mcp, /lock and the hook reports. `stopEventServer` removes it. */
 export function setCommitBarrier(barrier: (() => Promise<void>) | null): void {
   commitBarrier = barrier;
+}
+
+let mcpAccess: McpAccess | null = null;
+
+/** Decides which programs may use /mcp. Set once; without it no program can sign in. */
+export function setMcpAccess(access: McpAccess | null): void {
+  mcpAccess = access;
 }
 
 /**
@@ -576,6 +586,18 @@ function isLocalRequest(req: http.IncomingMessage): boolean {
     && (origin === undefined || own.some((address) => origin.toLowerCase() === `http://${address}`));
 }
 
+function isRunningWorker(req: http.IncomingMessage, token: string): boolean {
+  const agentId = workerOfKey(req.headers[WORKER_HEADER.toLowerCase()], token);
+  return agentId !== null && spawnRegistry.getSpawnedAgent(agentId) !== undefined;
+}
+
+const NO_ACCESS: McpAccess = {
+  signIn: () => Promise.reject(new Error('Not ready')),
+  redeem: () => null,
+  use: () => false,
+  useKey: () => false,
+};
+
 const RETRY_SOON = { 'Retry-After': '1' };
 const PUBLIC_DOCUMENTS = ['/.well-known/oauth-authorization-server', '/logo.png'];
 const REPORTING_ROUTES = ['/claude', '/claude/inbox', '/copilot', '/opencode', '/cursor'];
@@ -674,12 +696,18 @@ function routeRequest(req: http.IncomingMessage, res: http.ServerResponse, send:
   }
 
   // ── /oauth/authorize (GET) ────────────────────────────────────────────
-  // Every valid request is approved and redirected back to the client's
-  // redirect_uri with a short-lived auth code. PKCE is required.
+  // The user is asked in the editor. Meanwhile the browser shows a page that
+  // sends this request again. PKCE is required.
   if (method === 'GET' && route === '/oauth/authorize') {
+    if (!mcpAccess || !authToken) {
+      send(503, JSON.stringify({ error: 'Server not ready' }), RETRY_SOON);
+      return;
+    }
     const query = new URL(req.url, 'http://localhost').searchParams;
-    const result = oauthHandleAuthorize(query);
-    send(result.status, JSON.stringify(result.response), result.headers ?? {});
+    oauthHandleAuthorize(query, mcpAccess).then(async ({ status, response, html, headers }) => {
+      await passCommitBarrier();
+      send(status, html ?? JSON.stringify(response), headers);
+    }).catch(fail);
     return;
   }
 
@@ -693,13 +721,13 @@ function routeRequest(req: http.IncomingMessage, res: http.ServerResponse, send:
     authToken !== null && bearer !== null && constantTimeEquals(bearer, authToken);
 
   // Per-route auth policy.
-  //   /mcp                 → JWT access token required (WWW-Authenticate on 401)
+  //   /mcp                 → JWT access token, a program's key or a running worker's key (WWW-Authenticate on 401)
   //   /oauth/token         → body-authenticated (client_secret validated by handler)
   //   /oauth/register      → open per RFC 7591 (gives no secret)
   //   all other routes     → startup-token-authenticated (header Bearer)
   if (route === '/mcp') {
-    if (authToken) {
-      const result = validateAccessToken(req.headers['authorization'], authToken);
+    if (authToken && !isRunningWorker(req, authToken)) {
+      const result = validateAccessToken(req.headers['authorization'], authToken, mcpAccess ?? NO_ACCESS);
       if (!result.valid) {
         const metadataUrl = `${issuer}/.well-known/oauth-protected-resource`;
         send(
@@ -753,9 +781,9 @@ function routeRequest(req: http.IncomingMessage, res: http.ServerResponse, send:
           send(503, JSON.stringify({ error: 'Server not ready' }));
           return;
         }
-        const result = oauthHandleToken(body, authToken, issuer);
-        send(result.status, JSON.stringify(result.response));
-        return;
+        const result = oauthHandleToken(body, authToken, issuer, mcpAccess ?? NO_ACCESS);
+        // The next host must know the program, or its tokens would not count there.
+        return passCommitBarrier().then(() => send(result.status, JSON.stringify(result.response)));
       }
 
       const cb = callbacks;

@@ -33,6 +33,7 @@ import { SharedKnowledgeStore } from '../sharedKnowledge';
 import { SpawnRegistry } from '../spawnRegistry';
 import { TokenAnalyzer } from '../tokenAnalyzer';
 import { TraceStore } from '../traceStore';
+import { NO_MCP_CLIENTS } from '../mcpClients';
 import { NO_VERIFY_APPROVALS } from '../verifyApprovals';
 
 const FAKE_TIMERS = { toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] as const };
@@ -97,6 +98,7 @@ function createManagers(): HostManagers {
     fileActivity: new FileActivityTracker(),
     hostMemory: new HostMemory(),
     verifyApprovals: new StateHolder(NO_VERIFY_APPROVALS),
+    mcpClients: new StateHolder(NO_MCP_CLIENTS),
     medals: new StateHolder(readMedals(null)),
     singularity: new StateHolder<Record<string, unknown> | null>(null),
   };

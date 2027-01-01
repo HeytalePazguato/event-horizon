@@ -1,8 +1,8 @@
 /**
  * Per-project graph database — a thin sql.js wrapper that holds ONLY the
- * project-graph tables (`graph_nodes`, `graph_edges`, `graph_file_state`,
- * `graph_nodes_fts`). One instance per workspace folder, persisted to
- * `<workspace>/.eh/graph.db` by `ProjectGraphLifecycle`.
+ * project-graph tables (`graph_nodes`, `graph_edges`, `graph_file_state`).
+ * One instance per workspace folder, persisted to `<workspace>/.eh/graph.db`
+ * by `ProjectGraphLifecycle`.
  *
  * Why a separate DB from `EventHorizonDB`:
  *   - Events / sessions / shared knowledge are intentionally cross-project
@@ -20,7 +20,7 @@ import initSqlJs, { type Database } from 'sql.js';
 import { databaseBytes } from '../persistence.js';
 import * as path from 'path';
 import * as fs from 'fs';
-import { GRAPH_SCHEMA_SQL, isKnownDefinition } from './schema.js';
+import { GRAPH_SCHEMA_SQL, GRAPH_VERSION, isKnownDefinition } from './schema.js';
 import { ProjectGraphStore } from './store.js';
 
 /**
@@ -93,14 +93,9 @@ export class ProjectGraphDB {
     db.run('PRAGMA journal_mode = MEMORY');
     db.run('PRAGMA synchronous = OFF');
 
-    // FTS5 may fail on older sql.js builds — apply graph schema in two
-    // phases so the non-FTS tables still land. ProjectGraphStore detects
-    // FTS availability and falls back to LIKE search.
-    try {
-      db.run(GRAPH_SCHEMA_SQL);
-    } catch {
-      /* FTS unavailable — non-FTS tables already created up to that point */
-    }
+    db.run(GRAPH_SCHEMA_SQL);
+    // A graph from a file keeps its number until it is built again.
+    if (!data) db.run(`PRAGMA user_version = ${GRAPH_VERSION}`);
 
     // A fresh DB has nothing on disk yet — flag dirty so the first save
     // tick writes the empty schema. Loading from a buffer means the disk

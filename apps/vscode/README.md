@@ -39,7 +39,9 @@ Your agent becomes the orchestrator. It analyzes the work, breaks it into parall
 | **Claude Code** | Yes | Yes | Yes | Yes | Yes |
 | **OpenCode** | Yes | Yes | Yes | Yes | Yes |
 | **GitHub Copilot** | Yes | Yes | -- | -- | Partial |
-| **Cursor** | Yes | Yes | -- | Yes | Yes |
+| **Cursor** | Yes | Yes | -- | Yes* | Yes |
+
+\* Cursor workers need the separate Cursor agent CLI (`cursor-agent`). The editor alone is not enough.
 
 One-click connect. MCP server auto-registered. Hooks auto-updated on every activation. Mix and match agents freely -- Claude orchestrating OpenCode workers is a first-class workflow.
 

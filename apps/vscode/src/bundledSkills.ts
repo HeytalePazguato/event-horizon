@@ -275,22 +275,22 @@ You are an implementation agent assigned to work on a shared plan coordinated th
 
 7. **Start working** — For each claimed task:
    a. Call \`eh_update_task\` with status \`in_progress\`
-   b. Implement the task
+   b. Implement the task. In code that you do not know, start with \`eh_curate_context({ agent_id, cwd: <your project folder>, task_description })\`, and before you change a function see who calls it with \`eh_query_graph({ agent_id, cwd: <your project folder>, op: 'callers', node_id: '<name or Class.method>' })\`: both cost less than grep. The callers of a method can be incomplete when it is called through a callback or an interface, so grep its name before you rename or remove it. Use grep also for constants, strings, JSX and rare names.
    c. **Self-verify before marking done:**
       - Read the task's acceptance criteria via \`eh_get_task\` (\`acceptanceCriteria\` field)
       - If a \`verifyCommand\` exists, run it (e.g. \`pnpm test\`, \`pnpm build\`) and check the result
-      - Call \`eh_file_activity({ sinceMs: taskStartMs })\` and merge the returned file paths into \`touchedFilesSet\` — this captures files touched during implementation and verification.
+      - Call \`eh_file_activity({ agent_id, sinceMs: taskStartMs })\` and merge the returned file paths into \`touchedFilesSet\` — this captures files touched during implementation and verification.
       - If verification passes → proceed to step d
       - If verification fails → attempt to fix the issue (up to 2 self-fix attempts), then re-run the verify command
       - If still failing after 2 fix attempts → call \`eh_update_task\` with status \`failed\` and a note explaining what went wrong and what you tried, then proceed to step f
    d. Call \`eh_update_task\` with status \`done\` and a note summarizing what you did. EH updates the plan file checkbox itself — do NOT edit the plan file. To update several tasks at once, pass \`task_ids\`.
    e. If you hit a problem, set status to \`failed\` with a note explaining why
    f. **Rescan the project graph (always — treat this as a finally block):**
-      - Do one final \`eh_file_activity({ sinceMs: taskStartMs })\` and merge into \`touchedFilesSet\`.
-      - If \`touchedFilesSet\` is **non-empty**: call \`eh_rescan_files({ cwd: <your project folder>, paths: [...touchedFilesSet], sinceMs: taskStartMs })\`. Add a line to your summary: \`"Refreshed N files in graph (M placeholders merged)"\` using the counts from the response.
+      - Do one final \`eh_file_activity({ agent_id, sinceMs: taskStartMs })\` and merge into \`touchedFilesSet\`.
+      - If \`touchedFilesSet\` is **non-empty**: call \`eh_rescan_files({ agent_id, cwd: <your project folder>, paths: [...touchedFilesSet], sinceMs: taskStartMs })\`. Add a line to your summary: \`"Refreshed N files in graph (M placeholders merged)"\` using the counts from the response.
       - If \`touchedFilesSet\` is **empty**: skip the call silently — nothing to rescan.
       - This step runs whether the task succeeded or failed — partial bytes that didn't pass \`verify\` still landed on disk; the graph should reflect them.
-      - Note: any \`eh_query_graph\` calls made during implementation reflect the *pre-task* graph snapshot — that is correct and intentional; workers should plan against the structure they were given.
+      - Until then the graph shows the code as it was before your task. Its answers have a \`stale\` note that names the files that changed since.
 
 8. **After completing ALL requested tasks** — Run the full verification pipeline before committing:
    \`\`\`bash
@@ -444,12 +444,13 @@ You are a researcher agent. Your job is to explore the codebase, gather context,
 
 1. Read the task description from your argument or from the plan (call \`eh_get_plan\` to see current tasks)
 
-2. **Query the project graph FIRST** — call \`eh_curate_context({ cwd: <absolute path of your project folder>, task_description })\` to get a token-budgeted slice of the project knowledge graph (code anchors, doc anchors, recent agent activity, relevant knowledge). If the response says "No project graph yet", continue to step 3 without it. With a graph present, treat the curated subgraph as your primary anchor: read the suggestedReads first, before broader exploration.
+2. **Query the project graph FIRST** — call \`eh_curate_context({ agent_id, cwd: <absolute path of your project folder>, task_description })\` to get the files, functions, calls and shared knowledge that matter for the task. The first files matter most: read those at the given lines before broader exploration. If the response says "No project graph yet", continue to step 3 without it.
+   For a question about one function or file, \`eh_query_graph\` (\`callers\`, \`explain\`, \`neighbors\`) costs less than grep and keeps methods with the same name apart. Use grep for constants, strings, JSX and rare names: the graph does not have them or is not cheaper.
 
 3. **Stand on prior agents' shoulders** — call \`eh_search_events\` for the task's key terms (file paths, function names, error messages). Event Horizon persists every event verbatim, so prior agent activity on related files is searchable. Examples:
-   - \`eh_search_events({ query: "auth.ts" })\` → see who touched it, what tools ran
-   - \`eh_search_events({ query: "TypeError", type: "agent.error" })\` → find prior failures
-   - \`eh_search_events({ query: "<feature name>", type: "task.complete" })\` → see if anyone already shipped this
+   - \`eh_search_events({ agent_id, query: "auth.ts" })\` → see who touched it, what tools ran
+   - \`eh_search_events({ agent_id, query: "TypeError", type: "agent.error" })\` → find prior failures
+   - \`eh_search_events({ agent_id, query: "<feature name>", type: "task.complete" })\` → see if anyone already shipped this
    Also call \`eh_read_shared\` to check if shared knowledge already covers your topic — don't re-discover what's documented.
 
 4. Explore relevant files using Read, Grep, and Glob (only after steps 2 + 3 — let the graph and prior work narrow your search)
@@ -603,17 +604,17 @@ You are a debugger agent. Your job is to diagnose bugs, trace root causes, and a
 1. Understand the bug (read task description, check plan via \`eh_get_plan\`)
 
 2. **Map the suspected code with the project graph FIRST** — call \`eh_query_graph\` to see structural context before diving into files. Pass \`cwd: <absolute path of your project folder>\` with each call:
-   - \`eh_query_graph({ op: 'search', query: '<function or file name>' })\` → find the node ID
-   - \`eh_query_graph({ op: 'callers', node_id: '<id>' })\` → who calls into the suspect code
-   - \`eh_query_graph({ op: 'recent_activity', file_path: '<path>' })\` → which agents touched this file recently
-   - \`eh_query_graph({ op: 'explain', node_id: '<id>' })\` → full neighborhood + rationale
-   If the response says "No project graph yet", continue to step 3 without it.
+   - \`eh_query_graph({ agent_id, op: 'search', query: '<names or plain words>' })\` → where it is, if you do not know the name
+   - \`eh_query_graph({ agent_id, op: 'callers', node_id: '<name, Class.method or path:line>' })\` → who calls into the suspect code, with the lines
+   - \`eh_query_graph({ agent_id, op: 'explain', node_id: '<the same, or a path>' })\` → what it calls, its class, or what a file declares
+   - \`eh_query_graph({ agent_id, op: 'recent_activity', file_path: '<path>' })\` → which agents touched this file recently
+   These cost less than grep. Use grep for error texts, constants, JSX and rare names, which the graph does not have or does not answer cheaper. If the response says "No project graph yet", continue to step 3 without it.
 
 3. **Search prior agent activity** — Event Horizon persists every event from every agent. Use \`eh_search_events\` to find context the bug report alone won't give you:
-   - \`eh_search_events({ query: "<error message excerpt>" })\` → has this error appeared before? in what context?
-   - \`eh_search_events({ query: "<file or function name>", type: "tool.call" })\` → what tools touched the suspect code recently?
-   - \`eh_search_events({ query: "<feature name>", type: "task.fail" })\` → prior failures on similar work?
-   - \`eh_search_events({ query: "<file>", type: "file.write" })\` → who last wrote to this file, when?
+   - \`eh_search_events({ agent_id, query: "<error message excerpt>" })\` → has this error appeared before? in what context?
+   - \`eh_search_events({ agent_id, query: "<file or function name>", type: "tool.call" })\` → what tools touched the suspect code recently?
+   - \`eh_search_events({ agent_id, query: "<feature name>", type: "task.fail" })\` → prior failures on similar work?
+   - \`eh_search_events({ agent_id, query: "<file>", type: "file.write" })\` → who last wrote to this file, when?
    This often surfaces the introducing change in seconds vs hours of git blame archaeology.
 
 4. Reproduce the issue if possible (run relevant commands)
@@ -761,37 +762,26 @@ Present your analysis first, then offer these optimizations (with user approval)
 
 ## Step 3 — Curate per-task slice (only when called WITH a task description)
 
-If the user invoked this skill with a task description as the argument (e.g. \`/eh:optimize-context "fix the auth bug"\`), call \`eh_curate_context({ cwd: <your project folder>, task_description: <arg>, token_budget: 4000 })\` and present the returned slice as a structured summary:
+If the user invoked this skill with a task description as the argument (e.g. \`/eh:optimize-context "fix the auth bug"\`), call \`eh_curate_context({ agent_id, cwd: <your project folder>, task_description: <arg>, token_budget: 4000 })\` and present the returned slice as a structured summary:
 
 \`\`\`
 Curated context for: "<task description>"
-Token budget: 4000 (estimated <X> used)
+Size: <tokens> of 4000 tokens<, not shown: the counts of \`cut\`>
 
-CODE ANCHORS (<N> nodes)
-  <label>     <sourceFile>:<location>
-  ...
+FILES, the most relevant first
+  <file>   <name>:<line>, ...
 
-DOC ANCHORS (<N> nodes)
-  <heading>   <sourceFile>
-  ...
+CALLS
+  <caller> > <callee>
+
+KNOWLEDGE
+  <entry>
 
 RECENT AGENT ACTIVITY (last 7 days)
-  <timestamp>  <agent> <task title>
-                 touched/authored <file>
-                 note: <text>
-  ...
-
-RELEVANT KNOWLEDGE
-  <tier> <key> — <value>
-  ...
-
-SUGGESTED READS
-  1. <file>
-  2. <file>
-  ...
+  <file>   <agents>
 \`\`\`
 
-Tell the agent (or remind the user): operate on the suggestedReads first; the curated subgraph is the high-signal slice for this task.
+Tell the agent (or remind the user) to read the first files at the given lines. If the answer has a \`note\` that files changed, say so.
 
 If invoked without a task argument, skip this step.
 
@@ -858,15 +848,15 @@ For each batch of ready tasks:
      - The task title and description from the plan
      - The acceptance criteria
      - The verify command
-     - The file paths to modify
+     - The file paths to modify. If the plan does not name them, get them with \`eh_curate_context({ agent_id, cwd: <your project folder>, task_description })\`, which costs less than searching with grep; for a constant or a text use grep
      - Instruction to use \`/eh:work-on-plan\` skill with the specific task ID
 
    Spawn as many parallel agents as there are independent ready tasks (up to 5 at a time to avoid overload).
 
 2. **Check messages FIRST, then status** — Every 30-60 seconds, pull worker failure notifications BEFORE polling the team status:
    1. Call \`eh_get_messages\` (also surfaces plan-sync rejection messages) — Event Horizon pushes \`⚠️ Worker X reported an error on task Y\` and \`⚠️ Worker X failed a task Y\` messages here whenever a worker fires \`agent.error\` or \`task.fail\`. You MUST read these every cycle, or you'll silently miss worker failures. These are \`kind: "system"\`; routine tool errors are deliberately not reported here, and a repeat of the same failure is suppressed for 60s, so every message you see is a distinct problem worth acting on.
-   2. Call \`eh_get_plan({ since_revision })\` and \`eh_get_team_status\` to see which tasks changed status, which agents are still working, any blockers.
-   3. Call \`eh_file_activity({ sinceMs: orchestrationStartMs })\` — merge the returned file paths into \`touchedFilesSet\`. Doing this every cycle keeps the set current so the final rescan is accurate even when the orchestration is interrupted mid-run.
+   2. Call \`eh_get_plan({ agent_id, since_revision })\` and \`eh_get_team_status\` to see which tasks changed status, which agents are still working, any blockers.
+   3. Call \`eh_file_activity({ agent_id, sinceMs: orchestrationStartMs })\` — merge the returned file paths into \`touchedFilesSet\`. Doing this every cycle keeps the set current so the final rescan is accurate even when the orchestration is interrupted mid-run.
 
 3. **Handle failures** — When you see a failure notification from step 2:
    - Read the failure note via \`eh_get_task\` for full context
@@ -885,8 +875,8 @@ When all requested tasks are done (or failed with no more retries) — **and als
 4. Report to the user: what completed, what failed, what needs attention
 5. If the user asked to commit, stage the changes, commit with a descriptive message, and push
 6. **Rescan the project graph (always — treat this as a finally block)**:
-   - Do one final \`eh_file_activity({ sinceMs: orchestrationStartMs })\` to catch any last-minute changes and merge into \`touchedFilesSet\`.
-   - If \`touchedFilesSet\` is **non-empty**: call \`eh_rescan_files({ cwd: <your project folder>, paths: [...touchedFilesSet], sinceMs: orchestrationStartMs })\`. Add a line to your summary: \`"Refreshed N files in graph (M placeholders merged)"\` using the counts from the response.
+   - Do one final \`eh_file_activity({ agent_id, sinceMs: orchestrationStartMs })\` to catch any last-minute changes and merge into \`touchedFilesSet\`.
+   - If \`touchedFilesSet\` is **non-empty**: call \`eh_rescan_files({ agent_id, cwd: <your project folder>, paths: [...touchedFilesSet], sinceMs: orchestrationStartMs })\`. Add a line to your summary: \`"Refreshed N files in graph (M placeholders merged)"\` using the counts from the response.
    - If \`touchedFilesSet\` is **empty**: skip the call silently — nothing to rescan.
    - This step runs regardless of how the scope ended: normal completion, partial abort, or user interruption. An interrupted run still gets a partial-but-current graph instead of a fully-stale one.
    - Multi-phase orchestration runs this **exactly once** at the very end, not after each phase.
@@ -902,7 +892,7 @@ When all requested tasks are done (or failed with no more retries) — **and als
 - **Update task statuses** — Call \`eh_update_task\` to mark tasks as they progress. Workers should do this themselves, but verify via \`eh_get_team_status\`. Workers never edit the plan file; EH writes \`[x]\` itself when a task is marked done.
 - **Edit the plan file directly to add or change tasks** — Use the Edit tool on the plan \`.md\`. EH watches the file and picks changes up automatically. NEVER call \`eh_load_plan\` again after editing. NEVER renumber or reuse a task ID: new tasks get new IDs, even if an old one was removed.
 - **Remove claimed work with \`eh_cancel_task\`** — Don't delete a claimed task from the file. Call \`eh_cancel_task({ task_id, reason, agent_id })\`: an unclaimed task is removed immediately; a claimed or in-progress one enters \`cancelling\`, the worker is told to stop and confirms with \`eh_update_task(status: "aborted")\`, and only then is the task removed and its dependents unblocked.
-- **Poll cheaply** — Call \`eh_get_plan({ since_revision: <last revision> })\` (the \`revision\` from your previous plan response) instead of re-reading the full plan; add \`status\`, \`task_ids\` or \`fields\` filters to keep output compact. \`unchanged: true\` means nothing to do. Use \`eh_get_task\` for one task's detail.
+- **Poll cheaply** — Call \`eh_get_plan({ agent_id, since_revision: <last revision> })\` (the \`revision\` from your previous plan response) instead of re-reading the full plan; add \`status\`, \`task_ids\` or \`fields\` filters to keep output compact. \`unchanged: true\` means nothing to do. Use \`eh_get_task\` for one task's detail.
 - **Check the inbox for plan-sync rejections** — If EH cannot apply one of your plan-file edits (e.g. a reused or renumbered ID), it sends a rejection message. Read it via \`eh_get_messages\` and fix the file.
 - **Always rescan at scope-end** — \`eh_rescan_files\` is a finally-block obligation, not a nice-to-have. Run it even when tasks fail or the user interrupts — a partial rescan is better than a stale graph. The single rescan at the very end covers the full scope; do not call it per-phase in a multi-phase run.
 `,

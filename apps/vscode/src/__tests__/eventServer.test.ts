@@ -29,17 +29,47 @@ import {
   _clearSeenReports,
   _getMcpServer,
   _setMcpServer,
+  setMcpAccess,
+  spawnRegistry,
   lockManager,
   messageQueue,
   MAX_BODY_BYTES,
 } from '../eventServer.js';
 import { assertPortNotBusy } from '../port.js';
-import { signJwt, verifyJwt } from '../mcpOAuth.js';
+import { signJwt, verifyJwt, WORKER_HEADER, workerKey } from '../mcpOAuth.js';
+import { createKey, listClients, McpClients, NO_MCP_CLIENTS, removeClient, type McpClientsState, type SignInAnswer, type SignInQuestion } from '../mcpClients.js';
+import { StateHolder } from '../session/slices.js';
+import { WindowRegistry } from '../session/windowRegistry.js';
 import { NO_PLAN_ID } from '../mcpServer.js';
 import { HostLink } from '../session/hostLink.js';
 import { ReplicaLink } from '../session/replicaLink.js';
 import { StateHub } from '../session/stateHub.js';
 import type { WindowInfo } from '../session/protocol.js';
+
+// ── Who may use the tools ───────────────────────────────────────────────────
+
+let clients: StateHolder<McpClientsState>;
+let questions: Array<SignInQuestion & { answer(answer: SignInAnswer | null): void }>;
+
+/** One window, which is the host. */
+function useClients(): void {
+  clients = new StateHolder(NO_MCP_CLIENTS);
+  questions = [];
+  const windows = new WindowRegistry();
+  windows.set({ windowId: 'w', editorName: 'Editor', extensionVersion: '1', folders: [] });
+  const handlers = new Map<string, (params: unknown, windowId: string) => unknown>();
+  const inWindow = new Map<string, (params: unknown) => unknown>();
+  setMcpAccess(new McpClients({
+    windowId: 'w', state: clients, windows, isHost: () => true, secret: () => 'secret', waitMs: 30_000, tellLate: () => {},
+    ask: (question) => new Promise((resolve) => { questions.push({ ...question, answer: resolve }); }),
+    requests: {
+      handle: (method, run) => { handlers.set(method, run); },
+      handleInWindow: (method, run) => { inWindow.set(method, run); },
+      requestWindow: async (_id, method, params) => inWindow.get(method)!(params),
+      request: async (method, params) => handlers.get(method)!(params, 'w'),
+    },
+  }));
+}
 
 // ── Test HTTP server on random port ─────────────────────────────────────────
 
@@ -231,6 +261,8 @@ describe('HTTP server', () => {
 
   describe('OAuth 2.1 (RFC 6749/8414/7591/9728)', () => {
     const SECRET = 'test-startup-token-abcdef0123456789';
+    beforeEach(useClients);
+    afterEach(() => setMcpAccess(null));
 
     it('serves RFC 9728 protected-resource metadata publicly (GET, no auth)', async () => {
       _setAuthToken(SECRET);
@@ -249,13 +281,14 @@ describe('HTTP server', () => {
       const body = res.body as Record<string, unknown>;
       expect(body.grant_types_supported).toEqual(['authorization_code', 'refresh_token', 'client_credentials']);
       expect(body.response_types_supported).toEqual(['code']);
-      expect(body.code_challenge_methods_supported).toEqual(['S256', 'plain']);
+      expect(body.code_challenge_methods_supported).toEqual(['S256']);
       expect(typeof body.authorization_endpoint).toBe('string');
       expect(typeof body.token_endpoint).toBe('string');
       expect(typeof body.registration_endpoint).toBe('string');
     });
 
     it.each(['', '?redirect_uri=abc', '?redirect_uri=http://evil.example/cb'])('/oauth/authorize%s gets 400', async (query) => {
+      _setAuthToken(SECRET);
       const res = await get(`/oauth/authorize${query}`);
       expect(res.status).toBe(400);
       expect((res.body as { error: string }).error).toBe('invalid_request');
@@ -377,7 +410,14 @@ describe('HTTP server', () => {
         code_challenge: challenge,
         code_challenge_method: 'S256',
       }).toString()}`;
-      const authRes = await get(authUrl);
+      const page = await get(authUrl);
+      expect(page.status).toBe(200);
+      expect(page.headers['content-type']).toContain('text/html');
+      expect(questions).toMatchObject([{ clientId, name: 'Test Client', redirectUri: 'http://localhost:9999/cb' }]);
+      expect(page.body).toContain(questions[0].code);
+      const authPromise = get(authUrl);
+      questions[0].answer('allow');
+      const authRes = await authPromise;
       expect(authRes.status).toBe(302);
       const loc = String(authRes.headers.location ?? '');
       const code = new URL(loc).searchParams.get('code')!;
@@ -401,6 +441,74 @@ describe('HTTP server', () => {
       // should have passed (not 401). Accept either 503 or 500.
       expect([500, 503]).toContain(mcpRes.status);
       expect(mcpRes.headers['www-authenticate']).toBeUndefined();
+
+      // Step 5: the refresh asks nobody
+      const { refresh_token } = tokenRes.body as { refresh_token: string };
+      const refresh = () => post('/oauth/token', { grant_type: 'refresh_token', refresh_token, client_id: clientId });
+      expect((await refresh()).status).toBe(200);
+      expect(questions).toHaveLength(1);
+
+      // Step 6: the user removes the program, which ends both tokens at once
+      const [program] = listClients(clients);
+      expect(program).toMatchObject({ name: 'Test Client', kind: 'login', lastUsed: expect.any(Number) });
+      removeClient(clients, program.id);
+      expect((await post('/mcp', {}, { Authorization: `Bearer ${accessToken}` })).status).toBe(401);
+      expect(await refresh()).toMatchObject({ status: 400, body: { error: 'invalid_grant' } });
+    });
+
+    it('a key opens /mcp and no other route, until the user removes it', async () => {
+      _setAuthToken(SECRET);
+      const headers = { Authorization: `Bearer ${createKey(clients, 'my-agent')}` };
+      expect((await post('/mcp', {}, headers)).status).toBe(503); // no MCP server here, but not 401
+      for (const route of ['/claude', '/claude/inbox', '/copilot', '/opencode', '/cursor', '/events', '/lock', '/lock/status', '/otlp/v1/logs']) {
+        expect([route, (await post(route, { hook_event_name: 'Stop', session_id: 's' }, headers)).status]).toEqual([route, 401]);
+      }
+      expect(receivedEvents).toHaveLength(0);
+      removeClient(clients, listClients(clients)[0].id);
+      expect((await post('/mcp', {}, headers)).status).toBe(401);
+    });
+
+    it('a worker needs no sign-in, and its key ends with it', async () => {
+      _setAuthToken(SECRET);
+      const call = async (key: string, route = '/mcp') => (await post(route, {}, { [WORKER_HEADER]: key })).status;
+      const key = workerKey('claude-1-a', SECRET);
+      expect(await call(key)).toBe(401);
+      spawnRegistry.adopt('claude-1-a', { type: 'claude-code', terminalName: 'x', role: 'worker', taskId: '', spawnedAt: 1 });
+      spawnRegistry.adopt('claude-1-b', { type: 'claude-code', terminalName: 'x', role: 'worker', taskId: '', spawnedAt: 1 });
+      try {
+        expect(await call(key)).toBe(503); // no MCP server here, but not 401
+        expect(await call(key, '/claude')).toBe(401);
+        const [, proof] = key.split('.');
+        for (const wrong of [`claude-1-b.${proof}`, 'claude-1-a', 'claude-1-a.', `${key}x`, workerKey('claude-1-a', 'other'), '${env:EH_WORKER_KEY}', '']) {
+          expect([wrong, await call(wrong)]).toEqual([wrong, 401]);
+        }
+        spawnRegistry.end('claude-1-a', 'process-exit');
+        expect(await call(key)).toBe(401);
+        expect(questions).toEqual([]);
+      } finally {
+        spawnRegistry.end('claude-1-a', 'process-exit');
+        spawnRegistry.end('claude-1-b', 'process-exit');
+      }
+    });
+
+    it('the unknown worker key that the editor of Cursor sends does not hinder its sign-in', async () => {
+      _setAuthToken(SECRET);
+      const headers = { Authorization: `Bearer ${createKey(clients, 'x')}`, [WORKER_HEADER]: '${env:EH_WORKER_KEY}' };
+      expect((await post('/mcp', {}, headers)).status).toBe(503);
+    });
+
+    it('client_credentials needs no question', async () => {
+      _setAuthToken(SECRET);
+      const res = await post('/oauth/token', { grant_type: 'client_credentials', client_id: 'script', client_secret: SECRET });
+      const { access_token } = res.body as { access_token: string };
+      expect((await post('/mcp', {}, { Authorization: `Bearer ${access_token}` })).status).toBe(503);
+      expect(questions).toEqual([]);
+    });
+
+    it('nobody can sign in before the clients are known', async () => {
+      _setAuthToken(SECRET);
+      setMcpAccess(null);
+      expect((await get('/oauth/authorize')).status).toBe(503);
     });
 
     it('returns 401 + WWW-Authenticate with resource_metadata on /mcp without JWT', async () => {

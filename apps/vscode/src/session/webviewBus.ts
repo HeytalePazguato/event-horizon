@@ -38,6 +38,7 @@ export const MESSAGE_SCOPE = {
   'knowledge-update': 'host',
   'marketplace-search-error': 'window',
   'marketplace-search-results': 'window',
+  'mcp-clients-update': 'host',
   'mcp-servers-update': 'host',
   'open-plan-task': 'window',
   'orchestrator-update': 'host',
@@ -71,6 +72,10 @@ export const MESSAGE_SCOPE = {
   'knowledge-delete': 'host',
   'knowledge-edit': 'host',
   'marketplace-search': 'window',
+  'mcp-client-remove': 'host',
+  'mcp-clients-ask': 'host',
+  // The key is shown by the editor and never reaches the tab.
+  'mcp-key-create': 'window',
   'move-skill': 'window',
   'open-marketplace-url': 'window',
   'open-skill-file': 'window',

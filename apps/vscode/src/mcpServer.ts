@@ -24,9 +24,11 @@ import type { TraceSpan, TraceStore, SpanType } from './traceStore.js';
 import type { ModelTierManager } from './modelTierManager.js';
 import type { TokenAnalyzer } from './tokenAnalyzer.js';
 import type { FileReadCache } from './fileReadCache.js';
-import type { ProjectGraphLifecycle, GraphNodeType, RelationType, ScanRegistry } from './projectGraph/index.js';
+import type { ProjectGraphLifecycle, GraphNodeType, GraphTag, RelationType, ScanRegistry } from './projectGraph/index.js';
 import type { ProjectGraphScanner } from './projectGraph/scanner.js';
-import { GraphQueryEngine } from './projectGraph/queryEngine.js';
+import { GraphFreshness, staleNote } from './projectGraph/freshness.js';
+import { answerGraphQuestion } from './projectGraph/graphAnswers.js';
+import { GraphQueryEngine, type Direction } from './projectGraph/queryEngine.js';
 import { normalizeSourceFile, type PlanBoard, type TaskStatus } from './planBoard.js';
 import type { MergeDiff } from './planMerge.js';
 import { queryPlan, taskDetail, type PlanQueryField } from './planQuery.js';
@@ -67,20 +69,23 @@ export interface McpToolDef {
   inputSchema: Record<string, unknown>;
 }
 
-/** How the caller of a graph tool names its project. */
-const GRAPH_PROJECT_PARAMS = {
-  agent_id: { type: 'string', description: 'Your agent/session ID. The tool uses the graph of the project you work in.' },
-  cwd: { type: 'string', description: 'Absolute path of your project folder. Needed when several projects are open and agent_id is missing or unknown.' },
+/** These descriptions are in most tools, and agents pay for each of them, so they are short. */
+const AGENT_ID_PARAM = { agent_id: { type: 'string', description: 'Your session ID' } };
+const ORCHESTRATOR_ID_PARAM = { agent_id: { type: 'string', description: 'Your session ID; you must be the orchestrator' } };
+const AGENT_NAME_PARAM = { agent_name: { type: 'string', description: 'Your display name' } };
+/** `eh_get_plan` tells which one that is. */
+const PLAN_ID_PARAM = { plan_id: { type: 'string', description: 'Default: your own plan' } };
+const CALLER_CWD_PARAM = {
+  cwd: { type: 'string', description: 'Absolute path of your project folder, in case your agent_id is unknown' },
 };
 
-const CALLER_CWD_PARAM = {
-  cwd: { type: 'string', description: 'Absolute path of your project folder. Needed when several projects are open and your agent_id is unknown.' },
-};
+/** How the caller of a graph tool names its project. */
+const GRAPH_PROJECT_PARAMS = { ...AGENT_ID_PARAM, ...CALLER_CWD_PARAM };
 
 /** For tools that return only results of the caller's workspace unless it names another project. */
 const READ_SCOPE_PARAMS = {
   ...CALLER_CWD_PARAM,
-  project: { type: 'string', description: 'Name or absolute path of another project, to read it instead of your workspace.' },
+  project: { type: 'string', description: 'Name or absolute path of another project to read instead' },
 };
 
 export const MCP_TOOLS: McpToolDef[] = [
@@ -91,7 +96,7 @@ export const MCP_TOOLS: McpToolDef[] = [
       type: 'object',
       properties: {
         file_path: { type: 'string', description: 'Absolute or relative file path to check' },
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
       },
       required: ['file_path', 'agent_id'],
     },
@@ -103,8 +108,8 @@ export const MCP_TOOLS: McpToolDef[] = [
       type: 'object',
       properties: {
         file_path: { type: 'string', description: 'File to lock' },
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
-        agent_name: { type: 'string', description: 'Human-readable agent name' },
+        ...AGENT_ID_PARAM,
+        ...AGENT_NAME_PARAM,
         reason: { type: 'string', description: 'Why you need this file (shown to other agents)' },
       },
       required: ['file_path', 'agent_id'],
@@ -117,7 +122,7 @@ export const MCP_TOOLS: McpToolDef[] = [
       type: 'object',
       properties: {
         file_path: { type: 'string', description: 'File to unlock' },
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
       },
       required: ['file_path', 'agent_id'],
     },
@@ -128,7 +133,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID (for context)' },
+        ...AGENT_ID_PARAM,
       },
       required: ['agent_id'],
     },
@@ -142,7 +147,7 @@ export const MCP_TOOLS: McpToolDef[] = [
         file_path: { type: 'string', description: 'Optional: filter to a specific file' },
         sinceMs: { type: 'number', description: 'Optional: only activity after this timestamp (epoch ms)' },
         limit: { type: 'number', description: 'Max entries (default 20, or 100 with sinceMs; at most 500)' },
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
         ...READ_SCOPE_PARAMS,
       },
       required: ['agent_id'],
@@ -155,8 +160,8 @@ export const MCP_TOOLS: McpToolDef[] = [
       type: 'object',
       properties: {
         file_path: { type: 'string', description: 'File to wait for' },
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
-        agent_name: { type: 'string', description: 'Human-readable agent name' },
+        ...AGENT_ID_PARAM,
+        ...AGENT_NAME_PARAM,
         timeout_seconds: { type: 'number', description: 'Max wait time in seconds (default 30, max 60)' },
       },
       required: ['file_path', 'agent_id'],
@@ -165,27 +170,27 @@ export const MCP_TOOLS: McpToolDef[] = [
   // ── Plan coordination tools ──────────────────────────────────────────────
   {
     name: 'eh_load_plan',
-    description: 'Load a plan from a markdown file. Pass file_path (relative to your own working directory, or an absolute path in your project). Your project does not have to be open in the editor. EH reads and watches the file; edits to the file are picked up automatically, so do not call this again after editing it. Loading a path that is already loaded merges by task ID (claims and notes are kept). Returns a compact summary (no task list); use eh_get_plan to read tasks. `content` is a legacy fallback for when no file exists.',
+    description: 'Load a plan from a markdown file. Pass file_path (relative to your own working directory, or an absolute path in your project). Your project does not have to be open in the editor. EH reads and watches the file; edits to the file are picked up automatically, so do not call this again after editing it. Loading a path that is already loaded merges by task ID (claims and notes are kept). Returns a compact summary (no task list); use eh_get_plan to read tasks.',
     inputSchema: {
       type: 'object',
       properties: {
-        file_path: { type: 'string', description: 'Path to the plan .md file (preferred): relative to your own working directory, or an absolute path in your project or an open workspace folder' },
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        file_path: { type: 'string', description: 'Path to the plan .md file (preferred); it can also be in an open workspace folder' },
+        ...AGENT_ID_PARAM,
         ...CALLER_CWD_PARAM,
         plan_id: { type: 'string', description: 'Optional: ID of an existing inline (content-loaded) plan to bind to file_path. Its state is merged and kept.' },
-        content: { type: 'string', description: 'Legacy fallback: markdown content of the plan. Ignored when file_path is given. Do not paste plan content when a file exists.' },
+        content: { type: 'string', description: 'Legacy fallback: the markdown itself. Ignored when file_path is given' },
       },
       required: ['agent_id'],
     },
   },
   {
     name: 'eh_get_plan',
-    description: 'Get a plan by ID, or your own plan if no ID is given (never the plan of another project). Default output is compact: each task has only id, title, status, assignee, blockedBy, plus plan-wide counts and a revision number. Filter with status / task_ids, add columns with fields, and pass since_revision with the last revision you saw to get only tasks changed since then, plus removed: [ids] for tasks deleted since then (unchanged: true when nothing changed). Use eh_get_task for one task\'s full detail.',
+    description: 'Get a plan by ID, or your own plan if no ID is given: the one you hold a task in, orchestrate, or the latest of your project (never the plan of another project). Default output is compact: each task has only id, title, status, assignee, blockedBy, plus plan-wide counts and a revision number. Filter with status / task_ids, add columns with fields, and pass since_revision with the last revision you saw to get only tasks changed since then, plus removed: [ids] for tasks deleted since then (unchanged: true when nothing changed). Use eh_get_task for one task\'s full detail.',
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
-        plan_id: { type: 'string', description: 'Plan ID (optional — defaults to your own plan: the one you hold a task in, orchestrate, or the latest of your project)' },
+        ...AGENT_ID_PARAM,
+        ...PLAN_ID_PARAM,
         status: { type: 'array', items: { type: 'string', enum: ['pending', 'claimed', 'in_progress', 'done', 'failed', 'blocked', 'cancelling', 'aborted'] }, description: 'Only return tasks with one of these statuses' },
         task_ids: { type: 'array', items: { type: 'string' }, description: 'Only return these task IDs' },
         since_revision: { type: 'number', description: 'Only return tasks changed after this revision. Pass the revision from your last eh_get_plan / eh_load_plan / eh_update_task response.' },
@@ -201,8 +206,8 @@ export const MCP_TOOLS: McpToolDef[] = [
       type: 'object',
       properties: {
         task_id: { type: 'string', description: 'Task ID from the plan' },
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
-        plan_id: { type: 'string', description: 'Plan ID (optional — defaults to your own plan: the one you hold a task in, orchestrate, or the latest of your project)' },
+        ...AGENT_ID_PARAM,
+        ...PLAN_ID_PARAM,
       },
       required: ['task_id', 'agent_id'],
     },
@@ -215,9 +220,9 @@ export const MCP_TOOLS: McpToolDef[] = [
       properties: {
         task_id: { type: 'string', description: 'Task ID to cancel' },
         reason: { type: 'string', description: 'Why the task is being cancelled (shown to the assignee)' },
-        agent_id: { type: 'string', description: 'Your agent/session ID (must be the plan orchestrator)' },
+        ...ORCHESTRATOR_ID_PARAM,
         ...CALLER_CWD_PARAM,
-        plan_id: { type: 'string', description: 'Plan ID (optional — defaults to your own plan: the one you hold a task in, orchestrate, or the latest of your project)' },
+        ...PLAN_ID_PARAM,
       },
       required: ['task_id', 'reason', 'agent_id'],
     },
@@ -228,7 +233,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
       },
       required: ['agent_id'],
     },
@@ -240,11 +245,11 @@ export const MCP_TOOLS: McpToolDef[] = [
       type: 'object',
       properties: {
         task_id: { type: 'string', description: 'Task ID from the plan (optional — omit to auto-select the best task)' },
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
         ...CALLER_CWD_PARAM,
-        agent_name: { type: 'string', description: 'Human-readable agent name' },
+        ...AGENT_NAME_PARAM,
         agent_type: { type: 'string', description: 'Your agent type (claude-code, opencode, copilot). Required when task_id is omitted for auto-selection.' },
-        plan_id: { type: 'string', description: 'Plan ID (optional — defaults to your own plan: the one you hold a task in, orchestrate, or the latest of your project)' },
+        ...PLAN_ID_PARAM,
       },
       required: ['agent_id'],
     },
@@ -257,12 +262,12 @@ export const MCP_TOOLS: McpToolDef[] = [
       properties: {
         task_id: { type: 'string', description: 'Task ID from the plan' },
         task_ids: { type: 'array', items: { type: 'string' }, description: 'Alternative to task_id: update several tasks with the same status/note' },
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
         ...CALLER_CWD_PARAM,
-        agent_name: { type: 'string', description: 'Human-readable agent name' },
+        ...AGENT_NAME_PARAM,
         status: { type: 'string', enum: ['in_progress', 'done', 'failed', 'blocked', 'aborted'], description: 'New task status' },
         note: { type: 'string', description: 'Optional note for other agents' },
-        plan_id: { type: 'string', description: 'Plan ID (optional — defaults to your own plan: the one you hold a task in, orchestrate, or the latest of your project)' },
+        ...PLAN_ID_PARAM,
       },
       required: ['agent_id', 'status'],
     },
@@ -274,7 +279,7 @@ export const MCP_TOOLS: McpToolDef[] = [
       type: 'object',
       properties: {
         plan_id: { type: 'string', description: 'Plan ID to archive' },
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
         ...CALLER_CWD_PARAM,
       },
       required: ['plan_id', 'agent_id'],
@@ -287,7 +292,7 @@ export const MCP_TOOLS: McpToolDef[] = [
       type: 'object',
       properties: {
         plan_id: { type: 'string', description: 'Plan ID to delete' },
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
         ...CALLER_CWD_PARAM,
       },
       required: ['plan_id', 'agent_id'],
@@ -315,7 +320,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
         handle: { type: 'string', description: 'Desired handle: 1-32 chars, starts alphanumeric, letters/digits/dot/dash/underscore only' },
       },
       required: ['agent_id', 'handle'],
@@ -327,8 +332,8 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
-        kind: { type: 'string', enum: ['peer', 'system', 'all'], description: 'peer = messages another Event Horizon-connected agent session sent you via eh_send_message (findings, context, questions, coordination — any content), system = Event Horizon\'s own generated notices, all = both (default). Use "peer" to read agent traffic without wading through system notices.' },
+        ...AGENT_ID_PARAM,
+        kind: { type: 'string', enum: ['peer', 'system', 'all'], description: 'peer = messages of other agents (eh_send_message), system = notices of Event Horizon itself, all = both (default)' },
         from_agent_id: { type: 'string', description: 'Only messages from this sender ID' },
         exclude_from: { type: 'string', description: 'Drop messages from this sender ID (e.g. "event-horizon")' },
         limit: { type: 'number', description: 'Max messages to return (default 50, max 200)' },
@@ -343,7 +348,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
       },
       required: ['agent_id'],
     },
@@ -354,7 +359,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
         role_id: { type: 'string', description: 'Role ID to assign (e.g. researcher, planner, implementer)' },
         agent_type: { type: 'string', description: 'Agent type to assign (e.g. claude-code, copilot, opencode)' },
       },
@@ -367,7 +372,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
         agent_type: { type: 'string', description: 'Agent type to get profile for (e.g. claude-code, copilot)' },
       },
       required: ['agent_id', 'agent_type'],
@@ -379,7 +384,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
         role_id: { type: 'string', description: 'Role ID to get recommendations for' },
       },
       required: ['agent_id', 'role_id'],
@@ -394,10 +399,10 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
         ...CALLER_CWD_PARAM,
         task_id: { type: 'string', description: 'Task ID to verify (must be in done status)' },
-        plan_id: { type: 'string', description: 'Plan ID (optional, defaults to your own plan: the one you hold a task in, orchestrate, or the latest of your project)' },
+        ...PLAN_ID_PARAM,
       },
       required: ['agent_id', 'task_id'],
     },
@@ -408,10 +413,10 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
         ...CALLER_CWD_PARAM,
         task_id: { type: 'string', description: 'ID of the failed task to retry' },
-        plan_id: { type: 'string', description: 'Plan ID (optional, defaults to your own plan: the one you hold a task in, orchestrate, or the latest of your project)' },
+        ...PLAN_ID_PARAM,
       },
       required: ['agent_id', 'task_id'],
     },
@@ -425,7 +430,7 @@ export const MCP_TOOLS: McpToolDef[] = [
         agent_id: { type: 'string', description: 'The agent ID to get recommendations for' },
         agent_name: { type: 'string', description: 'Agent display name' },
         agent_type: { type: 'string', description: 'REQUIRED. Agent runtime type: claude-code, opencode, copilot, or cursor. NOT a role name like "implementer".' },
-        plan_id: { type: 'string', description: 'Plan ID (optional, defaults to your own plan: the one you hold a task in, orchestrate, or the latest of your project)' },
+        ...PLAN_ID_PARAM,
       },
       required: ['agent_id', 'agent_type'],
     },
@@ -436,14 +441,14 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
-        agent_name: { type: 'string', description: 'Your display name' },
+        ...AGENT_ID_PARAM,
+        ...AGENT_NAME_PARAM,
         ...CALLER_CWD_PARAM,
         key: { type: 'string', description: 'Knowledge key (e.g. "auth-findings", "tech-stack")' },
         value: { type: 'string', description: 'Knowledge value' },
         scope: { type: 'string', enum: ['workspace', 'plan'], description: 'Scope: workspace (persistent) or plan (scoped to one plan). Defaults to plan.' },
-        plan_id: { type: 'string', description: 'Plan ID for plan-scoped entries (optional, defaults to your own plan). Not needed for workspace scope.' },
-        valid_until: { type: 'string', description: 'Expiration timestamp (ISO 8601 string or epoch ms). Entry will be excluded from reads after this time. Omit for no expiration.' },
+        plan_id: { type: 'string', description: 'For plan scope. Default: your own plan' },
+        valid_until: { type: 'string', description: 'When the entry expires (ISO 8601 or epoch ms). Default: never' },
         tier: { type: 'string', enum: ['L0', 'L1', 'L2'], description: 'MemPalace loading tier. L0 = critical identity (~50-100 tok), L1 = essentials (workspace default, ~500-800 tok), L2 = on-demand (plan default). Use L0 sparingly — every L0 entry costs tokens in every agent session.' },
       },
       required: ['agent_id', 'key', 'value'],
@@ -455,11 +460,11 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
         ...CALLER_CWD_PARAM,
         project: { type: 'string', description: 'Name or absolute path of another project, to read its workspace entries instead of those of your project. Plan entries are then returned only with plan_id.' },
         key: { type: 'string', description: 'Specific key to read (optional, omit for all entries)' },
-        plan_id: { type: 'string', description: 'Plan ID (optional, defaults to your own plan: the one you hold a task in, orchestrate, or the latest of your project)' },
+        ...PLAN_ID_PARAM,
         include_expired: { type: 'boolean', description: 'Include expired entries (default: false)' },
       },
       required: ['agent_id'],
@@ -471,9 +476,9 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
         ...CALLER_CWD_PARAM,
-        plan_id: { type: 'string', description: 'Plan ID (optional, defaults to your own plan: the one you hold a task in, orchestrate, or the latest of your project)' },
+        ...PLAN_ID_PARAM,
       },
       required: ['agent_id'],
     },
@@ -484,11 +489,11 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
         ...CALLER_CWD_PARAM,
         key: { type: 'string', description: 'Knowledge key to delete' },
         scope: { type: 'string', enum: ['workspace', 'plan'], description: 'Scope of the entry to delete' },
-        plan_id: { type: 'string', description: 'Plan ID for plan-scoped entries (optional, defaults to your own plan). Not needed for workspace scope.' },
+        plan_id: { type: 'string', description: 'For plan scope. Default: your own plan' },
       },
       required: ['agent_id', 'key', 'scope'],
     },
@@ -502,21 +507,21 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
         ...CALLER_CWD_PARAM,
-        plan_id: { type: 'string', description: 'Plan ID (optional, defaults to your own plan: the one you hold a task in, orchestrate, or the latest of your project)' },
+        ...PLAN_ID_PARAM,
       },
       required: ['agent_id'],
     },
   },
   {
     name: 'eh_spawn_agent',
-    description: 'Spawn a new AI agent in a VS Code terminal. Orchestrator-only. prompt is REQUIRED. agent_type is OPTIONAL — when omitted, the server defaults to the orchestrator\'s own runtime (an OpenCode orchestrator gets OpenCode workers, a Claude orchestrator gets Claude workers). Only pass agent_type to override that default (e.g. user specified --agent opencode, or a task has [agent: opencode] metadata).',
+    description: 'Spawn a new AI agent in a VS Code terminal. Orchestrator-only. prompt is REQUIRED.',
     inputSchema: {
       type: 'object',
       properties: {
         agent_id: { type: 'string', description: 'YOUR agent/session ID (the orchestrator calling this tool)' },
-        agent_type: { type: 'string', enum: ['claude-code', 'opencode', 'cursor'], description: 'OPTIONAL. Runtime to spawn (claude-code, opencode, cursor). When omitted, the server defaults to the orchestrator\'s own runtime — which is what you want in 90% of cases. Only set this when the user explicitly overrides with --agent, or a task has [agent: X] metadata.' },
+        agent_type: { type: 'string', enum: ['claude-code', 'opencode', 'cursor'], description: 'Runtime to spawn (default: your own). Only set this when the user overrides it with --agent, or a task has [agent: X] metadata.' },
         role: { type: 'string', description: 'Role to assign (e.g. implementer, tester, reviewer). Determines instructions and skills sent to the agent.' },
         prompt: { type: 'string', description: 'REQUIRED. Detailed instruction for the agent. Must tell it what task to work on and how. Example: "You are assigned task 1.1 (Build auth module). Run /eh:work-on-plan to claim and implement it. The plan is already loaded."' },
         cwd: { type: 'string', description: 'Working directory. Defaults to your own, or to the project of the plan when that is another one. The terminal opens in the editor window that has this folder open.' },
@@ -534,7 +539,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID (must be orchestrator)' },
+        ...ORCHESTRATOR_ID_PARAM,
         ...CALLER_CWD_PARAM,
         target_agent_id: { type: 'string', description: 'Agent ID to stop' },
       },
@@ -547,7 +552,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID (must be orchestrator)' },
+        ...ORCHESTRATOR_ID_PARAM,
         ...CALLER_CWD_PARAM,
       },
       required: ['agent_id'],
@@ -559,7 +564,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID (for context)' },
+        ...AGENT_ID_PARAM,
         ...CALLER_CWD_PARAM,
       },
       required: ['agent_id'],
@@ -571,12 +576,12 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID (must be orchestrator)' },
+        ...ORCHESTRATOR_ID_PARAM,
         ...CALLER_CWD_PARAM,
         task_id: { type: 'string', description: 'Task ID to reassign' },
         new_agent_id: { type: 'string', description: 'New agent ID to assign' },
         new_agent_name: { type: 'string', description: 'New agent display name' },
-        plan_id: { type: 'string', description: 'Plan ID (optional, defaults to your own plan: the one you hold a task in, orchestrate, or the latest of your project)' },
+        ...PLAN_ID_PARAM,
       },
       required: ['agent_id', 'task_id', 'new_agent_id'],
     },
@@ -587,8 +592,8 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID (must be orchestrator)' },
-        plan_id: { type: 'string', description: 'Plan ID (optional, defaults to your own plan: the one you hold a task in, orchestrate, or the latest of your project)' },
+        ...ORCHESTRATOR_ID_PARAM,
+        ...PLAN_ID_PARAM,
       },
       required: ['agent_id'],
     },
@@ -599,9 +604,9 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID (must be orchestrator)' },
+        ...ORCHESTRATOR_ID_PARAM,
         ...CALLER_CWD_PARAM,
-        plan_id: { type: 'string', description: 'Plan ID (optional, defaults to your own plan: the one you hold a task in, orchestrate, or the latest of your project)' },
+        ...PLAN_ID_PARAM,
         strategy: { type: 'string', enum: ['round-robin', 'least-busy', 'capability-match', 'dependency-first'], description: 'Assignment strategy. If omitted, uses the plan\'s configured strategy (or capability-match as fallback).' },
       },
       required: ['agent_id'],
@@ -613,7 +618,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
         task_id: { type: 'string', description: 'Task ID to check for prior session' },
       },
       required: ['agent_id', 'task_id'],
@@ -625,7 +630,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID (must be orchestrator)' },
+        ...ORCHESTRATOR_ID_PARAM,
         target_agent_type: { type: 'string', description: 'REQUIRED. Agent runtime type to sync skills for: claude-code, opencode, or cursor.' },
       },
       required: ['agent_id', 'target_agent_type'],
@@ -640,7 +645,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
       },
       required: ['agent_id'],
     },
@@ -651,7 +656,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID (must be orchestrator)' },
+        ...ORCHESTRATOR_ID_PARAM,
         target_agent_id: { type: 'string', description: 'Agent ID that will use the worktree' },
         task_id: { type: 'string', description: 'Task ID for the worktree branch name' },
         cwd: { type: 'string', description: 'Working directory (git repo root)' },
@@ -665,7 +670,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID (must be orchestrator)' },
+        ...ORCHESTRATOR_ID_PARAM,
         target_agent_id: { type: 'string', description: 'Agent ID whose worktree to remove' },
         task_id: { type: 'string', description: 'Task ID of the worktree' },
         cwd: { type: 'string', description: 'Working directory (git repo root)' },
@@ -680,8 +685,8 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
-        plan_id: { type: 'string', description: 'Plan ID (optional, defaults to your own plan: the one you hold a task in, orchestrate, or the latest of your project)' },
+        ...AGENT_ID_PARAM,
+        ...PLAN_ID_PARAM,
       },
       required: ['agent_id'],
     },
@@ -692,7 +697,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
         ...CALLER_CWD_PARAM,
         plan_id: { type: 'string', description: 'Plan ID' },
         requested_amount_usd: { type: 'number', description: 'New budget limit requested (USD)' },
@@ -710,7 +715,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
         filter_agent_id: { type: 'string', description: 'Filter spans by agent ID (optional)' },
         span_type: { type: 'string', description: 'Filter by span type: tool_call, task, agent_session, hook, llm_call (optional)' },
         limit: { type: 'number', description: 'Newest spans to return (default 30, at most 200)' },
@@ -728,7 +733,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
       },
       required: ['agent_id'],
     },
@@ -739,7 +744,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
         query: { type: 'string', description: 'Words to find, in any order and case. A long query is reduced to its last question or sentence.' },
         agent_id_filter: { type: 'string', description: 'Filter results to a specific agent ID (optional)' },
         type: { type: 'string', description: 'Filter by event type (e.g. "tool.call", "agent.spawn")' },
@@ -762,7 +767,7 @@ export const MCP_TOOLS: McpToolDef[] = [
         source_file: { type: 'string', description: 'Required. The file the concepts were extracted from.' },
         nodes: {
           type: 'array',
-          description: 'Concept nodes to add. Each requires: label (string), type (string — typically "concept"), confidence (number 0-1), and optional properties (object).',
+          description: 'Concept nodes to add, usually of type "concept", confidence 0 to 1',
           items: {
             type: 'object',
             required: ['label', 'type', 'confidence'],
@@ -777,7 +782,7 @@ export const MCP_TOOLS: McpToolDef[] = [
         },
         edges: {
           type: 'array',
-          description: 'Edges between submitted nodes (referenced by label). Each requires: sourceLabel, targetLabel, relationType, confidence.',
+          description: 'Edges between submitted nodes, by label',
           items: {
             type: 'object',
             required: ['sourceLabel', 'targetLabel', 'relationType', 'confidence'],
@@ -803,7 +808,7 @@ export const MCP_TOOLS: McpToolDef[] = [
         ...GRAPH_PROJECT_PARAMS,
         force: {
           type: 'boolean',
-          description: 'When true, ignore the per-file SHA256 hash and rescan every file. Default false.'
+          description: 'Also scan files that did not change (default false)'
         }
       },
       required: []
@@ -822,23 +827,27 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'eh_query_graph',
-    description: 'Query the project knowledge graph. Pick an op: search (FTS by query), callers (incoming calls edges), callees (outgoing calls edges), neighbors (1-hop), path (shortest path between two nodes), explain (full detail of a node), recent_activity (agents who touched a file recently). Returns structured graph data.',
+    description: 'Query the project graph: functions, methods, classes, types, files, document sections and how they relate. Cheaper than grep for: who calls a function (callers; it keeps methods with the same name apart, but can miss calls through callbacks and interfaces), who imports or extends something, what a file declares (explain with its path), where a topic is handled when you do not know the names (search). Use grep for constants, strings, JSX and types in annotations, or for a rare name: the graph does not have them or is not cheaper. Answers are `path: ["name:line"]`, paths count from relativeTo; callers show the lines of the calls; `?` marks a match by name only.',
     inputSchema: {
       type: 'object',
       properties: {
         ...GRAPH_PROJECT_PARAMS,
-        op: { type: 'string', enum: ['search', 'callers', 'callees', 'neighbors', 'path', 'explain', 'recent_activity'] },
-        query: { type: 'string' },
-        node_id: { type: 'string' },
-        source_id: { type: 'string' },
-        target_id: { type: 'string' },
+        op: {
+          type: 'string', enum: ['search', 'callers', 'callees', 'neighbors', 'path', 'explain', 'recent_activity'],
+          description: 'search: by words, best first. path: how source_id reaches target_id. recent_activity: agents that touched file_path',
+        },
+        query: { type: 'string', description: 'For search: names or plain words' },
+        node_id: { type: 'string', description: '`name`, `Class.method`, `path`, `path:name` or `path:line`, as answers show them' },
+        source_id: { type: 'string', description: 'Like node_id' },
+        target_id: { type: 'string', description: 'Like node_id' },
         file_path: { type: 'string' },
-        since_ms: { type: 'number' },
-        depth: { type: 'number' },
-        type: { type: 'string' },
-        tag: { type: 'string', enum: ['EXTRACTED', 'INFERRED', 'AMBIGUOUS'] },
-        limit: { type: 'number' },
-        relation_types: { type: 'array', items: { type: 'string' } },
+        since_ms: { type: 'number', description: 'Epoch ms, default: last 24 hours' },
+        depth: { type: 'number', description: 'Steps for callers and callees (default 1) or path (default 6)' },
+        type: { type: 'string', enum: ['function', 'class', 'interface', 'module', 'doc_section', 'concept', 'knowledge'] },
+        tag: { type: 'string', enum: ['EXTRACTED', 'INFERRED', 'AMBIGUOUS'], description: 'INFERRED also shows unresolved names' },
+        limit: { type: 'number', description: 'Rows, at most 200' },
+        offset: { type: 'number', description: 'nextOffset of the last answer' },
+        relation_types: { type: 'array', items: { type: 'string' }, description: 'calls, imports, extends, implements, member_of, references' },
         direction: { type: 'string', enum: ['in', 'out', 'both'] },
       },
       required: ['op'],
@@ -846,16 +855,16 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'eh_curate_context',
-    description: 'Given a task description, return a token-budgeted slice of the project knowledge graph (code, docs, recent agent activity, knowledge entries) that is most relevant to that task. Use this BEFORE reading raw files. Requires a built project graph; if absent, returns a hint to invoke /eh:optimize-context.',
+    description: 'The files, functions, calls and shared knowledge that matter most for a task, with their lines, from the project graph. Call it first in code that you do not know; skip it when you know the files. The whole answer stays within token_budget and says what was cut.',
     inputSchema: {
       type: 'object',
       properties: {
         ...GRAPH_PROJECT_PARAMS,
-        task_description: { type: 'string' },
-        token_budget: { type: 'number', description: 'Approximate token cap for the returned subgraph. Default 4000.' },
-        seed_files: { type: 'array', items: { type: 'string' }, description: 'Optional explicit anchor files to seed expansion.' },
-        include_activity: { type: 'boolean', description: 'Include recent agent activity nodes (last 7 days). Default true.' },
-        include_knowledge: { type: 'boolean', description: 'Include shared-knowledge nodes referencing seeds. Default true.' },
+        task_description: { type: 'string', description: 'In words; names of code in it count most' },
+        token_budget: { type: 'number', description: 'Size of the whole answer (default 4000, at least 200)' },
+        seed_files: { type: 'array', items: { type: 'string' }, description: 'Files that surely matter' },
+        include_activity: { type: 'boolean', description: 'Agents that worked on the files in the last 7 days (default true)' },
+        include_knowledge: { type: 'boolean', description: 'Default true' },
       },
       required: ['task_description'],
     },
@@ -869,7 +878,7 @@ export const MCP_TOOLS: McpToolDef[] = [
         path: { type: 'string', description: 'File to look up: an absolute path, or relative to your folder.' },
         offset: { type: 'number', description: 'First line to return (default 1)' },
         limit: { type: 'number', description: 'Number of lines to return' },
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
         ...READ_SCOPE_PARAMS,
       },
       required: ['path'],
@@ -1119,6 +1128,7 @@ function uniqueRoots(roots: Array<string | null | undefined>): string[] {
 
 export class McpServer {
   private deps: McpServerDeps;
+  private readonly graphFreshness = new GraphFreshness();
 
   constructor(deps: McpServerDeps) {
     this.deps = deps;
@@ -3188,13 +3198,11 @@ export class McpServer {
 
           let sourceId = labelToId.get(sourceLabel);
           if (!sourceId) {
-            const found = store.searchNodes(sourceLabel, { limit: 1 });
-            sourceId = found.find((n) => n.label === sourceLabel)?.id;
+            sourceId = store.getNodesByLabel(sourceLabel)[0]?.id;
           }
           let targetId = labelToId.get(targetLabel);
           if (!targetId) {
-            const found = store.searchNodes(targetLabel, { limit: 1 });
-            targetId = found.find((n) => n.label === targetLabel)?.id;
+            targetId = store.getNodesByLabel(targetLabel)[0]?.id;
           }
 
           if (!sourceId || !targetId) {
@@ -3288,50 +3296,26 @@ export class McpServer {
       case 'eh_query_graph': {
         const graph = await this.graphFor(args);
         if ('error' in graph) return { ok: false, message: graph.error };
-        const engine = new GraphQueryEngine(graph.store);
-
-        const op = args.op as string;
-        const nodeId = args.node_id as string | undefined;
-        const sourceId = args.source_id as string | undefined;
-        const targetId = args.target_id as string | undefined;
-        const filePath = args.file_path as string | undefined;
-        const queryStr = args.query as string | undefined;
-        const depth = typeof args.depth === 'number' ? args.depth : undefined;
-        const limit = typeof args.limit === 'number' ? args.limit : undefined;
-        const sinceMs = typeof args.since_ms === 'number' ? args.since_ms : undefined;
-        const nodeType = args.type as GraphNodeType | undefined;
-        const tag = args.tag as 'EXTRACTED' | 'INFERRED' | 'AMBIGUOUS' | undefined;
-        const relationTypes = Array.isArray(args.relation_types)
-          ? (args.relation_types as RelationType[])
-          : undefined;
-        const direction = args.direction as 'in' | 'out' | 'both' | undefined;
-
-        switch (op) {
-          case 'search':
-            if (!queryStr) return { error: 'query is required for op=search' };
-            return engine.search(queryStr, { type: nodeType, tag, limit: limit ?? 25 });
-          case 'callers':
-            if (!nodeId) return { error: 'node_id is required for op=callers' };
-            return engine.callers(nodeId, depth ?? 2);
-          case 'callees':
-            if (!nodeId) return { error: 'node_id is required for op=callees' };
-            return engine.callees(nodeId, depth ?? 2);
-          case 'neighbors':
-            if (!nodeId) return { error: 'node_id is required for op=neighbors' };
-            return engine.neighbors(nodeId, { relationTypes, direction: direction ?? 'both', limit: limit ?? 50 });
-          case 'path':
-            if (!sourceId) return { error: 'source_id is required for op=path' };
-            if (!targetId) return { error: 'target_id is required for op=path' };
-            return engine.shortestPath(sourceId, targetId, { maxDepth: depth ?? 6, relationTypes });
-          case 'explain':
-            if (!nodeId) return { error: 'node_id is required for op=explain' };
-            return engine.explain(nodeId);
-          case 'recent_activity':
-            if (!filePath) return { error: 'file_path is required for op=recent_activity' };
-            return engine.recentActivity(filePath, sinceMs ?? Date.now() - 24 * 60 * 60 * 1000);
-          default:
-            return { error: `Unknown op: ${op}` };
-        }
+        const text = (name: string): string | undefined => (typeof args[name] === 'string' ? args[name] as string : undefined);
+        const number = (name: string): number | undefined => (Number.isFinite(args[name]) ? args[name] as number : undefined);
+        const { answer, files } = answerGraphQuestion(graph.store, new GraphQueryEngine(graph.store), graph.root, {
+          op: String(args.op),
+          query: text('query'),
+          nodeId: text('node_id'),
+          sourceId: text('source_id'),
+          targetId: text('target_id'),
+          filePath: text('file_path'),
+          sinceMs: number('since_ms'),
+          depth: number('depth'),
+          type: text('type') as GraphNodeType | undefined,
+          tag: text('tag') as GraphTag | undefined,
+          limit: number('limit'),
+          offset: number('offset'),
+          relationTypes: Array.isArray(args.relation_types) ? (args.relation_types as RelationType[]) : undefined,
+          direction: text('direction') as Direction | undefined,
+        });
+        const note = staleNote(graph.store, await this.graphFreshness.changedFiles(graph.store), files);
+        return { ...answer, ...(note && { stale: note }) };
       }
 
       case 'eh_curate_context': {
@@ -3346,9 +3330,12 @@ export class McpServer {
         const { ContextCurator } = await import('./projectGraph/contextCurator.js');
         const graph = await this.graphFor(args);
         if ('error' in graph) return { ok: false, message: graph.error };
-        const curator = new ContextCurator(new GraphQueryEngine(graph.store));
-        if (this.deps.fileReadCache) curator.setFileReadCache(this.deps.fileReadCache);
-        return curator.curate({ taskDescription, tokenBudget, seedFiles, includeActivity, includeKnowledge });
+        const { store, root } = graph;
+        const changed = await this.graphFreshness.changedFiles(store);
+        return new ContextCurator(new GraphQueryEngine(store), store, root, this.deps.fileReadCache).curate({
+          taskDescription, tokenBudget, seedFiles, includeActivity, includeKnowledge,
+          note: (files) => staleNote(store, changed, files),
+        });
       }
 
       case 'eh_get_cached_read': {
@@ -3386,8 +3373,11 @@ export class McpServer {
         const sinceMs = typeof args.sinceMs === 'number' ? args.sinceMs : undefined;
 
         try {
-          const summary = await projectGraphLifecycle.update(root, (store, signal) =>
-            projectGraphScanner.rescanFiles({ root, folders: [root], store, signal }, paths, { sinceMs }));
+          const summary = await projectGraphLifecycle.update(root, async (store, signal) => {
+            const result = await projectGraphScanner.rescanFiles({ root, folders: [root], store, signal }, paths, { sinceMs });
+            this.graphFreshness.forget(store);
+            return result;
+          });
           return summary ?? { ok: false, error: noGraph(root) };
         } catch (err) {
           return { error: `Rescan failed: ${(err as Error).message ?? String(err)}` };

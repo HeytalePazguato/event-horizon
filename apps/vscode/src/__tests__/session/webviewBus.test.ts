@@ -34,6 +34,7 @@ import { TokenAnalyzer } from '../../tokenAnalyzer';
 import { TraceStore } from '../../traceStore';
 import { serveTabs } from '../../webviewProvider';
 import { WorktreeManager } from '../../worktreeManager';
+import { createKey, NO_MCP_CLIENTS } from '../../mcpClients';
 import { NO_VERIFY_APPROVALS } from '../../verifyApprovals';
 
 vi.setConfig({ testTimeout: 20_000, hookTimeout: 20_000 });
@@ -73,6 +74,7 @@ function createManagers(): SharedManagers {
     fileActivity: new FileActivityTracker(),
     hostMemory: new HostMemory(),
     verifyApprovals: new StateHolder(NO_VERIFY_APPROVALS),
+    mcpClients: new StateHolder(NO_MCP_CLIENTS),
     medals: new StateHolder(readMedals(null)),
     singularity: new StateHolder<Record<string, unknown> | null>(null),
     signingToken: new StateHolder<string | null>(null),
@@ -200,6 +202,26 @@ describe('tabs of several windows', () => {
     }
     two.openTab();
     await until(() => two.count('verify-approvals-update') === 3, 'the list in a new tab');
+  });
+
+  it('list the programs with access, and remove one', async () => {
+    const { host, two, all } = await createSession();
+    const { mcpClients } = host.managers;
+    const key = createKey(mcpClients, 'one');
+    createKey(mcpClients, 'two');
+    for (const window of all) {
+      await until(() => (window.last('mcp-clients-update')?.clients as unknown[] | undefined)?.length === 2, 'both programs');
+      expect(window.last('mcp-clients-update')).toMatchObject({ ask: true, clients: [{ name: 'one', kind: 'key' }, { name: 'two' }] });
+      expect(JSON.stringify(window.last('mcp-clients-update'))).not.toMatch(/hash/);
+      // The key itself is nowhere in the shared state.
+      expect(JSON.stringify(window.managers.mcpClients.serialize())).not.toContain(key);
+    }
+    two.act({ type: 'mcp-client-remove', id: mcpClients.get().programs[0].id });
+    two.act({ type: 'mcp-clients-ask', ask: false });
+    for (const window of all) {
+      await until(() => window.last('mcp-clients-update')!.ask === false, 'the change');
+      expect(window.last('mcp-clients-update')!.clients).toMatchObject([{ name: 'two' }]);
+    }
   });
 
   it('change in all of them when one assigns an entry, and only that one gets the result', async () => {

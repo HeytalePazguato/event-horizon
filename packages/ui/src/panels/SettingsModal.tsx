@@ -6,7 +6,7 @@
 
 import type { FC } from 'react';
 import { useCommandCenterStore } from '../store.js';
-import type { VerifyApproval, VisualAgentType } from '../store.js';
+import type { McpClient, VerifyApproval, VisualAgentType } from '../store.js';
 import { DEFAULT_VISUAL_SETTINGS } from '../store.js';
 
 const AGENT_TYPES: { key: VisualAgentType; label: string }[] = [
@@ -187,12 +187,101 @@ export const VerifyApprovalList: FC<{
   );
 };
 
+const CLIENT_KINDS: Record<McpClient['kind'], string> = { login: 'signed in', key: 'key', refused: 'refused' };
+
+const timeText = (time: number): string => new Date(time).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+
+const smallButton: React.CSSProperties = {
+  padding: '2px 8px',
+  fontSize: 9,
+  cursor: 'pointer',
+  fontFamily: 'Consolas, monospace',
+  flexShrink: 0,
+};
+
+export interface McpClientListProps {
+  clients: McpClient[];
+  /** False: new programs are refused without a question. */
+  ask: boolean;
+  onRemove?: (id: string) => void;
+  onAsk?: (ask: boolean) => void;
+  onCreateKey?: () => void;
+}
+
+/** Programs that may use the MCP tools, and how new ones get access. */
+export const McpClientList: FC<McpClientListProps> = ({ clients, ask, onRemove, onAsk, onCreateKey }) => (
+  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+    <div style={rowStyle}>
+      <span style={{ ...labelStyle, color: '#8fc08a', fontSize: 9 }}>Ask About New Programs</span>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+        <button
+          type="button"
+          aria-label="Ask about new programs"
+          aria-pressed={ask}
+          onClick={() => onAsk?.(!ask)}
+          style={{
+            ...smallButton,
+            padding: '2px 10px',
+            color: ask ? '#8fc08a' : '#6a5a5a',
+            background: ask ? 'rgba(50,90,60,0.35)' : 'rgba(60,40,40,0.3)',
+            border: `1px solid ${ask ? '#2a4a3a' : '#3a2828'}`,
+            letterSpacing: '0.04em',
+            textTransform: 'uppercase',
+          }}
+        >
+          {ask ? 'On' : 'Off'}
+        </button>
+        <span style={{ color: '#4a6a5a', fontSize: 7, fontStyle: 'italic' }}>{ask ? 'once per sign-in' : 'all new programs are refused'}</span>
+      </div>
+    </div>
+    <div style={{ ...rowStyle, display: 'block' }}>
+      <div style={{ maxHeight: 160, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 4 }}>
+        {clients.length === 0 && <div style={{ color: '#6a8a7a', fontSize: 9 }}>No program is connected.</div>}
+        {clients.map(({ id, kind, name, since, lastUsed }) => (
+          <div key={id} style={{ display: 'flex', alignItems: 'flex-start', gap: 6 }}>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ color: kind === 'refused' ? '#8a7a6a' : '#a8c8b0', fontSize: 9, overflowWrap: 'anywhere' }}>
+                {name || 'Program without a name'} ({CLIENT_KINDS[kind]})
+              </div>
+              <div style={{ color: '#6a8a7a', fontSize: 8 }}>
+                since {timeText(since)}
+                {kind !== 'refused' && `, ${lastUsed === null ? 'not used yet' : `last used ${timeText(lastUsed)}`}`}
+              </div>
+            </div>
+            <button
+              type="button"
+              aria-label={`Remove ${name || 'program without a name'}`}
+              onClick={() => onRemove?.(id)}
+              style={{ ...smallButton, color: '#c07a6a', background: 'transparent', border: '1px solid #3a2828' }}
+            >
+              Remove
+            </button>
+          </div>
+        ))}
+      </div>
+      <div style={{ marginTop: 6, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+        <span style={{ color: '#4a6a5a', fontSize: 7, fontStyle: 'italic' }}>for a program that cannot sign in</span>
+        <button
+          type="button"
+          onClick={() => onCreateKey?.()}
+          style={{ ...smallButton, color: '#8fc08a', background: 'rgba(50,90,60,0.3)', border: '1px solid #2a4a3a' }}
+        >
+          Create Key
+        </button>
+      </div>
+    </div>
+  </div>
+);
+
 export interface SettingsModalProps {
   /** The command asks again before it runs. */
   onRemoveVerifyApproval?: (project: string, command: string) => void;
+  onRemoveMcpClient?: McpClientListProps['onRemove'];
+  onAskAboutClients?: McpClientListProps['onAsk'];
+  onCreateMcpKey?: McpClientListProps['onCreateKey'];
 }
 
-export const SettingsModal: FC<SettingsModalProps> = ({ onRemoveVerifyApproval }) => {
+export const SettingsModal: FC<SettingsModalProps> = ({ onRemoveVerifyApproval, onRemoveMcpClient, onAskAboutClients, onCreateMcpKey }) => {
   const settingsOpen      = useCommandCenterStore((s) => s.settingsOpen);
   const toggleSettings    = useCommandCenterStore((s) => s.toggleSettings);
   const visualSettings    = useCommandCenterStore((s) => s.visualSettings);
@@ -210,6 +299,8 @@ export const SettingsModal: FC<SettingsModalProps> = ({ onRemoveVerifyApproval }
   const askBeforeVerify   = useCommandCenterStore((s) => s.askBeforeVerify);
   const setAskBeforeVerify = useCommandCenterStore((s) => s.setAskBeforeVerify);
   const verifyApprovals   = useCommandCenterStore((s) => s.verifyApprovals);
+  const mcpClients        = useCommandCenterStore((s) => s.mcpClients);
+  const askAboutClients   = useCommandCenterStore((s) => s.askAboutClients);
   const fontSize          = useCommandCenterStore((s) => s.fontSize);
   const setFontSize       = useCommandCenterStore((s) => s.setFontSize);
 
@@ -489,6 +580,10 @@ export const SettingsModal: FC<SettingsModalProps> = ({ onRemoveVerifyApproval }
             </div>
           </div>
         </div>
+
+        {/* MCP programs */}
+        <div style={sectionLabel}>Connected Programs</div>
+        <McpClientList clients={mcpClients} ask={askAboutClients} onRemove={onRemoveMcpClient} onAsk={onAskAboutClients} onCreateKey={onCreateMcpKey} />
         </div>{/* end scrollable content */}
       </div>
     </div>

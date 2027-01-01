@@ -6,6 +6,7 @@ import { isInside, pathKey, realPath } from '../projectRoot.js';
 import type { GraphNode, GraphEdge, ProjectGraphStore } from './index.js';
 import type { TreeSitterExtractor } from './treeSitterExtractor.js';
 import { extractMarkdown } from './markdownExtractor.js';
+import { findPackages } from './moduleFiles.js';
 import { runResolution } from './resolution.js';
 
 type RationaleExtractFn = (
@@ -20,6 +21,7 @@ const CODE_EXTENSIONS = new Set([
   '.php', '.py', '.cs',
 ]);
 const MD_EXTENSIONS = new Set(['.md', '.mdx']);
+const isMarkdown = (file: string): boolean => MD_EXTENSIONS.has(path.extname(file).toLowerCase());
 
 /**
  * Filename patterns that mark a file as bundled / minified / auto-generated.
@@ -75,7 +77,7 @@ export interface ScanSummary {
   };
   /** All directories the walker rooted at. */
   rootsScanned?: string[];
-  /** Phase 12 — counts from the post-scan resolution pass. */
+  /** What the resolution pass did after the scan. */
   resolution?: { merged: number; unresolved: number; totalRefs: number };
 }
 
@@ -160,7 +162,9 @@ export class ProjectGraphScanner {
       return CODE_EXTENSIONS.has(ext) || MD_EXTENSIONS.has(ext);
     });
 
-    const capped = matched.slice(0, this.opts.maxFiles);
+    const capped = matched.slice(0, this.opts.maxFiles)
+      // Documents refer to code by name, so the code has to be there first.
+      .sort((a, b) => Number(isMarkdown(a)) - Number(isMarkdown(b)));
     const increment = capped.length > 0 ? 100 / capped.length : 0;
 
     for (const filePath of capped) {
@@ -248,15 +252,11 @@ export class ProjectGraphScanner {
       }
     }
 
-    // Phase 12: post-scan resolution pass — merges INFERRED placeholder
-    // nodes into their EXTRACTED counterparts using qualified callee
-    // info + member_of/imports/extends edges. Runs once per workspace
-    // scan (not per-file) so it sees the full graph at the moment of
-    // resolution.
+    // Needs the whole graph, so it runs once after all files.
     signal?.throwIfAborted();
     let resolution: { merged: number; unresolved: number; totalRefs: number } | undefined;
     try {
-      resolution = runResolution(store);
+      resolution = runResolution(store, await findPackages(root, store.getTrackedFiles()));
       console.log(
         `[Event Horizon] Resolution: merged ${resolution.merged} / ${resolution.totalRefs} placeholders, ${resolution.unresolved} remain unresolved`,
       );
@@ -415,7 +415,7 @@ export class ProjectGraphScanner {
     signal?.throwIfAborted();
     let resolution: { merged: number; unresolved: number; totalRefs: number } | undefined;
     try {
-      resolution = runResolution(store);
+      resolution = runResolution(store, await findPackages(root, store.getTrackedFiles()));
     } catch (err) {
       console.error('[Event Horizon] Resolution pass failed:', err);
     }
@@ -464,7 +464,7 @@ export class ProjectGraphScanner {
     source: string,
   ): Promise<{ nodes: GraphNode[]; edges: GraphEdge[]; extractorName: string } | null> {
     const resolveByLabel = (label: string): GraphNode | null =>
-      store.searchNodes(label, { limit: 1 })[0] ?? null;
+      store.getNodesByLabel(label)[0] ?? null;
 
     if (CODE_EXTENSIONS.has(ext)) {
       const result = await this.extractors.treeSitter.extract(filePath, source);

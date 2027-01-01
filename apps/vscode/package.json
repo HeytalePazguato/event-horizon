@@ -89,6 +89,10 @@
         "command": "eventHorizon.exportData",
         "title": "Event Horizon: Export Data...",
         "icon": "$(export)"
+      },
+      {
+        "command": "eventHorizon.createMcpKey",
+        "title": "Event Horizon: Create Key for an MCP Program"
       }
     ],
     "menus": {

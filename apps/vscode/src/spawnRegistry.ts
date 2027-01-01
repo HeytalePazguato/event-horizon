@@ -10,7 +10,10 @@ import * as vscode from 'vscode';
 import * as cp from 'child_process';
 import { createHash, randomUUID } from 'crypto';
 import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import { launch, launchInTerminal, resolveCommand, safeSearchEnv, type ResolvedCommand } from './programs.js';
+import { WORKER_HEADER, workerKey } from './mcpOAuth.js';
 import { isInside, realPath, sameRoot } from './projectRoot.js';
 
 // ── Interfaces ─────────────────────────────────────────────────────────────
@@ -58,6 +61,8 @@ export interface SpawnBackend {
   stop(agentId: string): Promise<void>;
   resume?(agentId: string, sessionId: string, prompt: string): Promise<SpawnResult>;
   isAvailable(): Promise<boolean>;
+  /** Why it is not available and what to do. */
+  whyUnavailable?(): string;
 }
 
 /** Why a spawned agent left the registry. */
@@ -182,11 +187,11 @@ export interface CliCall {
 }
 
 /**
- * A prompt that a CLI cannot take for an option or one of its commands, such
- * as `update`. Only those get a space in front, which changes nothing for the agent.
+ * A prompt that a CLI cannot take for one of its commands, such as `update`.
+ * Only those get a space in front, which changes nothing for the agent.
  */
-function asText(prompt: string, mayBeOption: boolean): string {
-  return /^[\w-]+$/.test(prompt) || (mayBeOption && prompt.startsWith('-')) ? ` ${prompt}` : prompt;
+function asText(prompt: string): string {
+  return /^[\w-]+$/.test(prompt) ? ` ${prompt}` : prompt;
 }
 
 function argvOf({ args, prompt, promptVia }: CliCall): string[] {
@@ -638,7 +643,7 @@ export class SpawnRegistry {
     const refusal = this.badModel(type, opts);
     if (refusal) return refusal;
     if (!(await backend.isAvailable())) {
-      return { agentId: '', type, status: 'unavailable', message: `${type} CLI is not available in PATH` };
+      return { agentId: '', type, status: 'unavailable', message: backend.whyUnavailable?.() ?? `${type} CLI is not available in PATH` };
     }
     if (opts.cwd && !fs.existsSync(opts.cwd)) {
       return { agentId: '', type, status: 'error', message: `The folder does not exist: ${opts.cwd}` };
@@ -890,7 +895,8 @@ function agentEnv(agentId: string, serverPort: number, token: string | null, { p
   return {
     EH_AGENT_ID: agentId,
     EH_API_URL: `http://127.0.0.1:${serverPort}`,
-    ...(token && { EH_AUTH_TOKEN: token }),
+    // The MCP entries of the CLIs name the second one, so a worker needs no sign-in.
+    ...(token && { EH_AUTH_TOKEN: token, EH_WORKER_KEY: workerKey(agentId, token) }),
     ...(planId && { EH_PLAN_ID: planId }),
     ...(taskId && { EH_TASK_ID: taskId }),
     ...safeSearchEnv(),
@@ -902,6 +908,18 @@ function workingFolder(opts: SpawnOpts): string | undefined {
 }
 
 // ── Claude Code Spawner ────────────────────────────────────────────────────
+
+/**
+ * A file, because cmd.exe could not pass on its text. It names the variables
+ * and contains no secret, so all workers share it.
+ */
+function claudeMcpConfig(): string {
+  const file = path.join(os.homedir(), '.event-horizon', 'claude-worker-mcp.json');
+  const entry = { type: 'http', url: '${EH_API_URL}/mcp', headers: { [WORKER_HEADER]: '${EH_WORKER_KEY}' } };
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(file, JSON.stringify({ mcpServers: { 'event-horizon': entry } }, null, 2), { mode: 0o600 });
+  return file;
+}
 
 const CLAUDE_TOOLS = 'Edit,Write,Read,Grep,Glob,Bash,NotebookEdit,Skill,mcp__event-horizon__*';
 
@@ -921,9 +939,10 @@ export class ClaudeCodeSpawner implements SpawnBackend {
     return resolveCommand('claude') !== null;
   }
 
-  static buildCall(opts: SpawnOpts, mode: 'batch' | 'interactive'): CliCall {
+  static buildCall(opts: SpawnOpts, mode: 'batch' | 'interactive', mcpConfig: string): CliCall {
     const args = mode === 'batch' ? ['-p', '--verbose', '--output-format', 'stream-json'] : [];
-    args.push('--allowedTools', CLAUDE_TOOLS);
+    // Takes several files, so an option must follow.
+    args.push('--mcp-config', mcpConfig, '--allowedTools', CLAUDE_TOOLS);
     if (opts.model) args.push('--model', opts.model);
     if (opts.role) {
       args.push(
@@ -933,7 +952,7 @@ export class ClaudeCodeSpawner implements SpawnBackend {
     }
     if (mode === 'batch') return { args, prompt: opts.prompt, promptVia: 'stdin' };
     // Standard input is the keyboard here. `--` ends the options, but not the search for a command.
-    return { args: [...args, '--'], prompt: asText(opts.prompt, false), promptVia: 'argument' };
+    return { args: [...args, '--'], prompt: asText(opts.prompt), promptVia: 'argument' };
   }
 
   async spawn(opts: SpawnOpts): Promise<SpawnResult> {
@@ -947,7 +966,7 @@ export class ClaudeCodeSpawner implements SpawnBackend {
       return { agentId, type: this.type, status: 'unavailable', message: 'claude CLI is not available in PATH' };
     }
 
-    const call = ClaudeCodeSpawner.buildCall(opts, opts.interactive ? 'interactive' : 'batch');
+    const call = ClaudeCodeSpawner.buildCall(opts, opts.interactive ? 'interactive' : 'batch', claudeMcpConfig());
     const env = agentEnv(agentId, this.serverPort, this.getAuthToken(), opts);
 
     logSpawn(agentId, resolved, call, cwd);
@@ -1069,7 +1088,7 @@ export class ClaudeCodeSpawner implements SpawnBackend {
     }
 
     const call: CliCall = {
-      args: ['--resume', sessionId, '-p', '--verbose', '--output-format', 'stream-json', '--allowedTools', CLAUDE_TOOLS],
+      args: ['--resume', sessionId, '-p', '--verbose', '--output-format', 'stream-json', '--mcp-config', claudeMcpConfig(), '--allowedTools', CLAUDE_TOOLS],
       prompt,
       promptVia: 'stdin',
     };
@@ -1113,6 +1132,18 @@ export class ClaudeCodeSpawner implements SpawnBackend {
 
 // ── OpenCode Spawner ───────────────────────────────────────────────────────
 
+/** Settings that OpenCode adds to those of its files. Keeps what the user has in the same variable. */
+function openCodeConfig(): Record<string, string> {
+  let own: { mcp?: object } = {};
+  try {
+    own = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT || '{}') as typeof own;
+  } catch {
+    return {}; // it may have comments; the worker then uses the sign-in of OpenCode
+  }
+  const entry = { type: 'remote', url: '{env:EH_API_URL}/mcp', enabled: true, headers: { [WORKER_HEADER]: '{env:EH_WORKER_KEY}' } };
+  return { OPENCODE_CONFIG_CONTENT: JSON.stringify({ ...own, mcp: { ...own.mcp, 'event-horizon': entry } }) };
+}
+
 export class OpenCodeSpawner implements SpawnBackend {
   type = 'opencode';
   private registry: SpawnRegistry;
@@ -1126,8 +1157,7 @@ export class OpenCodeSpawner implements SpawnBackend {
   }
 
   async isAvailable(): Promise<boolean> {
-    if (resolveCommand('opencode') !== null) return true;
-    return resolveCommand('crush') !== null;
+    return resolveCommand('opencode') !== null;
   }
 
   /** `opencode run` reads standard input unchanged. In an argument it would put quotes around the text. */
@@ -1139,16 +1169,15 @@ export class OpenCodeSpawner implements SpawnBackend {
     const agentId = `opencode-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const terminalName = `\uD83C\uDF3F OpenCode \u2014 ${opts.role ?? 'Worker'} (${opts.taskId ?? 'general'})`;
 
-    // Prefer `opencode`, fall back to `crush` — resolve whichever is on PATH.
     const cwd = workingFolder(opts);
-    const resolved = resolveCommand('opencode', cwd) ?? resolveCommand('crush', cwd);
+    const resolved = resolveCommand('opencode', cwd);
     if (!resolved) {
-      return { agentId, type: this.type, status: 'unavailable', message: 'opencode/crush CLI is not available in PATH' };
+      return { agentId, type: this.type, status: 'unavailable', message: 'opencode CLI is not available in PATH' };
     }
 
     const call = OpenCodeSpawner.buildCall(opts);
 
-    const env = agentEnv(agentId, this.serverPort, this.getAuthToken(), opts);
+    const env = { ...agentEnv(agentId, this.serverPort, this.getAuthToken(), opts), ...openCodeConfig() };
 
     logSpawn(agentId, resolved, call, cwd);
 
@@ -1202,6 +1231,40 @@ export class OpenCodeSpawner implements SpawnBackend {
 
 // ── Cursor Spawner ─────────────────────────────────────────────────────────
 
+/** Where Cursor's installer puts the CLI. A running editor does not know a PATH that changed later. */
+function cursorFolders(): string[] {
+  if (process.platform !== 'win32') return [path.join(os.homedir(), '.local', 'bin')];
+  return process.env.LOCALAPPDATA ? [path.join(process.env.LOCALAPPDATA, 'cursor-agent')] : [];
+}
+
+/**
+ * `cursor-agent update --channel grok` puts the Grok CLI, which has other
+ * options, in place of the Cursor agent CLI.
+ */
+function startsGrok(file: string): boolean {
+  try {
+    const target = fs.realpathSync(file);
+    if (/^(agent-host|grok)(\.exe)?$/i.test(path.basename(target))) return true;
+    return /\.(cmd|bat)$/i.test(target) && fs.readFileSync(target, 'utf8').includes('cursor-agent-host-switch');
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The Cursor agent CLI, or why there is none. `cursor` is the editor, which would open a window.
+ * The CLI is also called `agent`, but other programs have that name too.
+ */
+function findCursorCli(cwd?: string): ResolvedCommand | string {
+  const cli = resolveCommand('cursor-agent', cwd, cursorFolders());
+  if (cli) return startsGrok(cli.fullPath) ? 'cursor-agent starts the Grok CLI on this computer. To get the Cursor agent CLI back, run: cursor-agent update --channel cursor' : cli;
+  const install = process.platform === 'win32' ? "irm 'https://cursor.com/install?win32=true' | iex" : 'curl https://cursor.com/install -fsS | bash';
+  const missing = resolveCommand('cursor', cwd)
+    ? 'Only the Cursor editor is installed. Workers need the Cursor agent CLI (cursor-agent), which is a separate program.'
+    : 'The Cursor agent CLI (cursor-agent) is not installed.';
+  return `${missing} Install it with: ${install} and then sign in with: cursor-agent login`;
+}
+
 export class CursorSpawner implements SpawnBackend {
   type = 'cursor';
   private registry: SpawnRegistry;
@@ -1215,33 +1278,43 @@ export class CursorSpawner implements SpawnBackend {
   }
 
   async isAvailable(): Promise<boolean> {
-    return resolveCommand('cursor') !== null;
+    return typeof findCursorCli() !== 'string';
   }
 
-  /** Nothing tells that the CLI reads standard input or knows `--`. */
-  static buildCall({ prompt }: SpawnOpts): CliCall {
-    return { args: ['--cli', '-p'], prompt: asText(prompt, true), promptVia: 'argument' };
+  whyUnavailable(): string {
+    const found = findCursorCli();
+    return typeof found === 'string' ? found : 'The Cursor agent CLI was not available. Try again.';
+  }
+
+  /**
+   * In print mode the CLI reads the prompt from standard input if no argument has one.
+   * Without `--force` it refuses every tool that would need a question, also those of
+   * Event Horizon, and does not start in a folder that it does not know. `--approve-mcps`
+   * is left out on purpose: it approves the servers that the repository brings along,
+   * while those of the user, such as Event Horizon, need no approval.
+   */
+  static buildCall({ prompt, model }: SpawnOpts): CliCall {
+    return { args: ['-p', '--output-format', 'stream-json', '--force', ...(model ? ['--model', model] : [])], prompt, promptVia: 'stdin' };
   }
 
   async spawn(opts: SpawnOpts): Promise<SpawnResult> {
+    const cwd = workingFolder(opts);
+    const resolved = findCursorCli(cwd);
+    if (typeof resolved === 'string') return { agentId: '', type: this.type, status: 'unavailable', message: resolved };
+
     // Auto-setup hooks if not already installed
     try {
       const { isCursorHooksInstalled, setupCursorHooks, registerCursorMcpServer, syncCursorAgents } = await import('./setupCursorHooks.js');
       if (!(await isCursorHooksInstalled())) {
         await setupCursorHooks();
-        await registerCursorMcpServer();
       }
       await syncCursorAgents();
+      // An entry of an earlier version does not pass on the key of the worker.
+      await registerCursorMcpServer();
     } catch { /* setup failed — continue with spawn */ }
 
     const agentId = `cursor-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const terminalName = `\uD83D\uDC8E Cursor \u2014 ${opts.role ?? 'Worker'} (${opts.taskId ?? 'general'})`;
-
-    const cwd = workingFolder(opts);
-    const resolved = resolveCommand('cursor', cwd);
-    if (!resolved) {
-      return { agentId, type: this.type, status: 'unavailable', message: 'cursor CLI is not available in PATH' };
-    }
 
     const call = CursorSpawner.buildCall(opts);
 
@@ -1260,7 +1333,7 @@ export class CursorSpawner implements SpawnBackend {
           registry.untrackAgent(agentId);
         }
         if (code !== 0 && code !== null) {
-          vscode.window.showErrorMessage(`Cursor agent exited with code ${code}. Check "Event Horizon — Agents" output for details.`);
+          vscode.window.showErrorMessage(`Cursor agent exited with code ${code}. If it is not signed in, run "cursor-agent login". Check "Event Horizon — Agents" output for details.`);
         }
       },
     });

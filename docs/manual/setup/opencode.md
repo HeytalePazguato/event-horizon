@@ -30,6 +30,18 @@ The plugin sends event payloads to `http://127.0.0.1:28765/opencode`. The wizard
 
 ---
 
+## Allow the sign-in
+
+The [MCP tools](../mcp-tools.md) need your permission once. Run `opencode mcp auth event-horizon` in a terminal. Workers that Event Horizon starts need no sign-in.
+
+1. Your browser opens a page with a code of four characters.
+2. The editor window that you used last asks whether the program may connect. If you do not see the question, click the bell in the lower right corner.
+3. If the code is the same, choose **Allow**.
+
+You are asked again only if you sign in again, for example after 30 days without use. See all connected programs, and remove them, under [Connected Programs](../configuration.md#connected-programs).
+
+---
+
 ## Capabilities
 
 | Feature | Supported |

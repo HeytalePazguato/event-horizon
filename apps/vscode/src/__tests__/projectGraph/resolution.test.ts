@@ -161,7 +161,8 @@ describe('Phase 12 — resolution pass', () => {
   it('rule 1 — qualified Foo.bar with no extracted member stays as placeholder', () => {
     const cls = classNode('class:Foo', 'Foo', 'foo.ts');
     const placeholder = ref('func_ref:Foo.zzzNonexistent', 'zzzNonexistent', { receiver: 'Foo' });
-    seed(store, [cls, placeholder], []);
+    const callerFn = func('func:caller.ts:caller', 'caller', 'caller.ts');
+    seed(store, [cls, callerFn, placeholder], [edge('c1', callerFn.id, placeholder.id, 'calls', 'caller.ts')]);
     const result = runResolution(store);
     expect(result.merged).toBe(0);
     expect(store.allNodes().find((n) => n.id === placeholder.id)).toBeDefined();
@@ -204,7 +205,8 @@ describe('Phase 12 — resolution pass', () => {
     );
 
     const result = runResolution(store);
-    expect(result.merged).toBe(1);
+    // The class_ref of the base class, too.
+    expect(result.merged).toBe(2);
     expect(store.allNodes().find((n) => n.id === placeholder.id)).toBeUndefined();
   });
 
@@ -234,15 +236,18 @@ describe('Phase 12 — resolution pass', () => {
     const fn1 = func('func:a.ts:doIt', 'doIt', 'a.ts');
     const fn2 = func('func:b.ts:doIt', 'doIt', 'b.ts');
     const placeholder = ref('func_ref:doIt', 'doIt');
-    seed(store, [fn1, fn2, placeholder], []);
+    const callerFn = func('func:caller.ts:caller', 'caller', 'caller.ts');
+    seed(store, [fn1, fn2, callerFn, placeholder], [edge('c1', callerFn.id, placeholder.id, 'calls', 'caller.ts')]);
     const result = runResolution(store);
     expect(result.merged).toBe(0);
+    expect(store.getNodeById(placeholder.id)).not.toBeNull();
   });
 
   it('generic-name guard — `init` with one extracted match still stays as placeholder', () => {
     const fn = func('func:any.ts:init', 'init', 'any.ts');
     const placeholder = ref('func_ref:init', 'init');
-    seed(store, [fn, placeholder], []);
+    const callerFn = func('func:caller.ts:caller', 'caller', 'caller.ts');
+    seed(store, [fn, callerFn, placeholder], [edge('c1', callerFn.id, placeholder.id, 'calls', 'caller.ts')]);
     const result = runResolution(store);
     expect(result.merged).toBe(0);
     expect(store.allNodes().find((n) => n.id === placeholder.id)).toBeDefined();
@@ -270,6 +275,13 @@ describe('Phase 12 — resolution pass', () => {
     seed(store, [cls, fn, placeholder], [memberOf]);
     const result = runResolution(store);
     expect(result.merged).toBe(1);
+  });
+
+  it('removes placeholders that nothing uses', () => {
+    const placeholder = ref('func_ref:gone', 'gone');
+    seed(store, [placeholder], []);
+    runResolution(store);
+    expect(store.getNodeById(placeholder.id)).toBeNull();
   });
 
   it('idempotent — running the pass twice changes nothing on the second run', () => {

@@ -59,6 +59,15 @@ export interface VerifyApproval {
   shown: string;
 }
 
+/** A program that may use the MCP tools, or that the user has refused. */
+export interface McpClient {
+  id: string;
+  kind: 'login' | 'key' | 'refused';
+  name: string;
+  since: number;
+  lastUsed: number | null;
+}
+
 export type VisualSettings = Record<VisualAgentType, AgentVisualConfig>;
 
 export const DEFAULT_VISUAL_SETTINGS: VisualSettings = {
