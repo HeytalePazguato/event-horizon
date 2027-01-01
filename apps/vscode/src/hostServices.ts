@@ -22,6 +22,7 @@ import { ensureBundledSkills } from './bundledSkills';
 import { costSampleFromEvent, type CostSample } from './costTracker';
 import { COST_SOURCE_PRECEDENCE } from './costResolver';
 import { CrossAgentCorrelator } from './crossAgentCorrelator';
+import { DatabaseFile } from './databaseFile';
 import { EventSearchEngine } from './eventSearch';
 import type { EventServerCallbacks } from './eventServer';
 import type { FileReadCache } from './fileReadCache';
@@ -38,16 +39,15 @@ import { PlanEditAuthority } from './planEditAuthority';
 import { PlanFileWatcher, type WatchFactory } from './planFileWatcher';
 import { PlanWriteBack } from './planWriteBack';
 import { resolveProjectRoot } from './projectRoot';
-import { EventBridge } from './projectGraph/eventBridge';
+import { ProjectEventBridge, type GraphSink } from './projectGraph/eventBridge';
 import { ProjectGraphLifecycle } from './projectGraph/lifecycle';
 import { extractMarkdown } from './projectGraph/markdownExtractor';
-import { GraphQueryEngine } from './projectGraph/queryEngine';
 import { ProjectGraphScanner } from './projectGraph/scanner';
 import { treeSitterExtractor } from './projectGraph/treeSitterExtractor';
 import { readEntries, type EventJournal, type JournalEntry } from './session/eventJournal';
 import { agentTypeFromId } from './session/legacyState';
 import type { SharedManagers } from './session/slices';
-import { DATABASE_FILE, readIfPresent, TELEMETRY_FILE, UNSAVED_FILE, writeGuarded, writeGuardedSync } from './session/stateStore';
+import { DATABASE_FILE, readIfPresent, TELEMETRY_FILE, UNSAVED_FILE, writeGuardedSync } from './session/stateStore';
 import type { SharedMessage, WebviewBus } from './session/webviewBus';
 import { WindowRegistry } from './session/windowRegistry';
 import { setupClaudeCodeHooks, isClaudeCodeHooksInstalled, registerMcpServer, ensureLockScripts } from './setupHooks';
@@ -69,8 +69,8 @@ export interface HostServer {
   /** Tells WebSocket clients about a processed event. */
   broadcast(event: AgentEvent): void;
   setEventSearch(search: EventSearchEngine | undefined): void;
-  setProjectGraph(lifecycle: ProjectGraphLifecycle, scanner: ProjectGraphScanner, queries: GraphQueryEngine): void;
-  setGraphBridge(bridge: EventBridge | undefined): void;
+  setProjectGraph(lifecycle: ProjectGraphLifecycle, scanner: ProjectGraphScanner): void;
+  setGraphBridge(bridge: GraphSink | undefined): void;
 }
 
 export interface HookSetup {
@@ -94,7 +94,7 @@ export interface HostServiceDeps {
   /** Open project folders of all windows. */
   folders(): string[];
   /** Which folders belong to one window. Absent where there is only one window. */
-  windows?: Pick<WindowRegistry, 'sameWorkspace' | 'onChange'>;
+  windows?: Pick<WindowRegistry, 'all' | 'sameWorkspace' | 'onChange'>;
   /** The tabs of all windows. */
   bus: Pick<WebviewBus, 'isOpen' | 'publish' | 'sendEvent'>;
   server: HostServer;
@@ -138,6 +138,12 @@ export interface HostServices extends Required<Pick<EventServerCallbacks, 'onOtl
   purgeStaleAgents(): string[];
   /** The updates that are otherwise sent at intervals, for a tab that opens. Tabs that are open get what has changed. */
   periodicUpdates(): SharedMessage[];
+  /** The graphs of all projects. They open only while the services run with persistence. */
+  readonly graphs: ProjectGraphLifecycle;
+  /** The project that the tab of a window shows: that of its first folder. */
+  projectOfWindow(windowId: string): Promise<string | null>;
+  /** Reports that windows have other folders, or that graphs can be opened now. */
+  onProjectsChange(listener: () => void): void;
   /** Null while stopped, until it is open, and without persistence. */
   readonly database: EventHorizonDB | null;
   readonly telemetry: TelemetryStore | null;
@@ -150,84 +156,6 @@ function setting<T>(key: string, fallback: T): T {
 }
 
 // ── Databases ───────────────────────────────────────────────────────────────
-
-interface SavedDatabase {
-  /** Writes queued rows. */
-  flush(): void;
-  isDirty(): boolean;
-  save(): Uint8Array;
-}
-
-/** The file of one sql.js database, which every save writes as a whole. */
-class DatabaseFile {
-  private running = false;
-  private again = false;
-  private closed = false;
-  /** Raised when a running save must not count any more, because it is out of date or in the wrong folder. */
-  private version = 0;
-  /** An export clears the dirty mark of the database, even when writing it then fails. */
-  private failed = false;
-
-  constructor(
-    private file: string,
-    private readonly db: SavedDatabase,
-    private readonly isHost: () => boolean,
-    /** Called before each export. What it returns is called once that export is in the file. */
-    private readonly beginSave: () => () => void = () => () => {},
-  ) {}
-
-  /** Saves one after another, so an older copy never replaces a newer one. */
-  save(): void {
-    if (this.closed) return;
-    if (this.running) {
-      this.again = true;
-      return;
-    }
-    this.db.flush();
-    if (!this.needsSave()) return;
-    this.running = true;
-    void this.write().then(() => {
-      this.running = false;
-      if (!this.again) return;
-      this.again = false;
-      this.save();
-    });
-  }
-
-  moveTo(dir: string): void {
-    this.version++;
-    this.file = path.join(dir, path.basename(this.file));
-  }
-
-  /** The last save. One that still runs in the background ends without effect. */
-  close(save: boolean): void {
-    this.closed = true;
-    this.version++;
-    if (!save) return;
-    this.db.flush();
-    if (!this.needsSave() && !this.running) return;
-    const saved = this.beginSave();
-    if (writeGuardedSync(this.file, this.db.save(), this.isHost)) saved();
-  }
-
-  private needsSave(): boolean {
-    return this.failed || this.db.isDirty();
-  }
-
-  private async write(): Promise<void> {
-    const { version } = this;
-    const isCurrent = (): boolean => version === this.version;
-    const saved = this.beginSave();
-    try {
-      const written = await writeGuarded(this.file, this.db.save(), () => isCurrent() && this.isHost());
-      this.failed = !written || !isCurrent(); // then the next save tries again
-      if (!this.failed) saved();
-    } catch (err) {
-      this.failed = true;
-      console.warn('[Event Horizon] Could not save a database:', err);
-    }
-  }
-}
 
 /** SharedKnowledgeStore cannot let go of its store, so this one lets go of the database instead. */
 class ClosableKnowledgeStore extends KnowledgeStore {
@@ -340,7 +268,7 @@ function isInside(folder: string, target: string): boolean {
 }
 
 /** The folders of this editor window, as the only window. */
-function editorWindow(folders: () => string[]): NonNullable<HostServiceDeps['windows']> {
+function editorWindow(folders: () => string[]): Pick<WindowRegistry, 'sameWorkspace' | 'onChange'> {
   return {
     sameWorkspace: (a, b) => {
       const registry = new WindowRegistry();
@@ -380,9 +308,12 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
 
   const crossAgentCorrelator = new CrossAgentCorrelator();
   const planEditAuthority = new PlanEditAuthority((p) => locks.normalizePath(p));
-  // One object for the life of the window, because open tabs listen to it.
-  const graph = new ProjectGraphLifecycle();
-  let graphWork: Promise<void> = Promise.resolve();
+  // For the life of the window, because open tabs listen to it. Stop() saves after `current` is gone.
+  const graphs = new ProjectGraphLifecycle({ mayOpen: () => current?.storesEvents ?? false, mayWrite: isHost });
+  const graphScanner = new ProjectGraphScanner(
+    { treeSitter: treeSitterExtractor, markdown: extractMarkdown },
+    { maxFiles: 5000, includeMarkdown: true },
+  );
 
   const windows = deps.windows ?? editorWindow(deps.folders);
   /** The folder of an agent that reports none, unless it could be in one of several projects. */
@@ -392,8 +323,6 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
   };
   const cwdOf = (event: AgentEvent): string | undefined =>
     (event.payload?.cwd as string | undefined) ?? agents.getAgent(event.agentId)?.cwd ?? onlyFolder();
-  // The graph and its scanner still work in the folders of this window only.
-  const graphFolder = (): string | undefined => vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
 
   function track<T>(work: Promise<T>): Promise<T> {
     const settled: Promise<void> = work.then(() => {}, () => {}).then(() => { pending.delete(settled); });
@@ -1408,13 +1337,9 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
   }
 
   async function openPersistence(run: HostRun): Promise<void> {
+    attempt('start the project graphs', () => startProjectGraphs(run));
     await openHistory(run);
     if (!run.stopping) await openTelemetry(run);
-    try {
-      if (!run.stopping) await openProjectGraph(run);
-    } catch (err) {
-      console.error('[Event Horizon] Could not open the project graph:', err);
-    }
   }
 
   /** The databases are replaced only as a whole, so a takeover need not check them again. */
@@ -1545,43 +1470,58 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
     memory.facts.set('knowledgeComplete', 'yes');
   }
 
-  /**
-   * Opens the graph of the first folder if there is one. Only the skill
-   * `eh:optimize-context` creates a graph, through the tool `eh_build_graph`.
-   */
-  async function openProjectGraph(run: HostRun): Promise<void> {
-    await attachGraph(run);
-    if (run.stopping) return;
-    const store = () => graph.getActiveStore();
-    const workspaceFolder = graphFolder() ?? process.cwd();
-    const bridge = new EventBridge(store, { workspaceFolder });
-    knowledge.setEventBridge(bridge);
-    server.setGraphBridge(bridge);
-    server.setProjectGraph(
-      graph,
-      new ProjectGraphScanner(
-        store,
-        { treeSitter: treeSitterExtractor, markdown: extractMarkdown },
-        { workspaceFolder, maxFiles: 5000, includeMarkdown: true },
-      ),
-      new GraphQueryEngine(store),
-    );
-    const folders = vscode.workspace.onDidChangeWorkspaceFolders(() => { void attachGraph(run); });
-    onStop(run, () => folders.dispose());
+  // ── Project graphs ──
+
+  /** Project roots by folder, because finding one reads the disk. */
+  const projectRoots = new Map<string, Promise<string | null>>();
+  const projectListeners: Array<() => void> = [];
+
+  function projectOf(folder: string): Promise<string | null> {
+    let root = projectRoots.get(folder);
+    if (!root) {
+      root = resolveProjectRoot(folder, deps.folders());
+      projectRoots.set(folder, root);
+    }
+    return root;
   }
 
-  /** One after another, because opening and closing a graph take several steps. */
-  function attachGraph(run: HostRun): Promise<void> {
-    graphWork = graphWork.then(async () => {
-      if (run.stopping) return;
-      const folder = graphFolder();
-      try {
-        await (folder ? graph.attachIfExists(folder) : graph.closeActive());
-      } catch (err) {
-        console.error('[Event Horizon] Failed to attach project graph DB:', err);
-      }
+  async function firstProject(folders: Array<string | undefined>): Promise<string | null> {
+    for (const folder of folders) {
+      const root = folder ? await projectOf(folder) : null;
+      if (root) return root;
+    }
+    return null;
+  }
+
+  async function projectOfWindow(windowId: string): Promise<string | null> {
+    const folders = deps.windows ? deps.windows.all().find((w) => w.windowId === windowId)?.folders : deps.folders();
+    return firstProject([folders?.[0]]);
+  }
+
+  function projectsChanged(): void {
+    projectRoots.clear();
+    for (const listener of projectListeners) listener();
+  }
+
+  const graphBridge = new ProjectEventBridge({
+    graphs,
+    // A folder that cannot be a project, such as the root of the disk, tells nothing.
+    projectOfEvent: (event) => firstProject([event.payload?.cwd as string | undefined, agents.getAgent(event.agentId)?.cwd, onlyFolder()]),
+    projectOfEntry: (entry) => firstProject([agents.getAgent(entry.authorId)?.cwd, onlyFolder()]),
+  });
+
+  /** Lets graphs be opened when they are needed. Only the tool `eh_build_graph` creates one. */
+  function startProjectGraphs(run: HostRun): void {
+    server.setProjectGraph(graphs, graphScanner);
+    server.setGraphBridge(graphBridge);
+    knowledge.setEventBridge(graphBridge);
+    every(run, SAVE_INTERVAL_MS, () => {
+      projectRoots.clear();
+      graphs.save();
+      graphs.closeIdle();
     });
-    return graphWork;
+    onStop(run, windows.onChange(projectsChanged));
+    projectsChanged();
   }
 
   /** Imports instruction files such as CLAUDE.md as knowledge and follows their changes. */
@@ -1620,11 +1560,9 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
     closeDatabases(run, quick);
     knowledge.setEventBridge(undefined);
     server.setGraphBridge(undefined);
-    attempt('save the project graph', () => graph.flush());
+    graphs.closeAll();
 
     await run.opening.catch(() => { /* reported by start */ });
-    graphWork = graphWork.then(() => graph.closeActive());
-    await graphWork;
 
     // A finished write can lead to the next one.
     while (pending.size > 0) await Promise.all(pending);
@@ -1666,6 +1604,9 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
     onPlanClosed,
     purgeStaleAgents: () => (current ? lifecycle.purgeStale({ includeStale: true }) : []),
     periodicUpdates,
+    graphs,
+    projectOfWindow,
+    onProjectsChange: (listener) => { projectListeners.push(listener); },
     get database() { return current?.database ?? null; },
     get telemetry() { return current?.telemetry ?? null; },
     get databaseProblem() {

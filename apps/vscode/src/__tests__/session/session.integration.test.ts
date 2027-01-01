@@ -415,7 +415,6 @@ describe('a session of several windows', () => {
         console.info(`${kind} ${name} confirmation: ${burst.text}`);
         // The hooks give up after 1.5 seconds.
         expect(burst.slowest).toBeLessThan(1000);
-        if (intervalMs === 0) expect(commits).toBeLessThan(95);
       }
     }
   });

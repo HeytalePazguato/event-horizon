@@ -8,7 +8,7 @@
  * Both humans and agents can read/write. All entries visible to all agents.
  */
 
-import type { EventBridge } from './projectGraph/eventBridge.js';
+import type { GraphSink } from './projectGraph/eventBridge.js';
 import { KnowledgeStore } from './knowledgeStore.js';
 
 export type KnowledgeScope = 'workspace' | 'plan';
@@ -57,15 +57,15 @@ export class SharedKnowledgeStore {
   private workspace = new Map<string, KnowledgeEntry>();
   private planEntries = new Map<string, Map<string, KnowledgeEntry>>(); // planId -> entries
   private changeListeners: Array<() => void> = [];
-  private eventBridge?: EventBridge;
+  private eventBridge?: GraphSink;
   /** SQLite system of record. When absent (persistence disabled/unavailable) the Maps are the only copy. */
   private store?: KnowledgeStore;
 
-  constructor(eventBridge?: EventBridge) {
+  constructor(eventBridge?: GraphSink) {
     this.eventBridge = eventBridge;
   }
 
-  setEventBridge(bridge: EventBridge | undefined): void {
+  setEventBridge(bridge: GraphSink | undefined): void {
     this.eventBridge = bridge;
   }
 

@@ -1,15 +1,12 @@
 /**
- * ProjectGraphLifecycle tests — verify the user-triggered rule:
+ * ProjectGraphLifecycle: nothing is created without the user's request.
  *
- *   - `attachIfExists(folder)` reads but never writes. No `.eh/` directory,
+ *   - `attachIfExists(root)` reads but never writes. No `.eh/` directory,
  *     no `.gitignore`, no empty DB file get created.
- *   - `openForBuild(folder)` is the ONE code path allowed to create files.
- *
- * The skill `/eh:optimize-context` is the user-facing trigger that reaches
- * `openForBuild` (via the `eh_build_graph` MCP handler).
+ *   - `openForBuild(root)` is the ONE code path allowed to create files.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -17,7 +14,7 @@ import { ProjectGraphLifecycle } from '../../projectGraph/lifecycle.js';
 import type { GraphNode } from '../../projectGraph/index.js';
 
 function tmpWorkspace(label: string): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), `eh-lifecycle-${label}-`));
+  return fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), `eh-lifecycle-${label}-`)));
 }
 
 function makeNode(id: string): GraphNode {
@@ -51,9 +48,8 @@ describe('ProjectGraphLifecycle', () => {
     lifecycle = new ProjectGraphLifecycle();
   });
 
-  afterEach(async () => {
-    await lifecycle.closeActive();
-    lifecycle.dispose();
+  afterEach(() => {
+    lifecycle.closeAll();
     for (const w of workspaces) {
       try { fs.rmSync(w, { recursive: true, force: true }); } catch { /* best effort */ }
     }
@@ -70,10 +66,7 @@ describe('ProjectGraphLifecycle', () => {
     expect(fs.existsSync(path.join(ws, '.eh', '.gitignore'))).toBe(false);
     expect(fs.existsSync(path.join(ws, '.eh', 'graph.db'))).toBe(false);
 
-    // The folder is tracked (so the build handler knows which folder is current),
-    // but the store is null because no graph DB exists yet.
-    expect(lifecycle.getActiveWorkspace()).toBe(path.resolve(ws));
-    expect(lifecycle.getActiveStore()).toBeNull();
+    expect(lifecycle.getStore(ws)).toBeNull();
   });
 
   it('attachIfExists opens an existing graph.db produced by a prior build', async () => {
@@ -81,12 +74,12 @@ describe('ProjectGraphLifecycle', () => {
 
     // Simulate a prior `/eh:optimize-context` run.
     await lifecycle.openForBuild(ws);
-    lifecycle.getActiveStore()!.upsertNode(makeNode('persisted'));
-    await lifecycle.closeActive();
+    lifecycle.getStore(ws)!.upsertNode(makeNode('persisted'));
+    lifecycle.close(ws);
 
     // Activation re-attaches via attachIfExists.
     await lifecycle.attachIfExists(ws);
-    const store = lifecycle.getActiveStore();
+    const store = lifecycle.getStore(ws);
     expect(store).not.toBeNull();
     expect(store!.getNodeById('persisted')).not.toBeNull();
   });
@@ -96,26 +89,15 @@ describe('ProjectGraphLifecycle', () => {
 
     // First build seeds the graph and persists.
     await lifecycle.openForBuild(ws);
-    lifecycle.getActiveStore()!.upsertNode(makeNode('first-build'));
-    await lifecycle.closeActive();
+    lifecycle.getStore(ws)!.upsertNode(makeNode('first-build'));
+    lifecycle.close(ws);
 
     // Second build (e.g. user re-runs /eh:optimize-context) must NOT
     // carry over the prior node — the user expects a clean rebuild.
     await lifecycle.openForBuild(ws);
-    const store = lifecycle.getActiveStore();
+    const store = lifecycle.getStore(ws);
     expect(store).not.toBeNull();
     expect(store!.getNodeById('first-build')).toBeNull();
-  });
-
-  it('notifyDataChange fires onDataChange listeners', async () => {
-    const ws = newWorkspace('datachange');
-    await lifecycle.openForBuild(ws);
-
-    let fired = 0;
-    lifecycle.onDataChange(() => { fired++; });
-    lifecycle.notifyDataChange();
-    lifecycle.notifyDataChange();
-    expect(fired).toBe(2);
   });
 
   // ── openForBuild: create-mode ──────────────────────────────────────────
@@ -131,7 +113,7 @@ describe('ProjectGraphLifecycle', () => {
 
     // Push a row + close so the file is flushed.
     store.upsertNode(makeNode('n1'));
-    await lifecycle.closeActive();
+    lifecycle.close(ws);
     expect(fs.existsSync(path.join(ws, '.eh', 'graph.db'))).toBe(true);
     expect(fs.statSync(path.join(ws, '.eh', 'graph.db')).size).toBeGreaterThan(0);
   });
@@ -147,67 +129,58 @@ describe('ProjectGraphLifecycle', () => {
     expect(finalContent).toBe('# user notes\n*.db\n');
   });
 
-  it('openForBuild upgrades an attachIfExists-tracked folder in place', async () => {
-    const ws = newWorkspace('upgrade');
-    await lifecycle.attachIfExists(ws);
-    expect(lifecycle.getActiveStore()).toBeNull();
-
-    const store = await lifecycle.openForBuild(ws);
-    expect(store).not.toBeNull();
-    expect(lifecycle.getActiveWorkspace()).toBe(path.resolve(ws));
+  it('openForBuild ignores the temporary files of saves from now on', async () => {
+    const ws = newWorkspace('oldGitignore');
+    const gitignore = path.join(ws, '.eh', '.gitignore');
+    fs.mkdirSync(path.dirname(gitignore));
+    fs.writeFileSync(gitignore, '*.db\n*.db-shm\n*.db-wal\n');
+    await lifecycle.openForBuild(ws);
+    expect(fs.readFileSync(gitignore, 'utf8')).toContain('*.tmp');
   });
 
   // ── Lifecycle behaviors ────────────────────────────────────────────────
 
-  it('closeActive flushes dirty state to disk', async () => {
+  it('close saves changes to disk', async () => {
     const ws = newWorkspace('flush');
     const store = await lifecycle.openForBuild(ws);
     store.upsertNode(makeNode('flush-me'));
 
-    await lifecycle.closeActive();
+    lifecycle.close(ws);
 
     expect(fs.existsSync(path.join(ws, '.eh', 'graph.db'))).toBe(true);
-    expect(lifecycle.getActiveStore()).toBeNull();
-    expect(lifecycle.getActiveWorkspace()).toBeNull();
+    expect(lifecycle.getStore(ws)).toBeNull();
   });
 
-  it('attaching from workspace A to B closes A and tracks B (no files created in B)', async () => {
-    const wsA = newWorkspace('a');
-    const wsB = newWorkspace('b');
-
-    await lifecycle.openForBuild(wsA);
-    expect(lifecycle.getActiveWorkspace()).toBe(path.resolve(wsA));
-
-    await lifecycle.attachIfExists(wsB);
-    expect(lifecycle.getActiveWorkspace()).toBe(path.resolve(wsB));
-    expect(lifecycle.getActiveStore()).toBeNull();
-    expect(fs.existsSync(path.join(wsB, '.eh'))).toBe(false);
+  it('opens a graph once for several requests and for every spelling of its folder', async () => {
+    const ws = newWorkspace('same');
+    await lifecycle.openForBuild(ws);
+    lifecycle.close(ws);
+    const [one, two] = await Promise.all([lifecycle.attachIfExists(ws), lifecycle.attachIfExists(path.join(ws, 'x', '..'))]);
+    expect(one).not.toBeNull();
+    expect(two).toBe(one);
+    expect(lifecycle.openRoots()).toEqual([ws]);
   });
 
-  it('attachIfExists on the same workspace twice is a no-op', async () => {
-    const ws = newWorkspace('idem');
-    await lifecycle.attachIfExists(ws);
-    const ws1 = lifecycle.getActiveWorkspace();
-    await lifecycle.attachIfExists(ws);
-    expect(lifecycle.getActiveWorkspace()).toBe(ws1);
+  it('a close during the opening wins', async () => {
+    const ws = newWorkspace('race');
+    await lifecycle.openForBuild(ws);
+    lifecycle.close(ws);
+    const opening = lifecycle.attachIfExists(ws);
+    lifecycle.closeAll();
+    expect(await opening).toBeNull();
+    expect(lifecycle.openRoots()).toEqual([]);
   });
 
-  it('with no folder ever attached, getActiveStore and getActiveWorkspace return null', () => {
-    expect(lifecycle.getActiveStore()).toBeNull();
-    expect(lifecycle.getActiveWorkspace()).toBeNull();
-  });
-
-  it('emits onActiveStoreChange in the right order when transitioning attach → build → close', async () => {
-    const ws = newWorkspace('emit');
-    const seen: Array<'store' | 'null'> = [];
-    lifecycle.onActiveStoreChange((s) => {
-      seen.push(s ? 'store' : 'null');
-    });
-
-    await lifecycle.attachIfExists(ws);  // no DB yet → fires null
-    await lifecycle.openForBuild(ws);    // creates DB → fires store
-    await lifecycle.closeActive();       // → fires null
-
-    expect(seen).toEqual(['null', 'store', 'null']);
+  it('reports an unreadable graph once and leaves the file as it is', async () => {
+    const ws = newWorkspace('damaged');
+    const file = path.join(ws, '.eh', 'graph.db');
+    fs.mkdirSync(path.dirname(file));
+    fs.writeFileSync(file, 'not a database');
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect(await lifecycle.attachIfExists(ws)).toBeNull();
+    expect(await lifecycle.attachIfExists(ws)).toBeNull();
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(fs.readFileSync(file, 'utf8')).toBe('not a database');
+    error.mockRestore();
   });
 });

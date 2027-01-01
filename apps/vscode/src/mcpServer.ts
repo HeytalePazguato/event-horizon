@@ -23,14 +23,14 @@ import type { TraceStore, SpanType } from './traceStore.js';
 import type { ModelTierManager } from './modelTierManager.js';
 import type { TokenAnalyzer } from './tokenAnalyzer.js';
 import type { FileReadCache } from './fileReadCache.js';
-import type { ProjectGraphStore, ProjectGraphLifecycle, GraphNodeType, RelationType, ScanRegistry } from './projectGraph/index.js';
+import type { ProjectGraphLifecycle, GraphNodeType, RelationType, ScanRegistry } from './projectGraph/index.js';
 import type { ProjectGraphScanner } from './projectGraph/scanner.js';
-import type { GraphQueryEngine } from './projectGraph/queryEngine.js';
+import { GraphQueryEngine } from './projectGraph/queryEngine.js';
 import type { PlanBoard, TaskStatus } from './planBoard.js';
 import type { MergeDiff } from './planMerge.js';
 import { queryPlan, taskDetail, type PlanQueryField } from './planQuery.js';
 import { resolvePlanPath, readPlanFile } from './planPathResolver.js';
-import { isInside, resolveProjectRoot } from './projectRoot.js';
+import { isInside, pathKey, resolveProjectRoot } from './projectRoot.js';
 import * as vscode from 'vscode';
 import { exec } from 'child_process';
 import { createHash } from 'crypto';
@@ -59,6 +59,12 @@ export interface McpToolDef {
   description: string;
   inputSchema: Record<string, unknown>;
 }
+
+/** How the caller of a graph tool names its project. */
+const GRAPH_PROJECT_PARAMS = {
+  agent_id: { type: 'string', description: 'Your agent/session ID. The tool uses the graph of the project you work in.' },
+  cwd: { type: 'string', description: 'Absolute path of your project folder. Needed when several projects are open and agent_id is missing or unknown.' },
+};
 
 export const MCP_TOOLS: McpToolDef[] = [
   {
@@ -709,6 +715,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
+        ...GRAPH_PROJECT_PARAMS,
         source_file: { type: 'string', description: 'Required. The file the concepts were extracted from.' },
         nodes: {
           type: 'array',
@@ -746,10 +753,11 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'eh_build_graph',
-    description: 'Start a workspace scan to build or refresh the project knowledge graph. Returns IMMEDIATELY with `{ scanId, status: "started" }` — the scan runs in the background. You MUST then poll `eh_scan_status({ scan_id })` every 2-3 seconds until status flips to "done" or "failed". Only call this when the user has explicitly invoked /eh:optimize-context or otherwise asked you to (re)build the graph. If a scan is already running, the existing scanId is returned (no duplicate scans).',
+    description: 'Start a workspace scan to build or refresh the project knowledge graph. Returns IMMEDIATELY with `{ scanId, status: "started" }` — the scan runs in the background. You MUST then poll `eh_scan_status({ scan_id })` every 2-3 seconds until status flips to "done" or "failed". Only call this when the user has explicitly invoked /eh:optimize-context or otherwise asked you to (re)build the graph. If a scan of your project is already running, its scanId is returned (no duplicate scans). Scans of other projects run independently.',
     inputSchema: {
       type: 'object',
       properties: {
+        ...GRAPH_PROJECT_PARAMS,
         force: {
           type: 'boolean',
           description: 'When true, ignore the per-file SHA256 hash and rescan every file. Default false.'
@@ -760,7 +768,7 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'eh_scan_status',
-    description: 'Poll the status of a workspace scan started by `eh_build_graph`. Returns `{ status: "running" | "done" | "failed", filesProcessed, filesMatched, durationMs?, summary?, error? }`. Call this every 2-3 seconds after `eh_build_graph` until status flips to "done" or "failed". On "done", read `summary` for the final stats (filesProcessed, nodesCreated, edgesCreated, durationMs).',
+    description: 'Poll the status of a workspace scan started by `eh_build_graph`. Returns `{ status: "running" | "done" | "failed", filesProcessed, filesMatched, durationMs?, summary?, error? }`. Call this every 2-3 seconds after `eh_build_graph` until status flips to "done" or "failed". A scan whose window was closed is reported as "failed": start a new one. On "done", read `summary` for the final stats (filesProcessed, nodesCreated, edgesCreated, durationMs).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -775,6 +783,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
+        ...GRAPH_PROJECT_PARAMS,
         op: { type: 'string', enum: ['search', 'callers', 'callees', 'neighbors', 'path', 'explain', 'recent_activity'] },
         query: { type: 'string' },
         node_id: { type: 'string' },
@@ -798,6 +807,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
+        ...GRAPH_PROJECT_PARAMS,
         task_description: { type: 'string' },
         token_budget: { type: 'number', description: 'Approximate token cap for the returned subgraph. Default 4000.' },
         seed_files: { type: 'array', items: { type: 'string' }, description: 'Optional explicit anchor files to seed expansion.' },
@@ -824,7 +834,8 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        paths: { type: 'array', items: { type: 'string' }, description: 'File paths to rescan' },
+        ...GRAPH_PROJECT_PARAMS,
+        paths: { type: 'array', items: { type: 'string' }, description: 'Files of your project to rescan. Relative paths count from your working directory.' },
         sinceMs: { type: 'number', description: 'Optional: also scan files modified after this timestamp (ms)' },
       },
       required: ['paths'],
@@ -989,10 +1000,8 @@ export interface McpServerDeps {
   tokenAnalyzer?: TokenAnalyzer;
   fileReadCache?: FileReadCache;
   eventSearch?: { search: (query: string, opts?: { agentId?: string; type?: string; since?: number; limit?: number }) => unknown[] };
-  projectGraphStore?: ProjectGraphStore;
   projectGraphLifecycle?: ProjectGraphLifecycle;
   projectGraphScanner?: ProjectGraphScanner;
-  projectGraphQueryEngine?: GraphQueryEngine;
   scanRegistry?: ScanRegistry;
   isAgentExtractionEnabled?: () => boolean;
   /** Callback to inject events into the main event pipeline (for synthetic terminate, etc.). */
@@ -1011,6 +1020,9 @@ export interface McpServerDeps {
  */
 export const NO_PLAN_ID = '';
 
+const NO_GRAPHS = 'Project graph scanner not available. It needs the setting eventHorizon.persistence.enabled.';
+const noGraph = (root: string): string => `No project graph yet for ${root}. Invoke /eh:optimize-context to build one.`;
+
 /** `plan_id` of a tool call; an empty one counts as missing. */
 function planIdArg(args: Record<string, unknown>): string | undefined {
   const id = args.plan_id;
@@ -1019,7 +1031,6 @@ function planIdArg(args: Record<string, unknown>): string | undefined {
 
 export class McpServer {
   private deps: McpServerDeps;
-  private currentRescan: Promise<void> | null = null;
 
   constructor(deps: McpServerDeps) {
     this.deps = deps;
@@ -1041,39 +1052,41 @@ export class McpServer {
     this.deps.eventSearch = eventSearch;
   }
 
-  setProjectGraphStore(store: ProjectGraphStore): void {
-    this.deps.projectGraphStore = store;
-  }
-
-  /**
-   * Wire the per-project graph lifecycle. Once set, all graph MCP handlers
-   * resolve the active store via `lifecycle.getActiveStore()` at call time
-   * instead of using a fixed reference, so workspace-folder swaps land
-   * automatically.
-   */
-  setProjectGraphLifecycle(lifecycle: ProjectGraphLifecycle): void {
+  /** The project graphs, which the graph tools use. */
+  setProjectGraph(lifecycle: ProjectGraphLifecycle, scanner: ProjectGraphScanner): void {
     this.deps.projectGraphLifecycle = lifecycle;
-  }
-
-  /**
-   * Resolve the currently-active project graph store. Prefers the lifecycle
-   * (per-workspace `<folder>/.eh/graph.db`) when wired; falls back to a
-   * direct store reference for legacy callers and tests. Returns `null`
-   * when no workspace folder is open.
-   */
-  private getActiveGraphStore(): ProjectGraphStore | null {
-    if (this.deps.projectGraphLifecycle) {
-      return this.deps.projectGraphLifecycle.getActiveStore();
-    }
-    return this.deps.projectGraphStore ?? null;
-  }
-
-  setProjectGraphScanner(scanner: ProjectGraphScanner): void {
     this.deps.projectGraphScanner = scanner;
   }
 
-  setProjectGraphQueryEngine(engine: GraphQueryEngine): void {
-    this.deps.projectGraphQueryEngine = engine;
+  /**
+   * The project whose graph a tool call means, and the folder that relative
+   * paths count from: an explicit `cwd`, else that of the agent, else the only
+   * open project. Takes the agent ID as given, like `defaultPlanFor`.
+   */
+  private async graphProject(args: Record<string, unknown>): Promise<{ root: string; cwd: string } | { error: string }> {
+    const folders = this.openFolders();
+    const given = typeof args.cwd === 'string' && args.cwd !== '' ? args.cwd : undefined;
+    const cwd = given ?? this.deps.agentStateManager.getAgent(String(args.agent_id ?? ''))?.cwd;
+    const root = cwd ? await resolveProjectRoot(cwd, folders) : null;
+    if (cwd && root) return { root, cwd };
+    if (given) return { error: `cwd is not an absolute path of a project folder: ${given}` };
+
+    const roots = await Promise.all(folders.map((folder) => resolveProjectRoot(folder, folders)));
+    const open = [...new Map(roots.flatMap((r) => (r ? [[pathKey(r), r] as const] : []))).values()];
+    if (open.length === 1) return { root: open[0], cwd: open[0] };
+    return {
+      error: open.length === 0
+        ? 'No project folder is open. Pass cwd with the absolute path of your project folder.'
+        : `${open.length} projects are open (${open.join(', ')}). Pass cwd with the absolute path of your project folder.`,
+    };
+  }
+
+  /** The graph that a tool call means, ready to read, or what to tell the agent. */
+  private async graphFor(args: Record<string, unknown>) {
+    const project = await this.graphProject(args);
+    if ('error' in project) return project;
+    const store = await this.deps.projectGraphLifecycle?.attachIfExists(project.root);
+    return store ? { ...project, store } : { error: noGraph(project.root) };
   }
 
   setOnEvent(onEvent: (event: AgentEvent) => void): void {
@@ -2592,20 +2605,18 @@ export class McpServer {
       }
 
       case 'eh_extract_concepts': {
-        const projectGraphStore = this.getActiveGraphStore();
         const { isAgentExtractionEnabled } = this.deps;
-        if (!projectGraphStore) {
-          return { error: 'No workspace folder open. Open a folder in VS Code before using project-graph tools.' };
-        }
         if (isAgentExtractionEnabled && !isAgentExtractionEnabled()) {
-          return { error: 'eh_extract_concepts disabled — enable eventHorizon.projectGraph.allowAgentLLMExtraction to use this tool.' };
+          return { error: 'eh_extract_concepts disabled. Enable eventHorizon.projectGraph.allowAgentLLMExtraction to use this tool.' };
         }
+        const graph = await this.graphFor(args);
+        if ('error' in graph) return graph;
+        const { store, root: workspace } = graph;
 
         const sourceFile = args.source_file as string;
         const rawNodes = (args.nodes as Array<Record<string, unknown>>) ?? [];
         const rawEdges = (args.edges as Array<Record<string, unknown>>) ?? [];
         const confidenceFloor = typeof args.confidence_floor === 'number' ? args.confidence_floor : 0.5;
-        const workspace = this.deps.workspaceRoot;
         const now = Date.now();
 
         const fileHash = createHash('sha256').update(sourceFile).digest('hex').slice(0, 12);
@@ -2641,7 +2652,7 @@ export class McpServer {
             createdAt: now,
             updatedAt: now,
           };
-          projectGraphStore.upsertNode(node as Parameters<typeof projectGraphStore.upsertNode>[0]);
+          store.upsertNode(node as Parameters<typeof store.upsertNode>[0]);
           nodesInserted++;
         }
 
@@ -2656,12 +2667,12 @@ export class McpServer {
 
           let sourceId = labelToId.get(sourceLabel);
           if (!sourceId) {
-            const found = projectGraphStore.searchNodes(sourceLabel, { limit: 1 });
+            const found = store.searchNodes(sourceLabel, { limit: 1 });
             sourceId = found.find((n) => n.label === sourceLabel)?.id;
           }
           let targetId = labelToId.get(targetLabel);
           if (!targetId) {
-            const found = projectGraphStore.searchNodes(targetLabel, { limit: 1 });
+            const found = store.searchNodes(targetLabel, { limit: 1 });
             targetId = found.find((n) => n.label === targetLabel)?.id;
           }
 
@@ -2681,7 +2692,7 @@ export class McpServer {
             sourceFile,
             createdAt: now,
           };
-          projectGraphStore.upsertEdge(edge as Parameters<typeof projectGraphStore.upsertEdge>[0]);
+          store.upsertEdge(edge as Parameters<typeof store.upsertEdge>[0]);
           edgesInserted++;
         }
 
@@ -2693,58 +2704,37 @@ export class McpServer {
 
       case 'eh_build_graph': {
         const { projectGraphScanner, projectGraphLifecycle, scanRegistry } = this.deps;
-        if (!projectGraphScanner) {
-          return { error: 'project graph scanner not available — extension activation may have skipped wiring' };
+        if (!projectGraphLifecycle || !projectGraphScanner) {
+          return { error: NO_GRAPHS };
         }
         if (!scanRegistry) {
           return { error: 'scan registry not wired — extension activation incomplete' };
         }
-        if (projectGraphLifecycle && !projectGraphLifecycle.getActiveWorkspace()) {
-          return { error: 'No workspace folder open. Open a folder in VS Code before running /eh:optimize-context.' };
-        }
+        const project = await this.graphProject(args);
+        if ('error' in project) return project;
+        const { root } = project;
         // Reuse an in-flight scan instead of spawning a duplicate. Idempotent
         // for callers that retry on slow networks or accidentally double-fire.
-        const existing = scanRegistry.findRunning();
+        const existing = scanRegistry.findRunning(root);
         if (existing) {
           return {
             scanId: existing.scanId,
             status: 'started',
+            project: root,
             note: 'A scan is already in progress; returning the existing scanId.',
           };
         }
-        const handle = scanRegistry.start();
-        // Background scan. We deliberately don't await — return the scanId
-        // immediately so the JSON-RPC call completes within the slow-client
-        // timeout. The skill polls eh_scan_status until done.
-        void (async (): Promise<void> => {
-          try {
-            // openForBuild starts with a fresh empty DB so a re-run produces
-            // a clean rebuild (no stale rows for renamed/deleted files).
-            if (projectGraphLifecycle) {
-              const folder = projectGraphLifecycle.getActiveWorkspace();
-              if (folder) await projectGraphLifecycle.openForBuild(folder);
-            }
-            // Wrap the scanner's vscode.Progress callback so we mirror progress
-            // into the registry handle. The scanner reports once per file.
-            const progress = {
-              report: (_value: { message?: string; increment?: number }): void => {
-                scanRegistry.incrementProcessed(handle.scanId);
-              },
-            };
-            const summary = await projectGraphScanner.scanWorkspace(progress, { force: true });
-            scanRegistry.setFilesMatched(handle.scanId, summary.filesMatched);
-            if (projectGraphLifecycle) {
-              // Flush synchronously so a fast dev-host reload after
-              // /eh:optimize-context doesn't lose the just-built graph.
-              projectGraphLifecycle.flush();
-              projectGraphLifecycle.notifyDataChange();
-            }
-            scanRegistry.finish(handle.scanId, summary);
-          } catch (err) {
-            scanRegistry.fail(handle.scanId, err instanceof Error ? err.message : String(err));
-          }
-        })();
-        return { scanId: handle.scanId, status: 'started' };
+        const handle = scanRegistry.start(root);
+        // The scanner reports once per file.
+        const progress = { report: (): void => scanRegistry.incrementProcessed(handle.scanId) };
+        // Not awaited: the answer must not wait for the scan. Agents ask for its status.
+        projectGraphLifecycle.build(root, (store, signal) =>
+          projectGraphScanner.scanWorkspace({ root, folders: [root], store, signal }, progress, { force: true }),
+        ).then(
+          (summary) => scanRegistry.finish(handle.scanId, summary),
+          (err: unknown) => scanRegistry.fail(handle.scanId, err instanceof Error ? err.message : String(err)),
+        );
+        return { scanId: handle.scanId, status: 'started', project: root };
       }
 
       case 'eh_scan_status': {
@@ -2756,10 +2746,15 @@ export class McpServer {
         if (!scanId) return { error: 'scan_id is required' };
         const handle = scanRegistry.get(scanId);
         if (!handle) {
-          return { error: `Unknown scanId: ${scanId} (it may have been evicted; start a new scan).` };
+          return {
+            scanId,
+            status: 'failed',
+            error: `Unknown scanId: ${scanId}. The window that ran the scan may have been closed, which ends the scan and keeps the previous graph. Start a new scan with eh_build_graph.`,
+          };
         }
         return {
           scanId: handle.scanId,
+          project: handle.root,
           status: handle.status,
           filesProcessed: handle.filesProcessed,
           filesMatched: handle.filesMatched,
@@ -2770,13 +2765,9 @@ export class McpServer {
       }
 
       case 'eh_query_graph': {
-        const engine = this.deps.projectGraphQueryEngine;
-        if (!engine) {
-          return { ok: false, message: 'No project graph yet — invoke /eh:optimize-context to build one.' };
-        }
-        if (!engine.hasActiveStore()) {
-          return { ok: false, message: 'No workspace folder open. Open a folder in VS Code before using project-graph tools.' };
-        }
+        const graph = await this.graphFor(args);
+        if ('error' in graph) return { ok: false, message: graph.error };
+        const engine = new GraphQueryEngine(graph.store);
 
         const op = args.op as string;
         const nodeId = args.node_id as string | undefined;
@@ -2823,14 +2814,6 @@ export class McpServer {
       }
 
       case 'eh_curate_context': {
-        const engine = this.deps.projectGraphQueryEngine;
-        if (!engine) {
-          return { ok: false, message: 'No project graph yet — invoke /eh:optimize-context to build one.' };
-        }
-        if (!engine.hasActiveStore()) {
-          return { ok: false, message: 'No workspace folder open. Open a folder in VS Code before using project-graph tools.' };
-        }
-
         const taskDescription = args.task_description as string | undefined;
         if (!taskDescription) return { error: 'task_description is required' };
 
@@ -2840,7 +2823,9 @@ export class McpServer {
         const includeKnowledge = typeof args.include_knowledge === 'boolean' ? args.include_knowledge : undefined;
 
         const { ContextCurator } = await import('./projectGraph/contextCurator.js');
-        const curator = new ContextCurator(engine);
+        const graph = await this.graphFor(args);
+        if ('error' in graph) return { ok: false, message: graph.error };
+        const curator = new ContextCurator(new GraphQueryEngine(graph.store));
         if (this.deps.fileReadCache) curator.setFileReadCache(this.deps.fileReadCache);
         return curator.curate({ taskDescription, tokenBudget, seedFiles, includeActivity, includeKnowledge });
       }
@@ -2863,37 +2848,20 @@ export class McpServer {
 
       case 'eh_rescan_files': {
         const { projectGraphScanner, projectGraphLifecycle } = this.deps;
-        if (!projectGraphScanner) {
-          return { error: 'project graph scanner not available — extension activation may have skipped wiring' };
+        if (!projectGraphLifecycle || !projectGraphScanner) {
+          return { error: NO_GRAPHS };
         }
+        const project = await this.graphProject(args);
+        if ('error' in project) return { ok: false, ...project };
+        const { root, cwd } = project;
 
-        if (projectGraphLifecycle) {
-          const folder = projectGraphLifecycle.getActiveStore();
-          if (!folder) {
-            return { ok: false, error: 'No workspace folder open. Open a folder before rescanning.' };
-          }
-        }
-
-        const paths = Array.isArray(args.paths) ? (args.paths as string[]) : [];
+        const paths = Array.isArray(args.paths) ? args.paths.map((p) => path.resolve(cwd, String(p))) : [];
         const sinceMs = typeof args.sinceMs === 'number' ? args.sinceMs : undefined;
 
-        // Serialize concurrent calls: wait for pending rescan, then run this one.
-        // Promise chain: second call waits for first to complete.
-        const rescanPromise = (async () => {
-          if (this.currentRescan) {
-            await this.currentRescan;
-          }
-          try {
-            return await projectGraphScanner.rescanFiles(paths, { sinceMs });
-          } finally {
-            this.currentRescan = null;
-          }
-        })();
-
-        this.currentRescan = rescanPromise.then(() => undefined);
-
         try {
-          return await rescanPromise;
+          const summary = await projectGraphLifecycle.update(root, (store, signal) =>
+            projectGraphScanner.rescanFiles({ root, folders: [root], store, signal }, paths, { sinceMs }));
+          return summary ?? { ok: false, error: noGraph(root) };
         } catch (err) {
           return { error: `Rescan failed: ${(err as Error).message ?? String(err)}` };
         }

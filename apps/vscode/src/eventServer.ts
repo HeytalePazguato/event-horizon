@@ -52,36 +52,8 @@ const rawBodies = new WeakMap<http.IncomingMessage, string>();
 
 let server: http.Server | null = null;
 let callbacks: EventServerCallbacks | null = null;
-let activeBridge: EventBridge | null = null;
+let activeBridge: GraphSink | null = null;
 const activeSockets = new Set<import('net').Socket>();
-
-let activeGraphLifecycle: import('./projectGraph/index.js').ProjectGraphLifecycle | null = null;
-let activeGraphScanner: import('./projectGraph/scanner.js').ProjectGraphScanner | null = null;
-let activeGraphQueryEngine: import('./projectGraph/queryEngine.js').GraphQueryEngine | null = null;
-
-/**
- * Fires when `setProjectGraphLifecycle` is called for the first time during
- * activation. The webview provider subscribes so it can push graph state to
- * any panel that opened BEFORE the lifecycle finished attaching (the IIFE
- * that initializes EventHorizonDB + lifecycle is async and slower than the
- * webview-open path, so 'ready' often arrives first).
- */
-type LifecycleReadyHandler = (lifecycle: import('./projectGraph/index.js').ProjectGraphLifecycle) => void;
-const lifecycleReadyHandlers: LifecycleReadyHandler[] = [];
-
-export function onProjectGraphLifecycleReady(handler: LifecycleReadyHandler): { dispose: () => void } {
-  // If already set up, fire immediately so callers don't need to branch.
-  if (activeGraphLifecycle) {
-    try { handler(activeGraphLifecycle); } catch { /* ignore */ }
-  }
-  lifecycleReadyHandlers.push(handler);
-  return {
-    dispose: () => {
-      const idx = lifecycleReadyHandlers.indexOf(handler);
-      if (idx !== -1) lifecycleReadyHandlers.splice(idx, 1);
-    },
-  };
-}
 
 // ── Shared session ──
 let serving = true;
@@ -253,7 +225,7 @@ export function setExtensionRoot(p: string): void {
 }
 
 // ── File lock manager (extracted to lockManager.ts) ─────────────────────────
-import type { EventBridge } from './projectGraph/eventBridge.js';
+import type { GraphSink } from './projectGraph/eventBridge.js';
 import { LockManager } from './lockManager.js';
 import { McpServer, FileActivityTracker, NO_PLAN_ID } from './mcpServer.js';
 import { PlanBoardManager } from './planBoard.js';
@@ -445,62 +417,18 @@ export function setEventSearchEngine(eventSearch: { search: (query: string, opts
   if (mcpServer) mcpServer.setEventSearch(eventSearch);
 }
 
-/**
- * Wire the project-graph lifecycle into the MCP server. The lifecycle
- * resolves the active per-workspace store at call time — when no folder is
- * open, `getProjectGraphStore()` returns `null` and consumers surface a
- * clear "no workspace open" error.
- */
-export function setProjectGraphLifecycle(
-  lifecycle: import('./projectGraph/index.js').ProjectGraphLifecycle,
-): void {
-  const wasNull = activeGraphLifecycle === null;
-  activeGraphLifecycle = lifecycle;
-  if (mcpServer) mcpServer.setProjectGraphLifecycle(lifecycle);
-  // Notify any webview that opened before the lifecycle finished
-  // attaching — they need to be told so they can push fresh state.
-  if (wasNull) {
-    for (const handler of [...lifecycleReadyHandlers]) {
-      try { handler(lifecycle); } catch { /* ignore */ }
-    }
-  }
-}
-
-/** Wire the project graph scanner into the MCP server so agents can trigger workspace scans. */
-export function setProjectGraphScanner(scanner: import('./projectGraph/scanner.js').ProjectGraphScanner): void {
-  activeGraphScanner = scanner;
-  if (mcpServer) mcpServer.setProjectGraphScanner(scanner);
-}
-
-/** Wire the project graph query engine into the MCP server for eh_query_graph and eh_curate_context. */
-export function setProjectGraphQueryEngine(engine: import('./projectGraph/queryEngine.js').GraphQueryEngine): void {
-  activeGraphQueryEngine = engine;
-  if (mcpServer) mcpServer.setProjectGraphQueryEngine(engine);
-}
-
-export function getProjectGraphQueryEngine(): import('./projectGraph/queryEngine.js').GraphQueryEngine | null {
-  return activeGraphQueryEngine;
-}
-
-export function getProjectGraphStore(): import('./projectGraph/index.js').ProjectGraphStore | null {
-  return activeGraphLifecycle?.getActiveStore() ?? null;
-}
-
-export function getProjectGraphLifecycle(): import('./projectGraph/index.js').ProjectGraphLifecycle | null {
-  return activeGraphLifecycle;
-}
-
-export function getProjectGraphScanner(): import('./projectGraph/scanner.js').ProjectGraphScanner | null {
-  return activeGraphScanner;
+/** Gives the graph tools the project graphs. */
+export function setProjectGraph(...graph: Parameters<McpServer['setProjectGraph']>): void {
+  mcpServer?.setProjectGraph(...graph);
 }
 
 /** Wire the event bridge into the shared knowledge store for knowledge→graph node ingestion. */
-export function setEventBridgeOnSharedKnowledge(bridge: EventBridge | undefined): void {
+export function setEventBridgeOnSharedKnowledge(bridge: GraphSink | undefined): void {
   sharedKnowledge.setEventBridge(bridge);
 }
 
 /** Set the active event bridge for event ingestion into the project graph. */
-export function setActiveBridge(bridge: EventBridge | undefined): void {
+export function setActiveBridge(bridge: GraphSink | undefined): void {
   activeBridge = bridge ?? null;
 }
 
@@ -977,7 +905,7 @@ let stopping: Promise<void> | null = null;
 /** Counts the calls of stopEventServer, which also ends a start that is still running. */
 let stops = 0;
 
-export function startEventServer(cbs: EventServerCallbacks, port = EH_PORT, eventBridge?: EventBridge): Promise<number> {
+export function startEventServer(cbs: EventServerCallbacks, port = EH_PORT, eventBridge?: GraphSink): Promise<number> {
   const start = bindEventServer(cbs, port, eventBridge);
   starting = start;
   const done = () => { if (starting === start) starting = null; };
@@ -985,7 +913,7 @@ export function startEventServer(cbs: EventServerCallbacks, port = EH_PORT, even
   return start;
 }
 
-async function bindEventServer(cbs: EventServerCallbacks, port: number, eventBridge: EventBridge | undefined): Promise<number> {
+async function bindEventServer(cbs: EventServerCallbacks, port: number, eventBridge: GraphSink | undefined): Promise<number> {
   const stopsBefore = stops;
   if (stopping) await stopping;
   if (stops !== stopsBefore) throw new Error('The event server was stopped');

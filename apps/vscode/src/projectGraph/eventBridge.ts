@@ -1,25 +1,74 @@
 import * as path from 'path';
 import type { AgentEvent } from '@event-horizon/core';
-import type { ProjectGraphStore } from './index.js';
+import { pathKey, realPath } from '../projectRoot.js';
+import type { ProjectGraphLifecycle, ProjectGraphStore } from './index.js';
 import type { KnowledgeEntry } from '../sharedKnowledge.js';
 
+/** Takes agent events and changes of the shared knowledge. */
+export interface GraphSink {
+  ingestEvent(event: AgentEvent): void;
+  ingestKnowledge(entry: KnowledgeEntry, op: 'write' | 'delete'): void;
+}
+
+const INGESTED_EVENTS = new Set<AgentEvent['type']>(['task.complete', 'task.fail', 'file.write', 'file.read']);
+
+export interface ProjectEventBridgeDeps {
+  graphs: Pick<ProjectGraphLifecycle, 'attachIfExists' | 'getStore'>;
+  /** The project root, or null if it is unknown. */
+  projectOfEvent(event: AgentEvent): Promise<string | null>;
+  projectOfEntry(entry: KnowledgeEntry): Promise<string | null>;
+}
+
 /**
- * Bridges live runtime data (agent events, shared knowledge mutations) into
- * the project graph. Each public entry resolves the active store from the
- * lifecycle at call time — when no workspace is open the store is `null`
- * and ingestion silently no-ops, never erroring.
+ * Writes each event and each knowledge entry to the graph of its own project
+ * only, one after another. Without a known project or a graph it does nothing.
  */
-export class EventBridge {
+export class ProjectEventBridge implements GraphSink {
+  private readonly bridges = new Map<string, EventBridge>();
+  private queue: Promise<void> = Promise.resolve();
+
+  constructor(private readonly deps: ProjectEventBridgeDeps) {}
+
+  ingestEvent(event: AgentEvent): void {
+    if (INGESTED_EVENTS.has(event.type)) this.write(this.deps.projectOfEvent(event), (bridge) => bridge.ingestEvent(event));
+  }
+
+  ingestKnowledge(entry: KnowledgeEntry, op: 'write' | 'delete'): void {
+    this.write(this.deps.projectOfEntry(entry), (bridge) => bridge.ingestKnowledge(entry, op));
+  }
+
+  private write(project: Promise<string | null>, ingest: (bridge: EventBridge) => void): void {
+    const known = project.catch(() => null);
+    this.queue = this.queue.then(async () => {
+      const root = await known;
+      if (root && (await this.deps.graphs.attachIfExists(root))) ingest(this.bridgeOf(root));
+    }).catch((err: unknown) => console.warn('[Event Horizon] Could not add to a project graph:', err));
+  }
+
+  private bridgeOf(root: string): EventBridge {
+    const key = pathKey(root);
+    let bridge = this.bridges.get(key);
+    if (!bridge) {
+      bridge = new EventBridge(() => this.deps.graphs.getStore(root), { workspaceFolder: root });
+      this.bridges.set(key, bridge);
+    }
+    return bridge;
+  }
+}
+
+/**
+ * Writes live runtime data (agent events, shared knowledge mutations) into the
+ * graph of one project. Looks up the store each time, because the graph can be
+ * closed and opened again; without one it does nothing.
+ */
+export class EventBridge implements GraphSink {
   private getStore: () => ProjectGraphStore | null;
   private workspaceFolder: string;
   private agentLastActivity = new Map<string, { id: string; timestamp: number }>();
   private agentSessionStart = new Map<string, number>();
 
   /**
-   * @param storeOrResolver Either a concrete `ProjectGraphStore` (used by
-   *   tests that own a single in-memory DB) or a `() => ProjectGraphStore | null`
-   *   resolver (used by the extension host, which routes through
-   *   `ProjectGraphLifecycle`).
+   * @param storeOrResolver A store, or a function that returns the open one.
    */
   constructor(
     storeOrResolver: ProjectGraphStore | (() => ProjectGraphStore | null),
@@ -99,11 +148,10 @@ export class EventBridge {
       ? rawPath
       : path.join(this.workspaceFolder, rawPath);
 
-    const moduleNodeId = `module:${absPath}`;
-    const moduleNode = store.getNodeById(moduleNodeId);
+    const moduleNodeId = this.moduleNodeId(store, absPath);
 
     // Never create edges to non-existent nodes (covers empty-graph case too)
-    if (!moduleNode) {
+    if (!moduleNodeId) {
       this.ensureActivityNode(store, event);
       return;
     }
@@ -124,9 +172,20 @@ export class EventBridge {
     });
   }
 
+  /** Module IDs contain the path as the scanner found it, with forward slashes. */
+  private moduleNodeId(store: ProjectGraphStore, file: string): string | undefined {
+    for (const spelling of [file, realPath(file)]) {
+      for (const id of [`module:${spelling}`, `module:${spelling.replace(/\\/g, '/')}`]) {
+        if (store.getNodeById(id)) return id;
+      }
+    }
+    return undefined;
+  }
+
   private ensureActivityNode(store: ProjectGraphStore, event: AgentEvent): string {
     const lastActivity = this.agentLastActivity.get(event.agentId);
-    if (lastActivity) return lastActivity.id;
+    // A new build starts with an empty graph.
+    if (lastActivity && store.getNodeById(lastActivity.id)) return lastActivity.id;
 
     if (!this.agentSessionStart.has(event.agentId)) {
       this.agentSessionStart.set(event.agentId, event.timestamp);

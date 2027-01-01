@@ -12,7 +12,6 @@ import { runSetupOpenCodeHooks, isOpenCodeHooksInstalled, removeOpenCodeHooks } 
 import { runSetupCopilotHooks, isCopilotHooksInstalled, removeCopilotHooks } from './setupCopilotHooks.js';
 import { setupCursorHooks, isCursorHooksInstalled, removeCursorHooks, registerCursorMcpServer } from './setupCursorHooks.js';
 import type { SkillInfo } from './skillScanner.js';
-import { getProjectGraphStore, onProjectGraphLifecycleReady } from './eventServer.js';
 import { EventSearchEngine } from './eventSearch.js';
 import type { HostManagers, HostServices } from './hostServices.js';
 import type { PlanBoard } from './planBoard.js';
@@ -23,6 +22,7 @@ import { GraphQueryEngine } from './projectGraph/queryEngine.js';
 import { isRecommendationAction } from '@event-horizon/core';
 import { dispatchRecommendationAction } from './recommendationActions.js';
 import { buildFileDigest } from './knowledgeDigest.js';
+import { sameRoot } from './projectRoot.js';
 import type { GraphEdge, GraphNode, GraphNodeType, GraphTag, ProjectGraphStore } from './projectGraph/index.js';
 
 // ── Marketplace search ───────────────────────────────────────────────────────
@@ -320,14 +320,11 @@ function planView(board: PlanBoard) {
   };
 }
 
-function graphStats(): SharedMessage {
-  const stats = getProjectGraphStore()?.getStats();
+function graphStats(root: string | null, store: ProjectGraphStore | null): SharedMessage {
+  const stats = store?.getStats() ?? { nodeCount: 0, edgeCount: 0, fileCount: 0 };
   return {
     type: 'graph-stats-update',
-    stats: stats
-      ? { ...stats, lastBuildAt: stats.fileCount > 0 ? Date.now() : undefined, workspaceOpen: true }
-      // The editor knows whether a folder is open; the graph may still be opening.
-      : { nodeCount: 0, edgeCount: 0, fileCount: 0, workspaceOpen: !!vscode.workspace.workspaceFolders?.[0] },
+    stats: { ...stats, ...(stats.fileCount > 0 && { lastBuildAt: Date.now() }), workspaceOpen: root !== null },
   };
 }
 
@@ -527,7 +524,11 @@ function readRole(value: unknown): Omit<RoleDefinition, 'builtIn'> | null {
  * Serves the tabs of all windows from this window's managers: publishes their
  * changes and runs the actions on them. The bus leaves it idle in a replica.
  */
-export function serveTabs(bus: WebviewBus, managers: HostManagers, services: Pick<HostServices, 'database' | 'databaseProblem' | 'periodicUpdates'>): void {
+export function serveTabs(
+  bus: WebviewBus,
+  managers: HostManagers,
+  services: Pick<HostServices, 'database' | 'databaseProblem' | 'periodicUpdates' | 'graphs' | 'projectOfWindow' | 'onProjectsChange'>,
+): void {
   const { agents, metrics, costs, plans, roles, profiles, knowledge, workers, medals, singularity } = managers;
 
   // ── Content ──
@@ -591,9 +592,7 @@ export function serveTabs(bus: WebviewBus, managers: HostManagers, services: Pic
     if (known.length > 0 || refresh) reply({ type: 'init-state', agents: known, metrics: metrics.getAllMetrics() });
     // The ledger includes agents that are gone, which the metrics no longer contain.
     reply({ type: 'cost-totals', totalUsd: costs.grandTotal(), byAgent: Object.fromEntries(costs.ledger.allTotals()) });
-    reply(graphStats());
-    // The tab may have asked for the graph before it was open.
-    if (getProjectGraphStore() || refresh) reply({ type: 'graph-data-changed' });
+    sendGraph(windowId, refresh).catch(graphFailed);
     const history = refresh ? null : eventHistory();
     if (history) reply(history);
 
@@ -610,6 +609,25 @@ export function serveTabs(bus: WebviewBus, managers: HostManagers, services: Pic
     if (shown) reply(plansUpdate(planView(shown)));
     else if (refresh) reply(plansUpdate({ loaded: false }));
     services.periodicUpdates().forEach(reply);
+  }
+
+  /** What the tab of each window was last told to show. */
+  const shownGraphs = new Map<string, { root: string | null; exists: boolean }>();
+
+  async function graphOf(windowId: string): Promise<{ root: string | null; store: ProjectGraphStore | null }> {
+    const root = await services.projectOfWindow(windowId);
+    return { root, store: root ? await services.graphs.attachIfExists(root) : null };
+  }
+
+  /** Statistics of the graph, and the request to load it: with `reload` always, else if there is one. */
+  async function sendGraph(windowId: string, reload: boolean): Promise<void> {
+    const root = await services.projectOfWindow(windowId);
+    const shown = { root, exists: false };
+    shownGraphs.set(windowId, shown);
+    const store = root ? await services.graphs.attachIfExists(root) : null;
+    shown.exists = store !== null;
+    bus.replyTo(windowId, graphStats(root, store));
+    if (store || reload) bus.replyTo(windowId, { type: 'graph-data-changed' });
   }
 
   // ── Changes ──
@@ -650,17 +668,28 @@ export function serveTabs(bus: WebviewBus, managers: HostManagers, services: Pic
   roles.onChange(postRoles);
   workers.onChange(postRoles);
 
-  // One graph for the life of the window; only its database opens and closes.
-  onProjectGraphLifecycleReady((lifecycle) => {
-    const postGraph = (): void => {
-      if (!bus.isOpen) return;
-      bus.publish(graphStats());
-      if (lifecycle.getActiveStore()) bus.publish({ type: 'graph-data-changed' });
-    };
-    lifecycle.onActiveStoreChange(postGraph);
-    lifecycle.onDataChange(postGraph);
-    postGraph();
-  });
+  const graphFailed = (err: unknown): void => console.warn('[Event Horizon] Could not show the project graph:', err);
+
+  function forEachTab(run: (windowId: string) => void): void {
+    bus.publishEach(({ windowId }) => {
+      run(windowId);
+      return null;
+    });
+  }
+
+  services.graphs.onDataChange((root) => forEachTab((windowId) => {
+    const shown = shownGraphs.get(windowId)?.root;
+    if (shown && sameRoot(shown, root)) sendGraph(windowId, true).catch(graphFailed);
+  }));
+
+  services.onProjectsChange(() => forEachTab((windowId) => {
+    const shown = shownGraphs.get(windowId);
+    if (!shown) return; // its first content is on the way
+    graphOf(windowId).then(({ root, store }) => {
+      // Most changes are those of other windows.
+      if (root !== shown.root || (store !== null) !== shown.exists) return sendGraph(windowId, true);
+    }).catch(graphFailed);
+  }));
 
   // ── Actions ──
 
@@ -718,8 +747,7 @@ export function serveTabs(bus: WebviewBus, managers: HostManagers, services: Pic
     }
   }
 
-  function graphNodeDetails(message: WebviewPayload): SharedMessage {
-    const store = getProjectGraphStore();
+  function graphNodeDetails(store: ProjectGraphStore | null, message: WebviewPayload): SharedMessage {
     const engine = store && new GraphQueryEngine(store);
     const found = engine?.explain(text(message.nodeId) ?? '');
     const sourceFile = found?.node?.sourceFile;
@@ -810,20 +838,20 @@ export function serveTabs(bus: WebviewBus, managers: HostManagers, services: Pic
       case 'request-task-execution':
         reply(taskExecution(message));
         return;
-      case 'graph-browse-request': {
-        const page = count(message.page) ?? 0;
-        // The user's limit for the canvas: many thousand nodes would freeze it.
-        const cap = vscode.workspace.getConfiguration('eventHorizon').get<number>('projectGraph.canvasMaxNodes', 5000);
-        const pageSize = Math.max(1, Math.min(count(message.pageSize) ?? 50, cap));
-        const store = getProjectGraphStore();
-        const found = store ? browseGraph(store, message, page, pageSize) : { nodes: [], edges: [], total: 0 };
-        reply({ type: 'graph-browse-result', requestId: message.requestId, ...found, page, pageSize });
-        // The graph may have been filled by a tool since the last statistics.
-        reply(graphStats());
+      case 'graph-browse-request':
+        void graphOf(tab.windowId).then(({ root, store }) => {
+          const page = count(message.page) ?? 0;
+          // The user's limit for the canvas: many thousand nodes would freeze it.
+          const cap = vscode.workspace.getConfiguration('eventHorizon').get<number>('projectGraph.canvasMaxNodes', 5000);
+          const pageSize = Math.max(1, Math.min(count(message.pageSize) ?? 50, cap));
+          const found = store ? browseGraph(store, message, page, pageSize) : { nodes: [], edges: [], total: 0 };
+          reply({ type: 'graph-browse-result', requestId: message.requestId, ...found, page, pageSize });
+          // The graph may have been filled by a tool since the last statistics.
+          reply(graphStats(root, store));
+        }).catch(graphFailed);
         return;
-      }
       case 'graph-node-details-request':
-        reply(graphNodeDetails(message));
+        void graphOf(tab.windowId).then(({ store }) => reply(graphNodeDetails(store, message))).catch(graphFailed);
     }
   });
 }

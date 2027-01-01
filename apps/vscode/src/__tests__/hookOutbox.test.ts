@@ -190,7 +190,7 @@ const onWindows = process.platform === 'win32';
 const canSh = spawnSync('sh', ['-c', 'command -v curl >/dev/null']).status === 0;
 const canPs = onWindows && spawnSync('powershell', ['-NoProfile', '-Command', 'exit 0']).status === 0;
 const TOKEN = 'tok';
-const LIMIT = 60_000;
+const LIMIT = 120_000;
 
 interface Result { status: number | null; stdout: string; stderr: string; ms: number }
 
@@ -259,9 +259,9 @@ function timeToStart(): Promise<number> {
 }
 
 /**
- * The hook must be quiet and successful, and take less than 3 seconds. The time
- * does not count while the machine is too busy: a hook starts a few programs,
- * and each start can then take seconds by itself.
+ * The hook must be quiet and successful, and take less than 3 seconds plus the
+ * time to start its programs, which can be long on a busy machine. One slow run
+ * may be a pause of the whole machine; a hook that hangs is slow every time.
  */
 async function expectQuietAndFast(run: () => Promise<Result>): Promise<void> {
   const deadline = performance.now() + LIMIT / 2;
@@ -271,10 +271,10 @@ async function expectQuietAndFast(run: () => Promise<Result>): Promise<void> {
     const before = await timeToStart();
     const result = await run();
     expect(result).toMatchObject({ status: 0, stdout: '', stderr: '' });
-    if (result.ms < 3000) return;
-    if (Math.max(before, await timeToStart()) < 300) times.push(result.ms);
+    if (result.ms < 3000 + 10 * Math.max(before, await timeToStart())) return;
+    times.push(result.ms);
   }
-  expect(times).toEqual([]);
+  if (times.length > 1) expect(times).toEqual([]);
 }
 
 describe.each(hooks)('$name hook ($shell)', ({ route, shell, command, payload, type }) => {

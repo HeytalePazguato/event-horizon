@@ -13,8 +13,7 @@ import { MessageQueue } from '../messageQueue.js';
 import { RoleManager } from '../roleManager.js';
 import { AgentProfiler } from '../agentProfiler.js';
 import { SharedKnowledgeStore } from '../sharedKnowledge.js';
-import { ProjectGraphDB } from '../projectGraph/projectGraphDb.js';
-import { GraphQueryEngine } from '../projectGraph/queryEngine.js';
+import { ProjectGraphLifecycle } from '../projectGraph/lifecycle.js';
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -325,14 +324,28 @@ describe('FileActivityTracker', () => {
 
 // ── eh_query_graph ──────────────────────────────────────────────────────────
 
+/** A project folder with an empty graph, as the only open one. */
+async function projectWithGraph() {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'eh-mcp-graph-')));
+  const projectGraphLifecycle = new ProjectGraphLifecycle();
+  const store = await projectGraphLifecycle.openForBuild(root);
+  return {
+    store,
+    deps: { projectGraphLifecycle, folders: () => [root] },
+    remove: () => {
+      projectGraphLifecycle.closeAll();
+      fs.rmSync(root, { recursive: true, force: true });
+    },
+  };
+}
+
 describe('eh_query_graph', () => {
-  let db: ProjectGraphDB;
+  let project: Awaited<ReturnType<typeof projectWithGraph>>;
   let mcpWithGraph: McpServer;
 
   beforeEach(async () => {
-    db = await ProjectGraphDB.create();
-    const store = db.getStore();
-    const engine = new GraphQueryEngine(store);
+    project = await projectWithGraph();
+    const { store } = project;
     mcpWithGraph = new McpServer({
       lockManager,
       agentStateManager,
@@ -342,7 +355,7 @@ describe('eh_query_graph', () => {
       roleManager: new RoleManager(),
       agentProfiler: new AgentProfiler(),
       sharedKnowledge: new SharedKnowledgeStore(),
-      projectGraphQueryEngine: engine,
+      ...project.deps,
     });
 
     store.upsertNode({
@@ -358,16 +371,14 @@ describe('eh_query_graph', () => {
     });
   });
 
-  afterEach(() => {
-    db.close();
-  });
+  afterEach(() => project.remove());
 
   function graphCall(args: Record<string, unknown>) {
     return mcpWithGraph.handleRequest({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'eh_query_graph', arguments: args }, id: 1 });
   }
 
-  it('returns informative message when engine is not wired', async () => {
-    const bare = new McpServer({ lockManager, agentStateManager, fileActivityTracker, planBoardManager: new PlanBoardManager(), messageQueue: new MessageQueue(), roleManager: new RoleManager(), agentProfiler: new AgentProfiler(), sharedKnowledge: new SharedKnowledgeStore() });
+  it('returns informative message when there is no graph', async () => {
+    const bare = new McpServer({ lockManager, agentStateManager, fileActivityTracker, planBoardManager: new PlanBoardManager(), messageQueue: new MessageQueue(), roleManager: new RoleManager(), agentProfiler: new AgentProfiler(), sharedKnowledge: new SharedKnowledgeStore(), folders: () => [process.cwd()] });
     const res = await bare.handleRequest({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'eh_query_graph', arguments: { op: 'search', query: 'foo' } }, id: 1 });
     const content = (res.result as { content: Array<{ text: string }> }).content[0];
     const parsed = JSON.parse(content.text);
@@ -451,7 +462,12 @@ describe('eh_query_graph', () => {
 describe('eh_rescan_files', () => {
   type ScanResult = { filesProcessed: number; filesSkipped: number; nodesCreated: number; edgesCreated: number; durationMs: number; filesMatched: number };
 
+  let project: Awaited<ReturnType<typeof projectWithGraph>>;
+  beforeEach(async () => { project = await projectWithGraph(); });
+  afterEach(() => project.remove());
+
   const baseDeps = () => ({
+    ...project.deps,
     lockManager,
     agentStateManager,
     fileActivityTracker,
@@ -477,22 +493,21 @@ describe('eh_rescan_files', () => {
     expect(parseResult(res).error).toContain('scanner not available');
   });
 
-  it('returns no-workspace error when lifecycle has no active store', async () => {
-    const noWorkspace = new McpServer({
+  it('returns an error when the project has no graph', async () => {
+    const server = new McpServer({
       ...baseDeps(),
-      projectGraphScanner: { rescanFiles: async () => ({ filesProcessed: 0, filesSkipped: 0, nodesCreated: 0, edgesCreated: 0, durationMs: 1, filesMatched: 0 }) } as never,
-      projectGraphLifecycle: { getActiveStore: () => null } as never,
+      projectGraphScanner: { rescanFiles: async () => { throw new Error('unexpected'); } } as never,
+      projectGraphLifecycle: new ProjectGraphLifecycle({ mayOpen: () => false }),
     });
-    const res = await rescanCall(noWorkspace, []);
-    const parsed = parseResult(res);
+    const parsed = parseResult(await rescanCall(server, []));
     expect(parsed.ok).toBe(false);
-    expect(parsed.error).toContain('No workspace');
+    expect(parsed.error).toContain('No project graph yet');
   });
 
   it('empty paths returns no-op summary without throwing', async () => {
     const server = new McpServer({
       ...baseDeps(),
-      projectGraphScanner: { rescanFiles: async (_p: string[], _o?: unknown) => ({ filesProcessed: 0, filesSkipped: 0, nodesCreated: 0, edgesCreated: 0, durationMs: 1, filesMatched: 0 } as ScanResult) } as never,
+      projectGraphScanner: { rescanFiles: async () => ({ filesProcessed: 0, filesSkipped: 0, nodesCreated: 0, edgesCreated: 0, durationMs: 1, filesMatched: 0 } as ScanResult) } as never,
     });
     const res = await rescanCall(server, []);
     const parsed = parseResult(res);
@@ -508,8 +523,8 @@ describe('eh_rescan_files', () => {
     const server = new McpServer({
       ...baseDeps(),
       projectGraphScanner: {
-        rescanFiles: async (paths: string[]) => {
-          if (paths[0] === 'first.ts') {
+        rescanFiles: async (_target: unknown, paths: string[]) => {
+          if (path.basename(paths[0]) === 'first.ts') {
             order.push('first:start');
             await new Promise<void>((r) => { resolveFirst = r; });
             order.push('first:end');
@@ -523,11 +538,8 @@ describe('eh_rescan_files', () => {
     });
 
     const p1 = server.handleRequest({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'eh_rescan_files', arguments: { paths: ['first.ts'] } }, id: 1 });
+    await vi.waitFor(() => expect(order).toContain('first:start'));
     const p2 = server.handleRequest({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'eh_rescan_files', arguments: { paths: ['second.ts'] } }, id: 2 });
-
-    // First call runs synchronously to its first await; second is queued behind it.
-    expect(order).toContain('first:start');
-    expect(order).not.toContain('second:start');
 
     resolveFirst();
     await Promise.all([p1, p2]);
@@ -551,7 +563,12 @@ describe('eh_build_graph + eh_scan_status', () => {
     ({ ScanRegistry } = await import('../projectGraph/scanRegistry.js'));
   });
 
+  let project: Awaited<ReturnType<typeof projectWithGraph>>;
+  beforeEach(async () => { project = await projectWithGraph(); });
+  afterEach(() => project.remove());
+
   const baseDeps = () => ({
+    ...project.deps,
     lockManager,
     agentStateManager,
     fileActivityTracker,
@@ -620,12 +637,11 @@ describe('eh_build_graph + eh_scan_status', () => {
     // Resolve the scan and let the registry catch up.
     const summary: ScanResult = { filesProcessed: 5, filesSkipped: 1, nodesCreated: 12, edgesCreated: 8, durationMs: 42, filesMatched: 6 };
     scanResolve(summary);
-    await scanPromise;
-    // Yield once so the .then() in the background scan task runs.
-    await new Promise((r) => setImmediate(r));
-
-    const done = parseResult(await call(server, 'eh_scan_status', { scan_id: scanId }));
-    expect(done.status).toBe('done');
+    const done = await vi.waitFor(async () => {
+      const status = parseResult(await call(server, 'eh_scan_status', { scan_id: scanId }));
+      expect(status.status).toBe('done');
+      return status;
+    });
     expect(done.summary).toMatchObject({ filesProcessed: 5, nodesCreated: 12, edgesCreated: 8 });
     expect(done.durationMs).toBe(42);
   });
@@ -641,12 +657,11 @@ describe('eh_build_graph + eh_scan_status', () => {
     const start = parseResult(await call(server, 'eh_build_graph'));
     const scanId = start.scanId as string;
 
-    // Wait for the background task's catch to fire.
-    await new Promise((r) => setImmediate(r));
-    await new Promise((r) => setImmediate(r));
-
-    const result = parseResult(await call(server, 'eh_scan_status', { scan_id: scanId }));
-    expect(result.status).toBe('failed');
+    const result = await vi.waitFor(async () => {
+      const status = parseResult(await call(server, 'eh_scan_status', { scan_id: scanId }));
+      expect(status.status).toBe('failed');
+      return status;
+    });
     expect(result.error).toContain('disk full');
   });
 
@@ -676,6 +691,7 @@ describe('eh_build_graph + eh_scan_status', () => {
       projectGraphScanner: { scanWorkspace: async () => ({ filesProcessed: 0, filesSkipped: 0, nodesCreated: 0, edgesCreated: 0, durationMs: 0, filesMatched: 0 } as ScanResult) } as never,
     });
     const res = parseResult(await call(server, 'eh_scan_status', { scan_id: 'does-not-exist' }));
+    expect(res.status).toBe('failed');
     expect(res.error).toContain('Unknown scanId');
   });
 

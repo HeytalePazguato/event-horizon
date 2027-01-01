@@ -7,13 +7,12 @@
 import * as fsp from 'fs/promises';
 import * as os from 'os';
 import { randomUUID } from 'crypto';
-import { readFileSync } from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { MetricsEngine, AgentStateManager } from '@event-horizon/core';
 import { createUniverseTab, postToTab, serveTabs } from './webviewProvider';
 import { EH_PORT } from './port';
-import { startEventServer, stopEventServer, setServing, setHostLink, setCommitBarrier, markReportsSeen, deliverStoredReport, setFileLockingEnabled, setReadInterception, initMcpServer, fileActivityTracker, lockManager, planBoardManager, messageQueue, roleManager, agentProfiler, sharedKnowledge, spawnRegistry, sessionStore, heartbeatManager, worktreeManager, budgetManager, traceStore, modelTierManager, tokenAnalyzer, setAuthToken, setExtensionRoot, wsBroadcast, setMcpOnEvent, setMcpPurgeStaleAgents, setProjectGraphLifecycle, setProjectGraphScanner, setProjectGraphQueryEngine, setActiveBridge, _getMcpServer } from './eventServer';
+import { startEventServer, stopEventServer, setServing, setHostLink, setCommitBarrier, markReportsSeen, deliverStoredReport, setFileLockingEnabled, setReadInterception, initMcpServer, fileActivityTracker, lockManager, planBoardManager, messageQueue, roleManager, agentProfiler, sharedKnowledge, spawnRegistry, sessionStore, heartbeatManager, worktreeManager, budgetManager, traceStore, modelTierManager, tokenAnalyzer, setAuthToken, setExtensionRoot, wsBroadcast, setMcpOnEvent, setMcpPurgeStaleAgents, setProjectGraph, setActiveBridge, _getMcpServer } from './eventServer';
 import { createHostServices, userHookSetup, type HostServices } from './hostServices';
 import { HostMemory } from './hostMemory';
 import type { McpServerDeps } from './mcpServer';
@@ -29,7 +28,8 @@ import { StateHolder, type SharedManagers } from './session/slices';
 import { WebviewBus, readMedals } from './session/webviewBus';
 import { FileReadCache } from './fileReadCache';
 import { CostTracker } from './costTracker';
-import { mayCache as mayCacheFile, createGitignoreMatcher } from './secretScanner';
+import { mayCache as mayCacheFile } from './secretScanner';
+import { createProjectIgnore } from './projectIgnore';
 
 let session: SharedSession | null = null;
 let webviewBus: WebviewBus | null = null;
@@ -373,15 +373,9 @@ function handleCommands(shared: SharedSession): void {
 
 // ── Agent server ────────────────────────────────────────────────────────────
 
-/** Token-like content, key files and ignored files are counted but never kept. Changes of .gitignore apply after a reload. */
-function createFileReadCache(): FileReadCache {
-  const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-  let isIgnored: (p: string) => boolean = () => false;
-  if (root) {
-    try {
-      isIgnored = createGitignoreMatcher(readFileSync(path.join(root, '.gitignore'), 'utf8'), root);
-    } catch { /* no .gitignore */ }
-  }
+/** Token-like content, key files and ignored files are counted but never kept. */
+function createFileReadCache(folders: () => string[]): FileReadCache {
+  const isIgnored = createProjectIgnore(folders);
   return new FileReadCache((p, c) => mayCacheFile(p, c, { isIgnored }));
 }
 
@@ -470,7 +464,7 @@ export function activate(context: vscode.ExtensionContext): void {
   webviewBus = bus;
 
   setExtensionRoot(context.extensionPath);
-  const fileReadCache = createFileReadCache();
+  const fileReadCache = createFileReadCache(() => session?.registry.allFolders() ?? folders());
   tokenAnalyzer.setFileReadCache(fileReadCache);
   initMcpServer({ agentStateManager, metricsEngine });
 
@@ -497,11 +491,7 @@ export function activate(context: vscode.ExtensionContext): void {
       server: {
         broadcast: wsBroadcast,
         setEventSearch: (search) => _getMcpServer()?.setEventSearch(search),
-        setProjectGraph: (lifecycle, scanner, queries) => {
-          setProjectGraphLifecycle(lifecycle);
-          setProjectGraphScanner(scanner);
-          setProjectGraphQueryEngine(queries);
-        },
+        setProjectGraph,
         setGraphBridge: setActiveBridge,
       },
       fileReadCache,

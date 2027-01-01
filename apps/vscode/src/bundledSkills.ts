@@ -287,7 +287,7 @@ You are an implementation agent assigned to work on a shared plan coordinated th
    e. If you hit a problem, set status to \`failed\` with a note explaining why
    f. **Rescan the project graph (always — treat this as a finally block):**
       - Do one final \`eh_file_activity({ sinceMs: taskStartMs })\` and merge into \`touchedFilesSet\`.
-      - If \`touchedFilesSet\` is **non-empty**: call \`eh_rescan_files({ paths: [...touchedFilesSet], sinceMs: taskStartMs })\`. Add a line to your summary: \`"Refreshed N files in graph (M placeholders merged)"\` using the counts from the response.
+      - If \`touchedFilesSet\` is **non-empty**: call \`eh_rescan_files({ cwd: <your project folder>, paths: [...touchedFilesSet], sinceMs: taskStartMs })\`. Add a line to your summary: \`"Refreshed N files in graph (M placeholders merged)"\` using the counts from the response.
       - If \`touchedFilesSet\` is **empty**: skip the call silently — nothing to rescan.
       - This step runs whether the task succeeded or failed — partial bytes that didn't pass \`verify\` still landed on disk; the graph should reflect them.
       - Note: any \`eh_query_graph\` calls made during implementation reflect the *pre-task* graph snapshot — that is correct and intentional; workers should plan against the structure they were given.
@@ -444,7 +444,7 @@ You are a researcher agent. Your job is to explore the codebase, gather context,
 
 1. Read the task description from your argument or from the plan (call \`eh_get_plan\` to see current tasks)
 
-2. **Query the project graph FIRST** — call \`eh_curate_context({ task_description })\` to get a token-budgeted slice of the project knowledge graph (code anchors, doc anchors, recent agent activity, relevant knowledge). If the response says "No project graph yet — invoke /eh:optimize-context to build one", continue to step 3 without it. With a graph present, treat the curated subgraph as your primary anchor: read the suggestedReads first, before broader exploration.
+2. **Query the project graph FIRST** — call \`eh_curate_context({ cwd: <absolute path of your project folder>, task_description })\` to get a token-budgeted slice of the project knowledge graph (code anchors, doc anchors, recent agent activity, relevant knowledge). If the response says "No project graph yet", continue to step 3 without it. With a graph present, treat the curated subgraph as your primary anchor: read the suggestedReads first, before broader exploration.
 
 3. **Stand on prior agents' shoulders** — call \`eh_search_events\` for the task's key terms (file paths, function names, error messages). Event Horizon persists every event verbatim, so prior agent activity on related files is searchable. Examples:
    - \`eh_search_events({ query: "auth.ts" })\` → see who touched it, what tools ran
@@ -602,12 +602,12 @@ You are a debugger agent. Your job is to diagnose bugs, trace root causes, and a
 
 1. Understand the bug (read task description, check plan via \`eh_get_plan\`)
 
-2. **Map the suspected code with the project graph FIRST** — call \`eh_query_graph\` to see structural context before diving into files:
+2. **Map the suspected code with the project graph FIRST** — call \`eh_query_graph\` to see structural context before diving into files. Pass \`cwd: <absolute path of your project folder>\` with each call:
    - \`eh_query_graph({ op: 'search', query: '<function or file name>' })\` → find the node ID
    - \`eh_query_graph({ op: 'callers', node_id: '<id>' })\` → who calls into the suspect code
    - \`eh_query_graph({ op: 'recent_activity', file_path: '<path>' })\` → which agents touched this file recently
    - \`eh_query_graph({ op: 'explain', node_id: '<id>' })\` → full neighborhood + rationale
-   If the response says "No project graph yet — invoke /eh:optimize-context to build one", continue to step 3 without it.
+   If the response says "No project graph yet", continue to step 3 without it.
 
 3. **Search prior agent activity** — Event Horizon persists every event from every agent. Use \`eh_search_events\` to find context the bug report alone won't give you:
    - \`eh_search_events({ query: "<error message excerpt>" })\` → has this error appeared before? in what context?
@@ -663,13 +663,13 @@ The scan uses an **async-start + poll** pattern: \`eh_build_graph\` returns imme
 
 Checklist for Step 1 (do all five, in order):
 
-1. Call \`mcp__event-horizon__eh_build_graph\` (no arguments). Expect a response shaped \`{ scanId: "...", status: "started" }\`. Save the \`scanId\`.
+1. Call \`mcp__event-horizon__eh_build_graph({ cwd: <absolute path of your project folder> })\`. Expect a response shaped \`{ scanId: "...", status: "started" }\`. Save the \`scanId\`.
 2. **Poll loop** — every 2-3 seconds, call \`mcp__event-horizon__eh_scan_status({ scan_id: <scanId> })\`. The response includes \`status\` (\`running\` | \`done\` | \`failed\`), \`filesProcessed\`, \`filesMatched\`, and (when done) \`summary\`.
 3. Continue polling while \`status === "running"\`. You may emit a brief progress line to the user every few polls (e.g. \`Scanning… 1240 / 8800 files\`) but don't spam.
 4. When \`status === "done"\`, read \`summary\` and report verbatim: \`Indexed N files, M nodes, K edges in <time>s\` (\`summary.filesProcessed\`, \`summary.nodesCreated\`, \`summary.edgesCreated\`, \`summary.durationMs / 1000\`).
 5. When \`status === "failed"\`, report \`error\` to the user and stop. Do NOT proceed to Step 2 unless the error is specifically "scanner not available" (extension activation incomplete) — in that case, note it and continue in degraded mode.
 
-If \`eh_build_graph\` itself returns an error (no \`scanId\`), report it and stop — most common cause: no workspace folder open.
+If \`eh_build_graph\` itself returns an error (no \`scanId\`), report it and stop — most common cause: \`cwd\` is not a project folder.
 
 The scanner extracts code structure (TS/JS/TSX functions, classes, imports, calls) via tree-sitter, plus markdown headings and code-comment rationale (\`// WHY:\`, TODO, FIXME, JSDoc). Files unchanged since the last build (matched by SHA256 hash) are skipped, so re-runs are cheap.
 
@@ -761,7 +761,7 @@ Present your analysis first, then offer these optimizations (with user approval)
 
 ## Step 3 — Curate per-task slice (only when called WITH a task description)
 
-If the user invoked this skill with a task description as the argument (e.g. \`/eh:optimize-context "fix the auth bug"\`), call \`eh_curate_context({ task_description: <arg>, token_budget: 4000 })\` and present the returned slice as a structured summary:
+If the user invoked this skill with a task description as the argument (e.g. \`/eh:optimize-context "fix the auth bug"\`), call \`eh_curate_context({ cwd: <your project folder>, task_description: <arg>, token_budget: 4000 })\` and present the returned slice as a structured summary:
 
 \`\`\`
 Curated context for: "<task description>"
@@ -886,7 +886,7 @@ When all requested tasks are done (or failed with no more retries) — **and als
 5. If the user asked to commit, stage the changes, commit with a descriptive message, and push
 6. **Rescan the project graph (always — treat this as a finally block)**:
    - Do one final \`eh_file_activity({ sinceMs: orchestrationStartMs })\` to catch any last-minute changes and merge into \`touchedFilesSet\`.
-   - If \`touchedFilesSet\` is **non-empty**: call \`eh_rescan_files({ paths: [...touchedFilesSet], sinceMs: orchestrationStartMs })\`. Add a line to your summary: \`"Refreshed N files in graph (M placeholders merged)"\` using the counts from the response.
+   - If \`touchedFilesSet\` is **non-empty**: call \`eh_rescan_files({ cwd: <your project folder>, paths: [...touchedFilesSet], sinceMs: orchestrationStartMs })\`. Add a line to your summary: \`"Refreshed N files in graph (M placeholders merged)"\` using the counts from the response.
    - If \`touchedFilesSet\` is **empty**: skip the call silently — nothing to rescan.
    - This step runs regardless of how the scope ended: normal completion, partial abort, or user interruption. An interrupted run still gets a partial-but-current graph instead of a fully-stale one.
    - Multi-phase orchestration runs this **exactly once** at the very end, not after each phase.

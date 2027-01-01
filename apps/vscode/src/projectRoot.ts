@@ -13,8 +13,11 @@ export function isInside(folder: string, target: string): boolean {
   return rel !== '' && !escapes && !path.isAbsolute(rel);
 }
 
+/** The same text for every spelling of a path that Windows treats as equal. */
+export const pathKey = (p: string): string => norm(path.resolve(p));
+
 export function sameRoot(a: string, b: string): boolean {
-  return norm(path.resolve(a)) === norm(path.resolve(b));
+  return pathKey(a) === pathKey(b);
 }
 
 /**

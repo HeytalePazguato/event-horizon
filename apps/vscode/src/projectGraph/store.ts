@@ -2,8 +2,7 @@
  * Project Graph store — CRUD over graph_nodes, graph_edges, graph_file_state.
  *
  * Wraps a sql.js Database. The schema (`GRAPH_SCHEMA_SQL`) must already be
- * applied — `EventHorizonDB.init()` does this and exposes a store via
- * `getProjectGraphStore()`.
+ * applied; `ProjectGraphDB` does this and exposes the store.
  *
  * Notable behaviors:
  * - upsertNode / upsertEdge use INSERT OR REPLACE keyed on id.

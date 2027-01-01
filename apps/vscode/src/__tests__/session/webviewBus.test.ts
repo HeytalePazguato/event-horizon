@@ -19,6 +19,7 @@ import { FileActivityTracker } from '../../mcpServer';
 import { MessageQueue } from '../../messageQueue';
 import { ModelTierManager } from '../../modelTierManager';
 import { PlanBoardManager } from '../../planBoard';
+import { ProjectGraphLifecycle } from '../../projectGraph/lifecycle';
 import { RoleManager } from '../../roleManager';
 import { HostLink, LINK_SERVER_OPTIONS } from '../../session/hostLink';
 import type { LinkMessage, WebviewPayload, WindowInfo } from '../../session/protocol';
@@ -84,7 +85,14 @@ function createWindow(windowId: string) {
   const hub = new StateHub();
   registerSharedSlices(hub, managers);
   const bus = new WebviewBus({ windowId, show: (message) => { shown.push(message); } });
-  serveTabs(bus, managers, { database: null, databaseProblem: 'The saved history is not available.', periodicUpdates: () => [{ type: 'traces-update', spans: [], aggregate: {} }] });
+  serveTabs(bus, managers, {
+    database: null,
+    databaseProblem: 'The saved history is not available.',
+    periodicUpdates: () => [{ type: 'traces-update', spans: [], aggregate: {} }],
+    graphs: new ProjectGraphLifecycle(),
+    projectOfWindow: async () => null,
+    onProjectsChange: () => {},
+  });
   const act = (message: WebviewPayload) => bus.handleAction(windowId, message);
   return {
     windowId, shown, managers, hub, bus, act,
