@@ -220,6 +220,59 @@ function ensureKnowledgeColumns(db: Database): boolean {
   return changed;
 }
 
+// ── Several databases ──────────────────────────────────────────────────────
+
+/**
+ * Runs `work` in one transaction of `db`, with the tables of `source` readable
+ * as `source.<table>`. All sql.js databases of a process share one file system,
+ * so no row has to pass through JavaScript.
+ */
+export function withAttached(db: Database, source: Database, work: () => void): void {
+  const file = source.exec('PRAGMA database_list')[0].values[0][2];
+  db.run('ATTACH ? AS source', [file]);
+  try {
+    inTransaction(db, work);
+  } finally {
+    db.run('DETACH source');
+  }
+}
+
+export function inTransaction(db: Database, work: () => void): void {
+  db.run('BEGIN');
+  try {
+    work();
+    db.run('COMMIT');
+  } catch (err) {
+    db.run('ROLLBACK');
+    throw err;
+  }
+}
+
+/**
+ * Opens a copy of `data`. With `verify`, a damaged or incomplete file is
+ * refused; otherwise SQLite reports the damage only when it reads that part.
+ */
+export async function openDatabase(data?: ArrayLike<number>, verify = false): Promise<Database> {
+  const SQL = await initSqlJs({ locateFile: locateSqlWasm });
+  const db = new SQL.Database(data && (data instanceof Uint8Array ? data : new Uint8Array(data)));
+  try {
+    if (verify) {
+      const result = db.exec('PRAGMA quick_check(1)')[0]?.values[0]?.[0];
+      if (result !== 'ok') throw new Error(`Damaged database: ${String(result)}`);
+    }
+    // Enable WAL-like performance (pragmas)
+    db.run('PRAGMA journal_mode = MEMORY');
+    db.run('PRAGMA synchronous = OFF');
+    return db;
+  } catch (err) {
+    db.close();
+    throw err;
+  }
+}
+
+/** Rows per step of `copyEventsFrom`; a step takes well under 100 ms. */
+const COPY_BATCH_ROWS = 1000;
+
 // ── Database class ─────────────────────────────────────────────────────────
 
 export class EventHorizonDB {
@@ -241,14 +294,10 @@ export class EventHorizonDB {
   /**
    * Create or load a database.
    * @param data Optional existing database buffer to load from.
+   * @param options.verify Refuse a damaged database instead of opening it.
    */
-  static async create(data?: ArrayLike<number>): Promise<EventHorizonDB> {
-    const SQL = await initSqlJs({ locateFile: locateSqlWasm });
-    const db = data ? new SQL.Database(new Uint8Array(data)) : new SQL.Database();
-
-    // Enable WAL-like performance (pragmas)
-    db.run('PRAGMA journal_mode = MEMORY');
-    db.run('PRAGMA synchronous = OFF');
+  static async create(data?: ArrayLike<number>, options: { verify?: boolean } = {}): Promise<EventHorizonDB> {
+    const db = await openDatabase(data, options.verify);
 
     // Create schema
     db.run(SCHEMA_SQL);
@@ -713,6 +762,72 @@ export class EventHorizonDB {
     return count;
   }
 
+  /** All ledger entries. */
+  getCostEntries(): CostLedgerRow[] {
+    const agentIds = this.db.exec('SELECT DISTINCT agent_id FROM cost_ledger')[0]?.values ?? [];
+    return agentIds.flatMap(([agentId]) => this.queryCostByAgent(agentId as string));
+  }
+
+  // ── Merging another database ───────────────────────────────────────────
+
+  /** All changes made by `work`, or none when it throws. */
+  atomically(work: () => void): void {
+    inTransaction(this.db, work);
+    this._dirty = true;
+  }
+
+  /**
+   * Adds the events whose ID is not stored yet, in steps, so that other work of
+   * the process can run in between. Repeating an interrupted copy completes it.
+   * @returns Number of events added.
+   */
+  async copyEventsFrom(source: EventHorizonDB): Promise<number> {
+    let added = 0;
+    let after = Number.MIN_SAFE_INTEGER;
+    for (;;) {
+      const last = source.db.exec(
+        'SELECT MAX(r) FROM (SELECT rowid AS r FROM events WHERE rowid > ? ORDER BY rowid LIMIT ?)',
+        [after, COPY_BATCH_ROWS],
+      )[0].values[0][0] as number | null;
+      if (last === null) return added;
+      withAttached(this.db, source.db, () => {
+        // queryEvents would fail on a payload that is not JSON.
+        this.db.run(
+          `INSERT OR IGNORE INTO main.events (id, type, agent_id, agent_name, agent_type, timestamp, payload, workspace, category)
+           SELECT id, type, agent_id, agent_name, agent_type, timestamp, payload, workspace, category
+           FROM source.events
+           WHERE rowid > ? AND rowid <= ? AND id IS NOT NULL AND typeof(timestamp) = 'integer' AND json_valid(payload)
+           ORDER BY rowid`,
+          [after, last],
+        );
+        added += this.db.getRowsModified();
+      });
+      this._dirty = true;
+      after = last;
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  }
+
+  /** Adds sessions. Of two rows for the same session the one that saw more events stays. */
+  mergeSessions(sessions: AgentSession[]): void {
+    for (const session of sessions) {
+      const held = this.db.exec(
+        'SELECT event_count FROM agent_sessions WHERE agent_id = ? AND session_start = ?',
+        [session.agentId, session.sessionStart],
+      )[0]?.values[0][0] as number | undefined;
+      if (held === undefined || held < session.eventCount) this.upsertSession(session);
+    }
+  }
+
+  /** Adds cost entries. They are cumulative, so of two entries with one ID the newer one stays. */
+  mergeCostEntries(entries: CostLedgerRow[]): void {
+    for (const entry of entries) {
+      const held = this.db.exec('SELECT timestamp FROM cost_ledger WHERE id = ?', [entry.id])[0]?.values[0][0] as
+        number | undefined;
+      if (held === undefined || held < entry.timestamp) this.upsertCostEntry(entry);
+    }
+  }
+
   // ── Maintenance ────────────────────────────────────────────────────────
 
   /**
@@ -736,6 +851,12 @@ export class EventHorizonDB {
     const data = this.db.export();
     this._dirty = false;
     return data;
+  }
+
+  /** The full database with queued events. Unlike `save()`, unsaved changes still count as unsaved. */
+  exportCopy(): Uint8Array {
+    this.flushSync();
+    return this.db.export();
   }
 
   /**

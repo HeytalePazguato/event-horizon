@@ -5,163 +5,31 @@
  */
 
 import * as fsp from 'fs/promises';
+import { randomUUID } from 'crypto';
 import { readFileSync } from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { MetricsEngine, AgentStateManager } from '@event-horizon/core';
-import type { AgentEvent } from '@event-horizon/core';
-import { openUniversePanel } from './webviewProvider';
+import { createUniverseTab, postToTab, serveTabs } from './webviewProvider';
 import { EH_PORT } from './port';
-import { startEventServer, stopEventServer, setFileLockingEnabled, setReadInterception, initMcpServer, fileActivityTracker, lockManager, planBoardManager, messageQueue, roleManager, agentProfiler, sharedKnowledge, spawnRegistry, sessionStore, heartbeatManager, budgetManager, traceStore, modelTierManager, tokenAnalyzer, setAuthToken, getAuthToken, setExtensionRoot, wsBroadcast, setMcpOnEvent, setMcpPurgeStaleAgents, setProjectGraphLifecycle, setProjectGraphScanner, setProjectGraphQueryEngine, setActiveBridge, webviewPlanId, _getMcpServer } from './eventServer';
-import { createHostServices, restoreSavedState, userHookSetup, type HostManagers, type HostServices, type HostTab } from './hostServices';
+import { startEventServer, stopEventServer, setFileLockingEnabled, setReadInterception, initMcpServer, fileActivityTracker, lockManager, planBoardManager, messageQueue, roleManager, agentProfiler, sharedKnowledge, spawnRegistry, sessionStore, heartbeatManager, budgetManager, traceStore, modelTierManager, tokenAnalyzer, setAuthToken, getAuthToken, setExtensionRoot, wsBroadcast, setMcpOnEvent, setMcpPurgeStaleAgents, setProjectGraphLifecycle, setProjectGraphScanner, setProjectGraphQueryEngine, setActiveBridge, _getMcpServer } from './eventServer';
+import { createHostServices, restoreSavedState, userHookSetup, type HostManagers, type HostServices } from './hostServices';
 import type { McpServerDeps } from './mcpServer';
-import type { PlanBoard } from './planBoard';
 import { vscodeWatchFactory } from './planFileWatcher';
 import { setupCopilotOutputChannel } from './copilotChannel';
 import { runSetupClaudeCodeHooks } from './setupHooks';
 import { readTelemetryBackup } from './setupTelemetryEnv';
 import { getInstalledSkills, createSkillWatcher } from './skillScanner';
 import type { SkillInfo } from './skillScanner';
-import type { EventHorizonDB } from './persistence';
+import { StateHolder } from './session/slices';
+import { WebviewBus, readMedals } from './session/webviewBus';
 import { FileReadCache } from './fileReadCache';
 import { CostTracker } from './costTracker';
 import { mayCache as mayCacheFile, createGitignoreMatcher } from './secretScanner';
 
-const webviewRef: { current: vscode.Webview | null } = { current: null };
 /** Null before activation and once the window closes. */
 let hostServices: HostServices | null = null;
-
-/** The database for the tab. Null in a window that does not hold the port. */
-export function getDatabase(): EventHorizonDB | null {
-  return hostServices?.database ?? null;
-}
-
-// ── Updates of the tab ──────────────────────────────────────────────────────
-
-/** Last orchestrators sent to the tab, to leave out repeats. */
-let lastOrchestrators: string | null = null;
-
-/** A newly opened tab needs the next updates even when nothing has changed. */
-export function resetBroadcastHashes(): void {
-  lastOrchestrators = null;
-  hostServices?.resendToTab();
-}
-
-const BATCH_FLUSH_MS = 80;
-const eventBatchQueue: AgentEvent[] = [];
-let eventBatchTimer: NodeJS.Timeout | null = null;
-
-function flushEventBatch(): void {
-  if (eventBatchTimer !== null) { clearTimeout(eventBatchTimer); eventBatchTimer = null; }
-  if (eventBatchQueue.length === 0) return;
-  const batch = eventBatchQueue.splice(0);
-  webviewRef.current?.postMessage({ type: 'events-batch', events: batch });
-}
-
-const tab: HostTab = {
-  get isOpen() { return webviewRef.current !== null; },
-  post: (message) => { void webviewRef.current?.postMessage(message); },
-  sendEvent: (event) => {
-    eventBatchQueue.push(event);
-    eventBatchTimer ??= setTimeout(flushEventBatch, BATCH_FLUSH_MS);
-  },
-};
-
-/** Serialize a PlanBoard to the webview plan-update format. */
-function planToView(board: PlanBoard) {
-  return {
-    loaded: true as const,
-    id: board.id,
-    name: board.name,
-    status: board.status,
-    sourceFile: board.sourceFile,
-    lastUpdatedAt: board.lastUpdatedAt,
-    strategy: board.strategy,
-    maxBudgetUsd: board.maxBudgetUsd,
-    tasks: board.tasks.map((t) => ({
-      id: t.id,
-      title: t.title,
-      status: t.status,
-      assignee: t.assigneeName ?? t.assignee,
-      assigneeId: t.assignee,
-      blockedBy: t.blockedBy,
-      notes: t.notes,
-      role: t.role,
-      retryCount: t.retryCount ?? 0,
-      failedReason: t.failedReason ?? null,
-      acceptanceCriteria: t.acceptanceCriteria ?? null,
-      verifyCommand: t.verifyCommand ?? null,
-      complexity: t.complexity ?? null,
-      modelTier: t.modelTier ?? null,
-      verificationStatus: t.verificationStatus ?? null,
-    })),
-  };
-}
-
-/** Shows changes of plans, knowledge, roles and workers in this window's tab. */
-function forwardChangesToTab(): void {
-  const postKnowledge = (): void => {
-    if (!tab.isOpen) return;
-    const { workspace, plan } = sharedKnowledge.getAllEntries(webviewPlanId());
-    tab.post({ type: 'knowledge-update', workspace, plan });
-  };
-  sharedKnowledge.onChange(postKnowledge);
-
-  const prevPlanStatuses = new Map<string, string>();
-  planBoardManager.onChange((_boards, changedPlanId) => {
-    if (!tab.isOpen) return;
-    const allPlans = planBoardManager.getAllPlans();
-    // Null for a deleted plan.
-    const changed = changedPlanId ? planBoardManager.getPlan(changedPlanId) : null;
-    tab.post({
-      type: 'plans-update',
-      plans: allPlans.map((p) => ({
-        id: p.id, name: p.name, status: p.status,
-        totalTasks: p.tasks.length,
-        doneTasks: p.tasks.filter((t) => t.status === 'done').length,
-        lastUpdatedAt: p.lastUpdatedAt,
-      })),
-      activePlan: changed ? planToView(changed) : undefined,
-    });
-
-    // The Knowledge tab shows entries of the selected plan, which may be another one now.
-    postKnowledge();
-
-    if (changed) {
-      const orchestrator = changed.orchestratorAgentId;
-      if (changed.status === 'completed' && prevPlanStatuses.get(changed.id) !== 'completed' && orchestrator) {
-        const workers = changed.tasks.flatMap((t) => (t.assignee && t.assignee !== orchestrator ? [t.assignee] : []));
-        tab.post({ type: 'plan-completed', orchestratorAgentId: orchestrator, workerAgentIds: [...new Set(workers)] });
-      }
-      prevPlanStatuses.set(changed.id, changed.status);
-    }
-
-    const orchestratorAgentIds: Record<string, boolean> = {};
-    for (const p of allPlans) {
-      if (p.orchestratorAgentId && p.status === 'active') orchestratorAgentIds[p.orchestratorAgentId] = true;
-    }
-    const payload = { orchestratorAgentIds, orchestratorMap: planBoardManager.getOrchestratorMap() };
-    const text = JSON.stringify(payload);
-    if (text !== lastOrchestrators) {
-      lastOrchestrators = text;
-      tab.post({ type: 'orchestrator-update', ...payload });
-    }
-  });
-
-  const postRoles = (): void => {
-    if (!tab.isOpen) return;
-    tab.post({
-      type: 'roles-update',
-      roles: roleManager.getAllRoles(),
-      assignments: roleManager.getAllAssignments(),
-      profiles: agentProfiler.getAllProfiles(),
-      // Agents get roles when they are spawned, or claim them through a tool.
-      agentRoleMap: { ...roleManager.getAgentIdToRoleMap(), ...spawnRegistry.getAgentRoleMap() },
-    });
-  };
-  roleManager.onChange(postRoles);
-  spawnRegistry.onChange(postRoles);
-}
+let webviewBus: WebviewBus | null = null;
 
 // ── Status bar ──────────────────────────────────────────────────────────────
 
@@ -342,8 +210,8 @@ function applySettings(context: vscode.ExtensionContext): void {
 
 // ── Commands ────────────────────────────────────────────────────────────────
 
-async function exportData(): Promise<void> {
-  if (!getDatabase()) {
+async function exportData(services: HostServices): Promise<void> {
+  if (!services.database) {
     void vscode.window.showWarningMessage('Event Horizon: persistence is disabled. Enable eventHorizon.persistence.enabled to use export.');
     return;
   }
@@ -382,7 +250,7 @@ async function exportData(): Promise<void> {
   // Step 4: query + serialize
   try {
     // Read again: the services may have stopped while the dialogs were open.
-    const database = getDatabase();
+    const { database } = services;
     if (!database) throw new Error('the database is closed');
     const since = range.ms > 0 ? Date.now() - range.ms : undefined;
     let content: string;
@@ -544,7 +412,11 @@ export function activate(context: vscode.ExtensionContext): void {
     tokens: tokenAnalyzer,
     workers: spawnRegistry,
     fileActivity: fileActivityTracker,
+    medals: new StateHolder(readMedals(null)),
+    singularity: new StateHolder<Record<string, unknown> | null>(null),
   };
+  const bus = new WebviewBus({ windowId: randomUUID(), show: postToTab });
+  webviewBus = bus;
 
   setExtensionRoot(context.extensionPath);
   const fileReadCache = createFileReadCache();
@@ -558,7 +430,7 @@ export function activate(context: vscode.ExtensionContext): void {
     globalState: context.globalState,
     storageDir: context.globalStorageUri.fsPath,
     folders: () => (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath),
-    tab,
+    bus,
     server: {
       broadcast: wsBroadcast,
       setEventSearch: (search) => _getMcpServer()?.setEventSearch(search),
@@ -576,7 +448,7 @@ export function activate(context: vscode.ExtensionContext): void {
   });
   hostServices = services;
   connectMcpServer(services, fileReadCache);
-  forwardChangesToTab();
+  serveTabs(bus, managers, services);
   createStatusBar(context, agentStateManager);
   void startServer(context, services);
   context.subscriptions.push(setupCopilotOutputChannel(services.onAgentEvent));
@@ -586,7 +458,7 @@ export function activate(context: vscode.ExtensionContext): void {
   let skills: SkillInfo[] = [];
   const showSkills = (found: SkillInfo[]): void => {
     skills = found; // a tab that opens later reads them from here
-    tab.post({ type: 'skills-update', skills });
+    bus.show({ type: 'skills-update', skills });
   };
   void getInstalledSkills(workspaceFolderPaths).then(showSkills);
   context.subscriptions.push(createSkillWatcher(showSkills));
@@ -594,15 +466,12 @@ export function activate(context: vscode.ExtensionContext): void {
 
   checkContextSize(context);
 
-  const openUniverse = () => openUniversePanel(
-    context, webviewRef, agentStateManager, metricsEngine, () => skills, rescanSkills,
-    () => ({ totalUsd: costTracker.grandTotal(), byAgent: Object.fromEntries(costTracker.ledger.allTotals()) }),
-  );
+  const openUniverse = createUniverseTab(context, bus, () => skills, rescanSkills);
   context.subscriptions.push(
     vscode.commands.registerCommand('eventHorizon.open', openUniverse),
     vscode.commands.registerCommand('eventHorizon.setupClaudeCode', runSetupClaudeCodeHooks),
-    vscode.commands.registerCommand('eventHorizon.toggleView', () => tab.post({ type: 'toggle-view' })),
-    vscode.commands.registerCommand('eventHorizon.exportData', exportData),
+    vscode.commands.registerCommand('eventHorizon.toggleView', () => bus.show({ type: 'toggle-view' })),
+    vscode.commands.registerCommand('eventHorizon.exportData', () => exportData(services)),
     vscode.commands.registerCommand('eventHorizon.focusWaitingAgent', () => focusWaitingAgent(agentStateManager)),
     vscode.commands.registerCommand('eventHorizon.purgeTelemetry', () => purgeTelemetry(services)),
     vscode.commands.registerCommand('eventHorizon.purgeStaleAgents', () => purgeStaleAgents(services)),
@@ -613,13 +482,12 @@ export function activate(context: vscode.ExtensionContext): void {
 }
 
 export async function deactivate(): Promise<void> {
-  flushEventBatch();
+  webviewBus?.flushEvents();
   const services = hostServices;
   // The services keep writing hook files until they have stopped, and those need
   // the token that stopEventServer() forgets.
   const stopped = services?.stop();
   hostServices = null;
-  webviewRef.current = null;
   await stopped;
   stopEventServer();
 }

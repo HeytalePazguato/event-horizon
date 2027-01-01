@@ -16,8 +16,8 @@
  * say — they may have opted into those for their own collector.
  */
 
-import initSqlJs, { type Database } from 'sql.js';
-import { locateSqlWasm } from '../persistence.js';
+import type { Database } from 'sql.js';
+import { openDatabase, withAttached } from '../persistence.js';
 import type { OtlpMetricSample, OtlpLogRecord } from './otlpReceiver.js';
 
 export const ROLLUP_BUCKET_MS = 60_000;
@@ -78,6 +78,8 @@ export interface TelemetryRollupRow {
 export interface TelemetryStoreOptions {
   maxQueue?: number;
   maxLogRows?: number;
+  /** Refuse a damaged database instead of opening it. */
+  verify?: boolean;
 }
 
 type QueueItem = { kind: 'metric'; sample: OtlpMetricSample } | { kind: 'log'; record: OtlpLogRecord };
@@ -107,10 +109,7 @@ export class TelemetryStore {
   }
 
   static async create(data?: ArrayLike<number>, opts: TelemetryStoreOptions = {}): Promise<TelemetryStore> {
-    const SQL = await initSqlJs({ locateFile: locateSqlWasm });
-    const db = data ? new SQL.Database(new Uint8Array(data)) : new SQL.Database();
-    db.run('PRAGMA journal_mode = MEMORY');
-    db.run('PRAGMA synchronous = OFF');
+    const db = await openDatabase(data, opts.verify);
     db.run(SCHEMA_SQL);
     return new TelemetryStore(db, opts);
   }
@@ -199,6 +198,42 @@ export class TelemetryStore {
     );
   }
 
+  // ── Merging another store ────────────────────────────────────────────────
+
+  /**
+   * Adds the totals and log rows of another store. Repeating it counts them
+   * twice. Nothing changes when `beforeCommit` throws.
+   */
+  mergeFrom(source: TelemetryStore, beforeCommit: () => void = () => {}): void {
+    this.flush();
+    source.flush();
+    const columns = ['cost_usd', ...Object.values(TOKEN_COLUMN)];
+    withAttached(this.db, source.db, () => {
+      this.db.run(
+        `INSERT INTO main.telemetry_rollup (bucket_ts, agent_id, model, query_source, ${columns.join(', ')})
+         SELECT bucket_ts, agent_id, model, query_source, ${columns.join(', ')} FROM source.telemetry_rollup WHERE true
+         ON CONFLICT(bucket_ts, agent_id, model, query_source)
+         DO UPDATE SET ${columns.map((c) => `${c} = ${c} + excluded.${c}`).join(', ')}`,
+      );
+      // capLogs() drops the lowest IDs first, so the IDs must follow the time.
+      this.db.run(
+        `CREATE TEMP TABLE merged_log AS
+         SELECT ts, agent_id, name, attributes, 0 AS own, id FROM source.telemetry_log
+         UNION ALL SELECT ts, agent_id, name, attributes, 1, id FROM main.telemetry_log
+         ORDER BY ts DESC, own DESC, id DESC LIMIT ?`,
+        [this.maxLogRows],
+      );
+      this.db.run('DELETE FROM main.telemetry_log');
+      this.db.run(
+        `INSERT INTO main.telemetry_log (ts, agent_id, name, attributes)
+         SELECT ts, agent_id, name, attributes FROM merged_log ORDER BY ts, own, id`,
+      );
+      this.db.run('DROP TABLE temp.merged_log');
+      beforeCommit();
+    });
+    this.dirty = true;
+  }
+
   // ── Queries & maintenance ────────────────────────────────────────────────
 
   queryRollups(opts: { agentId?: string; since?: number } = {}): TelemetryRollupRow[] {
@@ -253,6 +288,12 @@ export class TelemetryStore {
   }
 
   isDirty(): boolean { return this.dirty; }
+
+  /** The full database with queued items. Unlike `save()`, unsaved changes still count as unsaved. */
+  exportCopy(): Uint8Array {
+    this.flush();
+    return this.db.export();
+  }
 
   /** Export the database for writing to disk. */
   save(): Uint8Array {

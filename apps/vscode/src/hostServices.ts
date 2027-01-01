@@ -43,6 +43,7 @@ import { GraphQueryEngine } from './projectGraph/queryEngine';
 import { ProjectGraphScanner } from './projectGraph/scanner';
 import { treeSitterExtractor } from './projectGraph/treeSitterExtractor';
 import type { SharedManagers } from './session/slices';
+import { readMedals, type SharedMessage, type WebviewBus } from './session/webviewBus';
 import { setupClaudeCodeHooks, isClaudeCodeHooksInstalled, registerMcpServer, ensureLockScripts } from './setupHooks';
 import { setupCopilotHooks, isCopilotHooksInstalled, registerCopilotMcpServer } from './setupCopilotHooks';
 import { setupCursorHooks, isCursorHooksInstalled, registerCursorMcpServer } from './setupCursorHooks';
@@ -55,20 +56,7 @@ import { Watchdog } from './watchdog';
 // ── Interface ───────────────────────────────────────────────────────────────
 
 /** The managers that the services use. An object with all shared managers fits too. */
-export type HostManagers = Omit<SharedManagers, 'worktrees' | 'medals' | 'singularity' | 'signingToken'>;
-
-export interface TabMessage {
-  type: string;
-  [field: string]: unknown;
-}
-
-/** The Event Horizon tab. */
-export interface HostTab {
-  readonly isOpen: boolean;
-  post(message: TabMessage): void;
-  /** Events come in bursts, so the tab may receive them in batches. */
-  sendEvent(event: AgentEvent): void;
-}
+export type HostManagers = Omit<SharedManagers, 'worktrees' | 'signingToken'>;
 
 /** What the agent server and its tools get from the services. */
 export interface HostServer {
@@ -96,7 +84,8 @@ export interface HostServiceDeps {
   storageDir: string;
   /** Open project folders; the first one is used for agents that report none. */
   folders(): string[];
-  tab: HostTab;
+  /** The tabs of all windows. */
+  bus: Pick<WebviewBus, 'isOpen' | 'publish' | 'sendEvent'>;
   server: HostServer;
   fileReadCache: FileReadCache;
   hooks: HookSetup;
@@ -124,8 +113,8 @@ export interface HostServices extends Required<Pick<EventServerCallbacks, 'onOtl
   onPlanClosed(planId: string): void;
   /** Ends agents that no longer respond and returns their IDs. */
   purgeStaleAgents(): string[];
-  /** A newly opened tab needs the next periodic updates even when nothing has changed. */
-  resendToTab(): void;
+  /** The updates that are otherwise sent at intervals, for a tab that opens. Tabs that are open get what has changed. */
+  periodicUpdates(): SharedMessage[];
   /** Null while stopped, until it is open, and without persistence. */
   readonly database: EventHorizonDB | null;
   readonly telemetry: TelemetryStore | null;
@@ -211,6 +200,9 @@ export function restoreSavedState(globalState: HostServiceDeps['globalState'], m
 
   const budget = globalState.get<ReturnType<HostManagers['budgets']['serialize']>>('budgetState');
   if (budget) managers.budgets.restore(budget);
+
+  managers.medals.restore(readMedals(globalState.get('medals')));
+  managers.singularity.restore(globalState.get<Record<string, unknown>>('singularityStats'));
 }
 
 // ── Databases ───────────────────────────────────────────────────────────────
@@ -384,10 +376,10 @@ function attempt(what: string, step: () => void): void {
 }
 
 export function createHostServices(deps: HostServiceDeps): HostServices {
-  const { globalState, tab, server, fileReadCache, hooks } = deps;
+  const { globalState, bus, server, fileReadCache, hooks } = deps;
   const {
     agents, metrics, plans, messages, locks, roles, profiles, knowledge, sessions, heartbeats,
-    budgets, modelTiers, traces, tokens, costs, workers, fileActivity,
+    budgets, modelTiers, traces, tokens, costs, workers, fileActivity, medals, singularity,
   } = deps.managers;
 
   /** Null while stopped. */
@@ -435,20 +427,27 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
     onStop(run, () => clearInterval(timer));
   }
 
-  // ── Periodic updates of the tab ──
+  // ── Periodic updates of the tabs ──
 
   /** Last update per message type, to leave out repeats. */
-  const lastUpdates = new Map<string, string>();
+  const lastUpdates = new Map<string, { text: string; message: SharedMessage }>();
 
-  function postIfChanged(message: TabMessage): void {
+  function postIfChanged(message: SharedMessage): void {
     const text = JSON.stringify(message);
-    if (lastUpdates.get(message.type) === text) return;
-    lastUpdates.set(message.type, text);
-    tab.post(message);
+    const changed = lastUpdates.get(message.type)?.text !== text;
+    lastUpdates.set(message.type, { text, message });
+    if (changed) bus.publish(message);
+  }
+
+  function periodicUpdates(): SharedMessage[] {
+    postTraces();
+    postCostInsights();
+    postWormholes();
+    postHeartbeats();
+    return [...lastUpdates.values()].map(({ message }) => message);
   }
 
   function postTraces(): void {
-    if (!tab.isOpen || traces.size === 0) return;
     postIfChanged({ type: 'traces-update', spans: traces.getSpans(undefined, undefined, 100), aggregate: traces.getAggregate() });
   }
 
@@ -482,9 +481,11 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
       // nothing. The signal only makes it a candidate for a purge.
       if (beat.status === 'lost') lifecycle.registerSignal(beat.agentId, 'heartbeat-lost');
     }
-    if (tab.isOpen) {
-      postIfChanged({ type: 'heartbeat-update', heartbeats: Object.fromEntries(beats.map((b) => [b.agentId, b.status])) });
-    }
+    if (bus.isOpen) postHeartbeats();
+  }
+
+  function postHeartbeats(): void {
+    postIfChanged({ type: 'heartbeat-update', heartbeats: Object.fromEntries(heartbeats.getAll().map((b) => [b.agentId, b.status])) });
   }
 
   // ── Cooperation ships ──
@@ -497,7 +498,7 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
 
   /** Sends a ship between two cooperating agents. Returns how long to pause before the next check. */
   function sendShip(): number {
-    if (!tab.isOpen) return 0;
+    if (!bus.isOpen) return 0;
     const located = agents.getAllAgents().filter((a) => a.cwd);
     const pairs = located.flatMap((a, i) => located.slice(i + 1)
       .filter((b) => areAgentsCooperating(a.cwd!, b.cwd!))
@@ -506,7 +507,7 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
 
     const [a, b] = pairs[Math.floor(Math.random() * pairs.length)];
     const [from, to] = Math.random() < 0.5 ? [a, b] : [b, a];
-    tab.sendEvent({
+    bus.sendEvent({
       id: `coop-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       agentId: from.id,
       agentName: from.name ?? from.id,
@@ -607,7 +608,7 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
   const lastCostTokens = new Map<string, number>();
 
   function postCostTotals(): void {
-    tab.post({
+    bus.publish({
       type: 'cost-totals',
       totalUsd: costs.grandTotal(),
       byAgent: Object.fromEntries(costs.ledger.allTotals()),
@@ -626,7 +627,7 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
     if (!update) return;
     metrics.setResolvedCost(agentId, update.totalUsd, update.estimated);
     // The cost per agent in the tab comes only from here, never from raw payloads.
-    tab.post({ type: 'agent-cost', agentId, costUsd: update.totalUsd, estimated: update.estimated });
+    bus.publish({ type: 'agent-cost', agentId, costUsd: update.totalUsd, estimated: update.estimated });
     const total = (sample.tokens?.input ?? 0) + (sample.tokens?.output ?? 0);
     const before = lastCostTokens.get(agentId) ?? 0;
     if (total > 0) lastCostTokens.set(agentId, Math.max(total, before));
@@ -643,12 +644,12 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
 
       if (budgets.shouldHalt(plan.id)) {
         void workers.stop(agentId).catch(() => { /* already gone */ });
-        tab.post({ type: 'agent-paused', agentId, reason: 'budget' });
-        tab.post({ type: 'budget-exceeded', planId: plan.id, agentId });
+        bus.publish({ type: 'agent-paused', agentId, reason: 'budget' });
+        bus.publish({ type: 'budget-exceeded', planId: plan.id, agentId });
         void vscode.window.showWarningMessage(`Agent ${agentName} stopped — plan budget exceeded.`);
       } else if (budgets.isExceeded(plan.id)) {
         void vscode.window.showWarningMessage(`Budget exceeded for plan "${plan.name}" — consider pausing agents.`);
-        tab.post({ type: 'budget-exceeded', planId: plan.id, agentId });
+        bus.publish({ type: 'budget-exceeded', planId: plan.id, agentId });
       } else if (budgets.isWarning(plan.id)) {
         const summary = budgets.getRemaining(plan.id);
         void vscode.window.showWarningMessage(
@@ -819,6 +820,13 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
     if (current) saveValue('agentRoles', roles.serialize());
   });
 
+  medals.onChange(() => {
+    if (current) saveValue('medals', medals.serialize());
+  });
+  singularity.onChange(() => {
+    if (current) saveValue('singularityStats', singularity.serialize());
+  });
+
   messages.setOnIdentityChanged(() => {
     if (!current) return;
     saveValue('agentHandles', { v: IDENTITY_SCHEMA_VERSION, entries: messages.serializeHandles() });
@@ -923,7 +931,7 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
     metrics.process(event);
     applyCost(event);
     agents.apply(event);
-    tab.sendEvent(event);
+    bus.sendEvent(event);
     server.broadcast(event);
 
     notifyOrchestratorsOfFailure(event, plans.getAllPlans(), messages, { recent: failureNotices });
@@ -959,7 +967,7 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
     metrics.process(event);
     applyCost(event);
     agents.apply(event);
-    tab.sendEvent(event);
+    bus.sendEvent(event);
 
     if (event.type === 'agent.idle') {
       locks.releaseAll(event.agentId);
@@ -1097,10 +1105,10 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
   function postEventDetails(event: AgentEvent): void {
     const { agentId, payload } = event;
     if (payload?.hookType === 'context_compaction') {
-      tab.post({ type: 'compaction-event', agentId, preTokens: payload.preTokens, postTokens: payload.postTokens, timestamp: event.timestamp });
+      bus.publish({ type: 'compaction-event', agentId, preTokens: payload.preTokens, postTokens: payload.postTokens, timestamp: event.timestamp });
     }
     if (event.type === 'agent.spawn' && payload?.mcpServers) {
-      tab.post({ type: 'mcp-servers-update', agentId, servers: payload.mcpServers });
+      bus.publish({ type: 'mcp-servers-update', agentId, servers: payload.mcpServers });
     }
   }
 
@@ -1199,7 +1207,7 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
         payload: { inputTokens, outputTokens, fromTranscript: true },
       };
       metrics.process(tokenEvent);
-      tab.sendEvent(tokenEvent);
+      bus.sendEvent(tokenEvent);
     }).catch(() => { /* not accessible or not JSON */ });
   }
 
@@ -1346,7 +1354,7 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
       if (Date.now() - startedAt >= CANCEL_SWEEP_GRACE_MS) sweepCancelledTasks();
     });
     every(run, 30_000, checkHeartbeats);
-    every(run, 5_000, postTraces);
+    every(run, 5_000, () => { if (bus.isOpen && traces.size > 0) postTraces(); });
     every(run, 30_000, postCostInsights);
     every(run, 15_000, postWormholes);
     startShips(run);
@@ -1650,7 +1658,7 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
     onPlanLoaded,
     onPlanClosed,
     purgeStaleAgents: () => (current ? lifecycle.purgeStale({ includeStale: true }) : []),
-    resendToTab: () => lastUpdates.clear(),
+    periodicUpdates,
     get database() { return current?.database ?? null; },
     get telemetry() { return current?.telemetry ?? null; },
   };

@@ -13,7 +13,7 @@ import { BudgetManager } from '../budgetManager';
 import { CostTracker } from '../costTracker';
 import { FileReadCache } from '../fileReadCache';
 import { HeartbeatManager } from '../heartbeatManager';
-import { createHostServices, restoreSavedState, type HookSetup, type HostManagers, type HostServices, type TabMessage } from '../hostServices';
+import { createHostServices, restoreSavedState, type HookSetup, type HostManagers, type HostServices } from '../hostServices';
 import { KNOWLEDGE_MIGRATED_FLAG, LEGACY_KNOWLEDGE_KEY } from '../knowledgeStore';
 import { LockManager } from '../lockManager';
 import { FileActivityTracker } from '../mcpServer';
@@ -23,6 +23,8 @@ import { EventHorizonDB } from '../persistence';
 import { PlanBoardManager } from '../planBoard';
 import type { WatchHandle } from '../planFileWatcher';
 import { RoleManager } from '../roleManager';
+import { StateHolder } from '../session/slices';
+import { readMedals, type SharedMessage } from '../session/webviewBus';
 import { SessionStore } from '../sessionStore';
 import { SharedKnowledgeStore, type KnowledgeEntry } from '../sharedKnowledge';
 import { SpawnRegistry } from '../spawnRegistry';
@@ -88,13 +90,15 @@ function createManagers(): HostManagers {
     costs: new CostTracker(),
     workers: new SpawnRegistry(),
     fileActivity: new FileActivityTracker(),
+    medals: new StateHolder(readMedals(null)),
+    singularity: new StateHolder<Record<string, unknown> | null>(null),
   };
 }
 
 /** `state` is the globalState of the editor. Entries of an earlier version count as imported. */
 function setup(state: Record<string, unknown> = {}, managers = createManagers()) {
   const saved = new Map<string, unknown>(Object.entries({ [KNOWLEDGE_MIGRATED_FLAG]: true, ...state }));
-  const posted: TabMessage[] = [];
+  const posted: SharedMessage[] = [];
   const events: AgentEvent[] = [];
   const broadcast = vi.fn();
   const setEventSearch = vi.fn();
@@ -119,7 +123,7 @@ function setup(state: Record<string, unknown> = {}, managers = createManagers())
     globalState,
     storageDir: dir,
     folders: () => [dir],
-    tab: { isOpen: true, post: (message) => { posted.push(message); }, sendEvent: (event) => { events.push(event); } },
+    bus: { isOpen: true, publish: (message) => { posted.push(message); }, sendEvent: (event) => { events.push(event); } },
     server: { broadcast, setEventSearch, setProjectGraph: vi.fn(), setGraphBridge: vi.fn() },
     fileReadCache: new FileReadCache(),
     hooks,
@@ -296,6 +300,30 @@ describe('saving', () => {
     expect(managers.plans.deletePlan(id).success).toBe(true);
     await services.stop();
     expect(saved.get('planBoards')).toEqual([]);
+  });
+});
+
+describe('tabs', () => {
+  it('restores and saves medals and statistics', async () => {
+    const { services, managers, globalState, saved } = setup({ medals: { unlockedAchievements: ['a'] }, singularityStats: { agentsSeen: 1 } });
+    restoreSavedState(globalState, managers);
+    expect(managers.medals.get()).toEqual({ unlockedAchievements: ['a'], achievementTiers: {}, achievementCounts: {} });
+    await services.start();
+    managers.medals.set({ unlockedAchievements: ['a', 'b'], achievementTiers: {}, achievementCounts: {} });
+    managers.singularity.set({ agentsSeen: 2 });
+    expect(saved.get('medals')).toMatchObject({ unlockedAchievements: ['a', 'b'] });
+    expect(saved.get('singularityStats')).toEqual({ agentsSeen: 2 });
+  });
+
+  it('gives a new tab all periodic updates and open tabs only what has changed', async () => {
+    const { services, managers, posted } = setup();
+    await services.start();
+    const types = ['traces-update', 'cost-insights-update', 'wormhole-update', 'heartbeat-update'];
+    expect(services.periodicUpdates().map((m) => m.type)).toEqual(types);
+    posted.length = 0;
+    managers.heartbeats.beat('claude-1');
+    expect(services.periodicUpdates().map((m) => m.type)).toEqual(types);
+    expect(posted.map((m) => m.type)).toEqual(['heartbeat-update']);
   });
 });
 
