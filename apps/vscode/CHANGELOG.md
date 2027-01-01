@@ -7,12 +7,28 @@ All notable changes to the Event Horizon VS Code extension will be documented in
 ### Changed
 - **Tools without `plan_id` use the agent's own plan.** That is the plan where it holds a task, then one it orchestrates, then the latest of its project. If there is none, the tool returns an error that lists the available plans. Before, it used the most recently loaded plan, even one of another project.
 - **`eh_verify_task` runs in the plan's project folder**, not in the first folder of the window.
+- **Event Horizon always uses port 28765.** It no longer moves to another port when 28765 is busy, so agent hooks always find it. If another program uses the port, that window shows a message and does not receive agent events. `docs/manual/troubleshooting.md` explains how to find and close that program.
+
+### Removed
+- **The `eventHorizon.port` setting is removed.** A value saved for it is deleted when Event Horizon starts.
 
 ### Fixed
+- **A second window no longer takes over hook files or saves over plans.** Only the window that holds port 28765 writes hook files, plans and plan data. Any other window writes nothing to them.
 - **Plans of other projects could not be loaded.** `eh_load_plan` refused a plan with "Plan path is outside the workspace folders" when the agent's project was open in a different window from the one running the server. It now also accepts files in the agent's own project, including git worktrees.
 - **Plans loaded from `content` replaced each other.** Each one now gets its own ID, based on its title.
 - **Plan notes added in the Knowledge tab were not saved to the plan.** They are now saved to the plan the tab shows.
 - **An agent could become orchestrator of another project's plan** when that was the only active plan.
+- **Plan edits through a linked folder were not recognised.** An agent that is not the orchestrator could change a plan file that way.
+- **Up to a minute of events and costs was lost when the editor closed.** They are now saved at shutdown.
+- **Claude Code status updates could get lost on a busy computer** (macOS, Linux).
+
+### Security
+- **Open security findings are fixed.** Dependabot updates are taken too. Overrides pin `minimatch` to 11.0.33 or later, `ws` to 8.23.4 or later, and `cross-spawn` to 7.1.2 or later. `pnpm audit` reports no known vulnerabilities.
+
+### Dependencies
+- TypeScript 6.0 (`^6.0.3`) in every package, and vite 8.4 (`^8.4.6`).
+- tree-sitter-c-sharp 0.25.2. C# doc comments are read with the new parser.
+- pixi.js 8.24, zustand 5.1.1, sql.js 1.17, web-tree-sitter 0.27.3, ws 8.23.4, @vscode/vsce 4.1.1, ovsx 1.5.1, eslint 10.17, typescript-eslint 8.79, vitest 5.1.2, turbo 2.11.19, globals 17.15.1, @types/node 26.6.12, @types/react 19.3.4, @types/sql.js 1.16.1, tsx 4.23.18.
 
 ## [3.4.0] — 2026-11-17
 

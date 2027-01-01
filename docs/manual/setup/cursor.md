@@ -57,7 +57,6 @@ Cursor appears as a **volcanic planet** in the Universe.
 
 ??? failure "No planet appears"
     - Confirm the Event Horizon panel is open.
-    - If you changed [`eventHorizon.port`](../configuration.md#eventhorizonport), **reconnect** so the hook points at the right port.
     - Re-run **Connect** to rewrite the hook configuration.
 
 ??? failure "Spawned Cursor workers fail on Windows"

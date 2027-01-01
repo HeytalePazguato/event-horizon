@@ -1,22 +1,7 @@
 /** Open windows of the shared session and the folders each one has open. */
-import * as fs from 'fs';
 import * as path from 'path';
-import { isInside, sameRoot } from '../projectRoot';
+import { isInside, realPath, sameRoot } from '../projectRoot';
 import type { WindowInfo } from './protocol';
-
-/**
- * Real path, as project roots are real paths while editors report folders as
- * opened. Parts that do not exist are kept as written.
- */
-function realPath(p: string): string {
-  const resolved = path.resolve(p);
-  try {
-    return fs.realpathSync.native(resolved);
-  } catch {
-    const parent = path.dirname(resolved);
-    return parent === resolved ? resolved : path.join(realPath(parent), path.basename(resolved));
-  }
-}
 
 const contains = (folder: string, target: string): boolean => sameRoot(folder, target) || isInside(folder, target);
 

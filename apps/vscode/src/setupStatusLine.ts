@@ -129,8 +129,8 @@ export function buildShBridge(port: number, token: string | null, paths: StatusL
   return `#!/bin/sh
 # Event Horizon statusLine bridge. Auto-generated, do not edit.
 PAYLOAD=$(cat)
-# Post to Event Horizon in the background; never delay the statusline.
-( printf '%s' "$PAYLOAD" | curl -s --max-time 1 -X POST -H "Content-Type: application/json"${auth} --data-binary @- "http://127.0.0.1:${port}/claude/status" >/dev/null 2>&1 & )
+# In the background, so the limit does not delay the statusline. A busy computer needs more than a second.
+( printf '%s' "$PAYLOAD" | curl -s --max-time 5 -X POST -H "Content-Type: application/json"${auth} --data-binary @- "http://127.0.0.1:${port}/claude/status" >/dev/null 2>&1 & )
 ORIG_FILE="${fwd(paths.commandPath)}"
 if [ -s "$ORIG_FILE" ]; then
   ORIG=$(cat "$ORIG_FILE")

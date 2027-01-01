@@ -13,16 +13,24 @@ Work through these in order:
 1. **Is the panel open?** The extension activates when you open the Event Horizon panel. Open it (++ctrl+shift+e++ ++h++) and start the agent again.
 2. **Is the agent connected?** Open the [connection wizard](getting-started.md#3-connect-an-agent) (Command Center → Connect) and re-install for your agent type.
 3. **Is the agent running inside your workspace?** Agents are matched to the universe by their working directory.
-4. **Did you change the port?** If [`eventHorizon.port`](configuration.md#eventhorizonport) isn't `28765`, the agent's hook must point at the new port — **reconnect** to rewrite it.
+4. **Is port 28765 free?** Another program or VS Code window may hold it. See [Port already in use](#port-already-in-use).
 5. **Check the hook exists.** See the per-agent setup guide for where the hook lives ([Claude Code](setup/claude-code.md), [OpenCode](setup/opencode.md), [Copilot](setup/copilot.md), [Cursor](setup/cursor.md)).
 
 ### Port already in use
 
-If something else on your machine is using `28765`, the event server can't bind.
+Event Horizon always uses port `28765`. It does not pick another port, so agent hooks always find it. If another program uses `28765`, the VS Code window shows this message:
 
-1. Pick a free port and set [`eventHorizon.port`](configuration.md#eventhorizonport) to it.
-2. **Restart the extension** (or VS Code) — the port change needs a restart.
-3. **Reconnect every agent** so their hooks point at the new port.
+> Event Horizon: port 28765 is used by another window or program. This window does not receive agent events.
+
+The program can be another VS Code window that has Event Horizon open, or any other program on your machine. Find it and close it:
+
+1. Find the process ID (PID) that uses the port.
+    - **Windows:** open a terminal and run `netstat -ano | findstr 28765`. The last number on the line is the PID. Open **Task Manager**, go to the **Details** tab, find that PID in the list, and choose **End task**. Close the program yourself if it is one you want to keep running.
+    - **macOS and Linux:** run `lsof -i :28765`. The `PID` column holds the process ID, and `COMMAND` shows the program name.
+2. Close that program, or stop the process. Check its name first, so you do not stop the wrong one.
+3. Reload the VS Code window (**Developer: Reload Window**). Event Horizon tries the port again when the window starts.
+
+You do not need to reconnect your agents. Their hooks already point at `28765`.
 
 ### My agent connected, then went gray
 
