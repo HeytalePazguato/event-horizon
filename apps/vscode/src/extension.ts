@@ -386,12 +386,13 @@ function createFileReadCache(): FileReadCache {
 }
 
 /** The MCP server reads these when a tool runs, so they can be set after it was created. */
-function connectMcpServer(services: HostServices, fileReadCache: FileReadCache): void {
+function connectMcpServer(services: HostServices, fileReadCache: FileReadCache, folders: () => string[]): void {
   setMcpOnEvent(services.onAgentEvent);
   setMcpPurgeStaleAgents(services.purgeStaleAgents);
   const mcp = _getMcpServer();
   if (!mcp) return;
   const mcpDeps = (mcp as unknown as { deps: McpServerDeps }).deps;
+  mcpDeps.folders = folders;
   mcpDeps.fileReadCache = fileReadCache;
   mcpDeps.onPlanLoaded = services.onPlanLoaded;
   mcpDeps.onPlanClosed = services.onPlanClosed;
@@ -485,12 +486,13 @@ export function activate(context: vscode.ExtensionContext): void {
     managers,
     bus,
     server: { startEventServer, stopEventServer, setServing, setHostLink, setCommitBarrier, setAuthToken, markReportsSeen, deliverStoredReport },
-    createServices: ({ journal, isHost }) => createHostServices({
+    createServices: ({ journal, isHost, windows }) => createHostServices({
       managers,
       globalState: context.globalState,
       isHost,
       journal,
-      folders,
+      folders: () => windows.allFolders(),
+      windows,
       bus,
       server: {
         broadcast: wsBroadcast,
@@ -512,7 +514,7 @@ export function activate(context: vscode.ExtensionContext): void {
   });
   session = shared;
   const { services } = shared;
-  connectMcpServer(services, fileReadCache);
+  connectMcpServer(services, fileReadCache, () => shared.registry.allFolders());
   serveTabs(bus, managers, services);
   followSettings(context, shared);
   createStatusBar(context, agentStateManager, shared);

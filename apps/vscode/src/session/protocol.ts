@@ -32,7 +32,8 @@ export type LinkMessage =
   // `protocolVersion` and `editorName` are the sender's, to name the editor that needs the update.
   | { type: 'reject'; reason: RejectReason; protocolVersion: number; editorName?: string }
   | { type: 'snapshot'; snapshot: SessionSnapshot }
-  | { type: 'change'; change: StateChange }
+  /** With `more`, the next change belongs to the same moment, and both are applied together. */
+  | { type: 'change'; change: StateChange; more?: boolean }
   | { type: 'ack'; epoch: number; seq: number; needSnapshot?: boolean }
   | { type: 'event'; name: string; data?: unknown }
   /** Host to tab. */
@@ -101,7 +102,9 @@ function toMessage(m: Fields): LinkMessage | null {
       const c = m.change;
       if (!isObject(c) || !isCount(c.epoch) || !isCount(c.seq) || !isName(c.sliceId)) return null;
       if ((c.kind !== 'replace' && c.kind !== 'patch') || c.data === undefined) return null;
-      return { type: 'change', change: { epoch: c.epoch, seq: c.seq, sliceId: c.sliceId, kind: c.kind, data: c.data } };
+      if (m.more !== undefined && typeof m.more !== 'boolean') return null;
+      const change: StateChange = { epoch: c.epoch, seq: c.seq, sliceId: c.sliceId, kind: c.kind, data: c.data };
+      return { type: 'change', change, ...(m.more !== undefined && { more: m.more }) };
     }
     case 'ack': {
       const { epoch, seq, needSnapshot } = m;

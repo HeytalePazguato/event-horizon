@@ -1,7 +1,14 @@
-import { describe, it, expect, beforeEach } from 'vitest';
-import { keyForScannedFile, writeEntriesToStore, deleteScannedEntry, INCLUDE_GLOB, EXCLUDE_GLOB } from '../instructionFileScanner.js';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import * as vscode from 'vscode';
+import {
+  keyForScannedFile, writeEntriesToStore, deleteScannedEntry, importInstructionFiles, INCLUDE_GLOB, EXCLUDE_GLOB,
+} from '../instructionFileScanner.js';
 import type { ScannedFile } from '../instructionFileScanner.js';
 import { SharedKnowledgeStore } from '../sharedKnowledge.js';
+import { WindowRegistry } from '../session/windowRegistry.js';
 
 function makeFile(partial: Partial<ScannedFile> & Pick<ScannedFile, 'relLabel' | 'tier' | 'kind'>): ScannedFile {
   return {
@@ -10,7 +17,8 @@ function makeFile(partial: Partial<ScannedFile> & Pick<ScannedFile, 'relLabel' |
     content: partial.content ?? `# ${partial.relLabel}\nSome rule content.`,
     tier: partial.tier,
     kind: partial.kind,
-    folderIndex: partial.folderIndex ?? 0,
+    folder: partial.folder ?? '/workspace',
+    project: partial.project,
   };
 }
 
@@ -163,5 +171,157 @@ describe('glob constants', () => {
     expect(EXCLUDE_GLOB).toContain('node_modules');
     expect(EXCLUDE_GLOB).toContain('dist');
     expect(EXCLUDE_GLOB).toContain('.git');
+  });
+});
+
+describe('importInstructionFiles', () => {
+  interface Watcher {
+    folder: string;
+    disposed: boolean;
+    create(file: string): void;
+    change(file: string): void;
+    delete(file: string): void;
+  }
+  type Listener = (uri: { fsPath: string }) => void;
+
+  const workspace = vscode.workspace as unknown as Record<string, unknown>;
+  let previous: Record<string, unknown>;
+  let root: string;
+  let watchers: Watcher[];
+  let registry: WindowRegistry;
+  let store: SharedKnowledgeStore;
+  let stop: () => void;
+
+  const entries = (): Record<string, string> =>
+    Object.fromEntries(store.getAllEntries().workspace.map((e) => [e.key, e.value]));
+
+  async function until(expected: Record<string, string>): Promise<void> {
+    await expect.poll(entries, { timeout: 5000 }).toEqual(expected);
+  }
+
+  /** A project folder with the given files. */
+  function project(name: string, files: Record<string, string>): string {
+    const folder = path.join(root, name);
+    fs.mkdirSync(folder, { recursive: true });
+    for (const [file, content] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(path.join(folder, file)), { recursive: true });
+      fs.writeFileSync(path.join(folder, file), content);
+    }
+    return folder;
+  }
+
+  const open = (windowId: string, ...folders: string[]): void =>
+    registry.set({ windowId, editorName: 'Editor', extensionVersion: '1', folders });
+
+  const watching = (): string[] => watchers.filter((w) => !w.disposed).map((w) => w.folder).sort();
+
+  beforeEach(() => {
+    root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'eh-instructions-')));
+    watchers = [];
+    previous = { fs: workspace.fs, findFiles: workspace.findFiles, createFileSystemWatcher: workspace.createFileSystemWatcher };
+    Object.assign(workspace, {
+      fs: { readFile: (uri: { fsPath: string }) => fs.promises.readFile(uri.fsPath) },
+      // Finds the two kinds of files that these tests create.
+      findFiles: async (include: { base: { fsPath: string } }) =>
+        (await fs.promises.readdir(include.base.fsPath, { recursive: true }))
+          .filter((file) => /(CLAUDE|AGENTS)\.md$/.test(file))
+          .map((file) => ({ fsPath: path.join(include.base.fsPath, file) })),
+      createFileSystemWatcher: (pattern: { base: { fsPath: string } }) => {
+        const listeners: Record<string, Listener> = {};
+        const watcher: Watcher = {
+          folder: pattern.base.fsPath,
+          disposed: false,
+          create: (file) => listeners.create({ fsPath: file }),
+          change: (file) => listeners.change({ fsPath: file }),
+          delete: (file) => listeners.delete({ fsPath: file }),
+        };
+        watchers.push(watcher);
+        return {
+          onDidCreate: (l: Listener) => { listeners.create = l; },
+          onDidChange: (l: Listener) => { listeners.change = l; },
+          onDidDelete: (l: Listener) => { listeners.delete = l; },
+          dispose: () => { watcher.disposed = true; },
+        };
+      },
+    });
+    registry = new WindowRegistry();
+    store = new SharedKnowledgeStore();
+    stop = () => {};
+  });
+
+  afterEach(() => {
+    stop();
+    Object.assign(workspace, previous);
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const start = (): void => {
+    stop = importInstructionFiles(store, {
+      folders: () => registry.allFolders(),
+      onChange: (listener) => registry.onChange(listener),
+    });
+  };
+
+  it('keeps the plain key while one folder is open', async () => {
+    open('host', project('a', { 'CLAUDE.md': 'rules of a' }));
+    start();
+    await until({ 'auto:CLAUDE.md': 'rules of a' });
+  });
+
+  it('imports the files of all windows without one replacing another', async () => {
+    const a = project('a', { 'CLAUDE.md': 'rules of a' });
+    const b = project('b', { 'CLAUDE.md': 'rules of b', 'sub/AGENTS.md': 'agents of b' });
+    open('host', a);
+    start();
+    await until({ 'auto:CLAUDE.md': 'rules of a' });
+
+    open('replica', b);
+    await until({ 'auto:a:CLAUDE.md': 'rules of a', 'auto:b:CLAUDE.md': 'rules of b', 'auto:b:sub/AGENTS.md': 'agents of b' });
+    expect(watching()).toEqual([a, b]);
+  });
+
+  it('tells apart folders with the same name', async () => {
+    open('host', project('one/app', { 'CLAUDE.md': 'first' }));
+    open('replica', project('two/app', { 'CLAUDE.md': 'second' }));
+    start();
+    await expect.poll(() => Object.values(entries()).sort(), { timeout: 5000 }).toEqual(['first', 'second']);
+    for (const key of Object.keys(entries())) expect(key).toMatch(/^auto:app~[0-9a-f]{6}:CLAUDE\.md$/);
+  });
+
+  it('stops watching a closed folder and keeps its entries', async () => {
+    const a = project('a', { 'CLAUDE.md': 'rules of a' });
+    open('host', a);
+    open('replica', project('b', { 'CLAUDE.md': 'rules of b' }));
+    start();
+    await until({ 'auto:a:CLAUDE.md': 'rules of a', 'auto:b:CLAUDE.md': 'rules of b' });
+
+    registry.remove('replica');
+    await until({ 'auto:CLAUDE.md': 'rules of a', 'auto:b:CLAUDE.md': 'rules of b' });
+    expect(watching()).toEqual([a]);
+    // Each folder is watched once, also when the windows change again.
+    open('second', a);
+    expect(watchers).toHaveLength(2);
+  });
+
+  it('follows changes of files in the folder of another window', async () => {
+    const a = project('a', { 'CLAUDE.md': 'rules of a' });
+    const b = project('b', {});
+    open('host', a);
+    open('replica', b);
+    start();
+    await until({ 'auto:a:CLAUDE.md': 'rules of a' });
+    const ofB = watchers.find((w) => w.folder === b)!;
+    const file = path.join(b, 'CLAUDE.md');
+
+    fs.writeFileSync(file, 'new');
+    ofB.create(file);
+    await until({ 'auto:a:CLAUDE.md': 'rules of a', 'auto:b:CLAUDE.md': 'new' });
+
+    fs.rmSync(file);
+    ofB.delete(file);
+    await until({ 'auto:a:CLAUDE.md': 'rules of a' });
+
+    stop();
+    expect(watching()).toEqual([]);
   });
 });

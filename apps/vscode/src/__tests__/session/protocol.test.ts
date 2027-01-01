@@ -12,6 +12,7 @@ const valid: LinkMessage[] = [
   { type: 'reject', reason: 'incompatible-version', protocolVersion: 2, editorName: 'Code' },
   { type: 'snapshot', snapshot: { epoch: 1, seq: 4, slices: { agents: [] } } },
   { type: 'change', change: { epoch: 1, seq: 5, sliceId: 'agents', kind: 'patch', data: null } },
+  { type: 'change', change: { epoch: 1, seq: 5, sliceId: 'agents', kind: 'patch', data: null }, more: true },
   { type: 'ack', epoch: 1, seq: 5, needSnapshot: true },
   { type: 'event', name: 'terminal-closed', data: { agentId: 'a' } },
   { type: 'webview', message: { type: 'state', agents: [] } },
@@ -25,7 +26,7 @@ const valid: LinkMessage[] = [
 
 const parse = (value: unknown) => parseLinkMessage(JSON.stringify(value));
 // Fields that may be left out without making the message invalid.
-const optional = new Set(['reject.editorName', 'ack.needSnapshot', 'event.data', 'request.params', 'response.result', 'response.error']);
+const optional = new Set(['reject.editorName', 'ack.needSnapshot', 'change.more', 'event.data', 'request.params', 'response.result', 'response.error']);
 
 describe('parseLinkMessage', () => {
   it('returns every valid message unchanged', () => {
@@ -43,7 +44,7 @@ describe('parseLinkMessage', () => {
         }
         // `data`, `params` and `result` may be any JSON value.
         if (['event.data', 'request.params', 'response.result'].includes(name)) continue;
-        expect(parse({ ...message, [key]: key === 'needSnapshot' ? 'yes' : true }), `wrong ${name}`).toBeNull();
+        expect(parse({ ...message, [key]: key === 'needSnapshot' || key === 'more' ? 'yes' : true }), `wrong ${name}`).toBeNull();
       }
     }
   });

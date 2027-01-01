@@ -90,6 +90,8 @@ export class HostLink {
   private readonly stopListening: () => void;
   private flushTimer: ReturnType<typeof setInterval> | undefined;
   private lastFlush = 0;
+  private runningCommit: Promise<void> | null = null;
+  private nextCommit: Promise<void> | null = null;
   private opened = false;
   private closed = false;
 
@@ -216,6 +218,22 @@ export class HostLink {
     await Promise.all(replicas.map((r) => this.confirmation(r, target, timeoutMs)));
   }
 
+  /**
+   * Like commit, but calls that come while one is running share the next one.
+   * So each call waits for at most two, however many there are.
+   */
+  commitShared(): Promise<void> {
+    if (this.runningCommit) {
+      this.nextCommit ??= this.runningCommit.then(() => {
+        this.nextCommit = null;
+        return this.commitShared();
+      });
+      return this.nextCommit;
+    }
+    this.runningCommit = this.commit().finally(() => { this.runningCommit = null; });
+    return this.runningCommit;
+  }
+
   /** To all joined windows, without this one. */
   broadcast(message: LinkMessage): void {
     const text = JSON.stringify(message);
@@ -337,8 +355,9 @@ export class HostLink {
   private sendChanges(changes: StateChange[]): void {
     const replicas = [...this.replicas.values()];
     if (replicas.length === 0) return;
-    for (const change of changes) {
-      const text = JSON.stringify({ type: 'change', change } satisfies LinkMessage);
+    for (const [i, change] of changes.entries()) {
+      const more = i < changes.length - 1;
+      const text = JSON.stringify({ type: 'change', change, ...(more && { more }) } satisfies LinkMessage);
       for (const replica of replicas) {
         if (replica.base && isNewer(change, replica.base)) replica.channel.send(text);
       }

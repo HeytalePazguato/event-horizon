@@ -3,7 +3,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { McpServer, FileActivityTracker } from '../mcpServer.js';
+import { McpServer, FileActivityTracker, type McpServerDeps } from '../mcpServer.js';
 import { LockManager } from '../lockManager.js';
 import { AgentStateManager } from '@event-horizon/core';
 import { PlanBoardManager, type PlanBoard } from '../planBoard.js';
@@ -1024,6 +1024,19 @@ describe('plan tools with two projects', () => {
       ws.workspaceFolders = [{ uri: { fsPath: rootA } }, { uri: { fsPath: rootB } }];
       addAgent('agent-a', rootA);
       const r = await t('eh_load_plan', { agent_id: 'agent-a', file_path: path.join(rootB, 'docs', 'PLAN.md') });
+      expect(pbm.getPlan(r.plan_id)!.projectRoot).toBe(rootB);
+    });
+
+    it('uses the folders of all windows, not only those of this editor window', async () => {
+      // This editor window has A open; B is open in another one.
+      (server as unknown as { deps: McpServerDeps }).deps.folders = () => [rootA, rootB];
+      addAgent('agent-a', rootA);
+      addAgent('agent-b', rootB);
+      const b = await t('eh_load_plan', { agent_id: 'agent-b', file_path: 'docs/PLAN.md' });
+      expect(b).toMatchObject({ loaded: true, name: 'Plan B' });
+      fs.writeFileSync(path.join(rootB, 'docs', 'OTHER.md'), plan('Other B'));
+      const r = await t('eh_load_plan', { agent_id: 'agent-a', file_path: path.join(rootB, 'docs', 'OTHER.md') });
+      expect(r).toMatchObject({ loaded: true, name: 'Other B' });
       expect(pbm.getPlan(r.plan_id)!.projectRoot).toBe(rootB);
     });
 

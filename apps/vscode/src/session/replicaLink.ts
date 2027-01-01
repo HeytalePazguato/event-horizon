@@ -264,6 +264,8 @@ export class ReplicaLink {
   private closing = false;
   private waitsForSnapshot = true;
   private ackPlanned = false;
+  /** Changes that wait for the rest of their moment. */
+  private incomplete: StateChange[] = [];
 
   constructor(private readonly hub: StateHub, timing: Partial<LinkTiming> = {}) {
     this.timing = { ...DEFAULT_TIMING, ...timing };
@@ -418,6 +420,7 @@ export class ReplicaLink {
   private receive(message: LinkMessage): void {
     switch (message.type) {
       case 'snapshot':
+        this.incomplete = [];
         try {
           this.hub.restore(message.snapshot);
         } catch (err) {
@@ -431,7 +434,9 @@ export class ReplicaLink {
         this.finish?.('joined');
         return;
       case 'change':
-        this.applyChange(message.change);
+        // A host that ends in between must not leave half of an event here.
+        this.incomplete.push(message.change);
+        if (!message.more) for (const change of this.incomplete.splice(0)) this.applyChange(change);
         return;
       case 'windowInfo':
         this.windows = message.windows;

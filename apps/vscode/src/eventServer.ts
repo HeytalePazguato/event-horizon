@@ -98,7 +98,7 @@ export function setServing(value: boolean): void {
   serving = value;
 }
 
-/** Awaited before the answers of /mcp, /lock and /claude/inbox. `stopEventServer` removes it. */
+/** Awaited before the answers of /mcp, /lock and the hook reports. `stopEventServer` removes it. */
 export function setCommitBarrier(barrier: (() => Promise<void>) | null): void {
   commitBarrier = barrier;
 }
@@ -181,6 +181,13 @@ function processReport(cb: EventServerCallbacks, route: string, body: unknown, i
   cb.onEvent(event);
   activeBridge?.ingestEvent(event);
   return event.agentId;
+}
+
+/** OpenCode sends these often and never again, so nobody needs to wait for them. */
+function isTransient(route: string, body: unknown): boolean {
+  if (route !== '/opencode') return false;
+  const { event, payload } = (body ?? {}) as { event?: unknown; payload?: { heartbeat?: unknown } | null };
+  return payload?.heartbeat === true || (typeof event === 'string' && event.endsWith('.delta'));
 }
 
 /**
@@ -925,11 +932,12 @@ export function handleRequest(req: http.IncomingMessage, res: http.ServerRespons
             await passCommitBarrier();
             send(200, notice);
           });
-        } else if (route === '/claude') {
-          send(200, '');
-        } else {
-          send(200, JSON.stringify({ ok: true }));
         }
+        const text = route === '/claude' ? '' : JSON.stringify({ ok: true });
+        // A hook stores a report without an answer and sends it again, so an
+        // answer must mean that the end of this window cannot lose it.
+        if (REPORTING_ROUTES.includes(route) && !isTransient(route, body)) return passCommitBarrier().then(() => send(200, text));
+        send(200, text);
       } else {
         send(400, JSON.stringify({ error: 'Could not parse event' }));
       }

@@ -535,6 +535,51 @@ describe('messages and requests', () => {
     await client.next('event');
   });
 
+  it('apply all changes of one moment together, or none when the host ends in between', async () => {
+    const state = createState();
+    let text = '';
+    state.hub.register({ id: 'text', snapshot: () => text, restore: (data) => { text = data as string; } });
+    let socket!: WebSocket;
+    const url = await serve((ws) => {
+      socket = ws;
+      const nonce = createNonce();
+      ws.on('message', (raw) => {
+        const message = JSON.parse(String(raw)) as LinkMessage;
+        const send = (answer: LinkMessage) => ws.send(JSON.stringify(answer));
+        if (message.type === 'hello') send({ type: 'challenge', nonce, proof: createProof(KEY, 'host', nonce, message.nonce) });
+        if (message.type === 'proof') send({ type: 'welcome', window: info('host') });
+        if (message.type === 'windowInfo') send({ type: 'snapshot', snapshot: { epoch: 1, seq: 0, slices: { log: [], text: '' } } });
+      });
+    });
+    const link = new ReplicaLink(state.hub);
+    cleanups.push(() => link.close());
+    expect(await link.connect(url, KEY, info('a'))).toBe('joined');
+    const closed = new Promise<void>((resolve) => link.onClosed(resolve));
+    const change = (seq: number, sliceId: string, data: unknown, more: boolean) =>
+      socket.send(JSON.stringify({ type: 'change', change: { epoch: 1, seq, sliceId, kind: 'replace', data }, more }));
+    change(1, 'log', ['x'], true);
+    change(2, 'text', 'x', false);
+    change(3, 'log', ['x', 'y'], true);
+    socket.close();
+    await closed;
+    expect([state.items(), text, state.hub.seq]).toEqual([['x'], 'x', 2]);
+  });
+
+  it('share commits that run at the same time', async () => {
+    const host = await startHost();
+    const replica = await join(host.url, 'a');
+    const commit = vi.spyOn(host.link, 'commit');
+    await Promise.all(Array.from({ length: 50 }, async (_, i) => {
+      host.add(String(i));
+      await host.link.commitShared();
+      expect(replica.items()).toContain(String(i));
+    }));
+    expect(commit).toHaveBeenCalledTimes(2);
+    host.add('later');
+    await host.link.commitShared();
+    expect(replica.items()).toContain('later');
+  });
+
   it('requests fail when the window leaves or does not answer', async () => {
     const host = await startHost();
     const a = await join(host.url, 'a');

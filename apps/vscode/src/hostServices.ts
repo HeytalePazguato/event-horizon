@@ -25,7 +25,7 @@ import { CrossAgentCorrelator } from './crossAgentCorrelator';
 import { EventSearchEngine } from './eventSearch';
 import type { EventServerCallbacks } from './eventServer';
 import type { FileReadCache } from './fileReadCache';
-import { INCLUDE_GLOB, deleteScannedEntry, scanFileUri, scanInstructionFiles, writeEntriesToStore } from './instructionFileScanner';
+import { importInstructionFiles } from './instructionFileScanner';
 import { KnowledgeStore, type StoredKnowledgeEntry } from './knowledgeStore';
 import { applyLifecycleClassification } from './lifecycleSignals';
 import { backfillSessionCost, forgetBackfill } from './openCodeCostBackfill';
@@ -37,6 +37,7 @@ import { EventHorizonDB } from './persistence';
 import { PlanEditAuthority } from './planEditAuthority';
 import { PlanFileWatcher, type WatchFactory } from './planFileWatcher';
 import { PlanWriteBack } from './planWriteBack';
+import { resolveProjectRoot } from './projectRoot';
 import { EventBridge } from './projectGraph/eventBridge';
 import { ProjectGraphLifecycle } from './projectGraph/lifecycle';
 import { extractMarkdown } from './projectGraph/markdownExtractor';
@@ -48,6 +49,7 @@ import { agentTypeFromId } from './session/legacyState';
 import type { SharedManagers } from './session/slices';
 import { DATABASE_FILE, readIfPresent, TELEMETRY_FILE, UNSAVED_FILE, writeGuarded, writeGuardedSync } from './session/stateStore';
 import type { SharedMessage, WebviewBus } from './session/webviewBus';
+import { WindowRegistry } from './session/windowRegistry';
 import { setupClaudeCodeHooks, isClaudeCodeHooksInstalled, registerMcpServer, ensureLockScripts } from './setupHooks';
 import { setupCopilotHooks, isCopilotHooksInstalled, registerCopilotMcpServer } from './setupCopilotHooks';
 import { setupCursorHooks, isCursorHooksInstalled, registerCursorMcpServer } from './setupCursorHooks';
@@ -89,8 +91,10 @@ export interface HostServiceDeps {
   isHost(): boolean;
   /** Events that the saved database does not contain yet. */
   journal: EventJournal;
-  /** Open project folders; the first one is used for agents that report none. */
+  /** Open project folders of all windows. */
   folders(): string[];
+  /** Which folders belong to one window. Absent where there is only one window. */
+  windows?: Pick<WindowRegistry, 'sameWorkspace' | 'onChange'>;
   /** The tabs of all windows. */
   bus: Pick<WebviewBus, 'isOpen' | 'publish' | 'sendEvent'>;
   server: HostServer;
@@ -335,6 +339,21 @@ function isInside(folder: string, target: string): boolean {
   return inner === root || inner.startsWith(root.endsWith('/') ? root : `${root}/`);
 }
 
+/** The folders of this editor window, as the only window. */
+function editorWindow(folders: () => string[]): NonNullable<HostServiceDeps['windows']> {
+  return {
+    sameWorkspace: (a, b) => {
+      const registry = new WindowRegistry();
+      registry.set({ windowId: '', editorName: '', extensionVersion: '', folders: folders() });
+      return registry.sameWorkspace(a, b);
+    },
+    onChange: (listener) => {
+      const subscription = vscode.workspace.onDidChangeWorkspaceFolders(listener);
+      return () => subscription.dispose();
+    },
+  };
+}
+
 /** One failing step must not keep the others from running. */
 function attempt(what: string, step: () => void): void {
   try {
@@ -365,8 +384,16 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
   const graph = new ProjectGraphLifecycle();
   let graphWork: Promise<void> = Promise.resolve();
 
-  const primaryFolder = (): string | undefined => deps.folders()[0];
-  const cwdOf = (event: AgentEvent): string | undefined => (event.payload?.cwd as string | undefined) ?? primaryFolder();
+  const windows = deps.windows ?? editorWindow(deps.folders);
+  /** The folder of an agent that reports none, unless it could be in one of several projects. */
+  const onlyFolder = (): string | undefined => {
+    const folders = deps.folders();
+    return folders.length === 1 ? folders[0] : undefined;
+  };
+  const cwdOf = (event: AgentEvent): string | undefined =>
+    (event.payload?.cwd as string | undefined) ?? agents.getAgent(event.agentId)?.cwd ?? onlyFolder();
+  // The graph and its scanner still work in the folders of this window only.
+  const graphFolder = (): string | undefined => vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
 
   function track<T>(work: Promise<T>): Promise<T> {
     const settled: Promise<void> = work.then(() => {}, () => {}).then(() => { pending.delete(settled); });
@@ -457,19 +484,18 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
 
   // ── Cooperation ships ──
 
-  /** Same folder, one inside the other, or both inside one open folder. */
-  function areAgentsCooperating(cwdA: string, cwdB: string): boolean {
-    return isInside(cwdA, cwdB) || isInside(cwdB, cwdA)
-      || deps.folders().some((folder) => isInside(folder, cwdA) && isInside(folder, cwdB));
-  }
-
   /** Sends a ship between two cooperating agents. Returns how long to pause before the next check. */
-  function sendShip(): number {
+  async function sendShip(run: HostRun): Promise<number> {
     if (!bus.isOpen) return 0;
-    const located = agents.getAllAgents().filter((a) => a.cwd);
+    const folders = deps.folders();
+    const located = await Promise.all(agents.getAllAgents().filter((a) => a.cwd).map(async (agent) => ({
+      agent,
+      project: (await resolveProjectRoot(agent.cwd!, folders)) ?? agent.cwd!,
+    })));
+    if (run.stopping) return 0;
     const pairs = located.flatMap((a, i) => located.slice(i + 1)
-      .filter((b) => areAgentsCooperating(a.cwd!, b.cwd!))
-      .map((b) => [a, b] as const));
+      .filter((b) => windows.sameWorkspace(a.project, b.project))
+      .map((b) => [a.agent, b.agent] as const));
     if (pairs.length === 0) return 5_000;
 
     const [a, b] = pairs[Math.floor(Math.random() * pairs.length)];
@@ -493,7 +519,14 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
   function startShips(run: HostRun): void {
     let timer: NodeJS.Timeout | undefined;
     const schedule = (pause: number): void => {
-      timer = setTimeout(() => schedule(sendShip()), 1_000 + pause);
+      timer = setTimeout(() => {
+        void sendShip(run)
+          .catch((err: unknown) => {
+            console.warn('[Event Horizon] Could not send a cooperation ship:', err);
+            return 5_000;
+          })
+          .then((next) => { if (!run.stopping) schedule(next); });
+      }, 1_000 + pause);
     };
     schedule(0);
     onStop(run, () => clearTimeout(timer));
@@ -747,7 +780,7 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
     // looking up a session ID.
     if (!messages.getHandleRoute(task.assignee)) {
       messages.claimHandle(
-        task.assignee, agents.getAgent(task.assignee)?.cwd ?? primaryFolder(), `${task.role}-${task.id}`,
+        task.assignee, agents.getAgent(task.assignee)?.cwd ?? onlyFolder(), `${task.role}-${task.id}`,
         (holder) => !!agents.getAgent(holder),
       );
     }
@@ -836,9 +869,9 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
 
     // OpenCode can send the root of the file system when it does not know the project.
     const cwd = event.payload?.cwd as string | undefined;
-    const folder = primaryFolder();
-    if (folder && (!cwd || cwd === '/' || /^[A-Z]:\\?$/i.test(cwd))) {
-      event = { ...event, payload: { ...event.payload, cwd: folder } };
+    if (!cwd || cwd === '/' || /^[A-Z]:\\?$/i.test(cwd)) {
+      const folder = onlyFolder();
+      if (folder || cwd) event = { ...event, payload: { ...event.payload, cwd: folder } };
     }
 
     // A readable address, assigned once and kept for the life of the session.
@@ -1520,7 +1553,7 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
     await attachGraph(run);
     if (run.stopping) return;
     const store = () => graph.getActiveStore();
-    const workspaceFolder = primaryFolder() ?? process.cwd();
+    const workspaceFolder = graphFolder() ?? process.cwd();
     const bridge = new EventBridge(store, { workspaceFolder });
     knowledge.setEventBridge(bridge);
     server.setGraphBridge(bridge);
@@ -1541,7 +1574,7 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
   function attachGraph(run: HostRun): Promise<void> {
     graphWork = graphWork.then(async () => {
       if (run.stopping) return;
-      const folder = primaryFolder();
+      const folder = graphFolder();
       try {
         await (folder ? graph.attachIfExists(folder) : graph.closeActive());
       } catch (err) {
@@ -1553,45 +1586,10 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
 
   /** Imports instruction files such as CLAUDE.md as knowledge and follows their changes. */
   function startInstructionImport(run: HostRun): void {
-    const importAll = (): void => {
-      void scanInstructionFiles(vscode.workspace.workspaceFolders ?? []).then((files) => {
-        if (!run.stopping) writeEntriesToStore(knowledge, files);
-      }).catch((err: unknown) => console.warn('[Event Horizon] Could not import the instruction files:', err));
-    };
-
-    const update = async (uri: vscode.Uri, deleted: boolean): Promise<void> => {
-      const folders = vscode.workspace.workspaceFolders ?? [];
-      const index = folders.findIndex((f) => uri.fsPath.startsWith(f.uri.fsPath));
-      if (index === -1) return;
-      const root = folders[index].uri.fsPath;
-      const file = deleted ? null : await scanFileUri(uri, index, root);
-      if (run.stopping) return;
-      if (file) {
-        writeEntriesToStore(knowledge, [file]);
-        return;
-      }
-      // Deleted, or empty now.
-      const folder = root.replace(/\\/g, '/').replace(/\/+$/, '');
-      const label = uri.fsPath.replace(/\\/g, '/');
-      deleteScannedEntry(knowledge, label.startsWith(`${folder}/`) ? label.slice(folder.length + 1) : label);
-    };
-    let timer: NodeJS.Timeout | undefined;
-    const schedule = (deleted: boolean) => (uri: vscode.Uri): void => {
-      clearTimeout(timer);
-      timer = setTimeout(() => void update(uri, deleted), 500);
-    };
-
-    const watcher = vscode.workspace.createFileSystemWatcher(INCLUDE_GLOB, false, false, false);
-    watcher.onDidCreate(schedule(false));
-    watcher.onDidChange(schedule(false));
-    watcher.onDidDelete(schedule(true));
-    const folders = vscode.workspace.onDidChangeWorkspaceFolders(importAll);
-    onStop(run, () => {
-      watcher.dispose();
-      folders.dispose();
-      clearTimeout(timer);
-    });
-    importAll();
+    onStop(run, importInstructionFiles(knowledge, {
+      folders: deps.folders,
+      onChange: (listener) => windows.onChange(listener),
+    }));
   }
 
   // ── Stop ──

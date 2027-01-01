@@ -208,7 +208,8 @@ describe('SessionStateStore', () => {
     store.scheduleSave(() => get(1));
     store.scheduleSave(() => get(2));
     await vi.advanceTimersByTimeAsync(0);
-    await vi.waitFor(() => expect(saved()).toEqual(snapshot(2)), { interval: 1 });
+    // waitFor moves the fake clock by its interval, and a slow disk needs many rounds.
+    await vi.waitFor(() => expect(saved()).toEqual(snapshot(2)), { interval: 0 });
 
     store.scheduleSave(() => get(3));
     await vi.advanceTimersByTimeAsync(900);

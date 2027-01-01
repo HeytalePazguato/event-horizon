@@ -1,5 +1,5 @@
 import type { AgentEvent } from '@event-horizon/core';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { EventJournal, type JournalEntry } from '../../session/eventJournal';
 import type { HostLink } from '../../session/hostLink';
 import type { LinkMessage } from '../../session/protocol';
@@ -9,15 +9,13 @@ const entry = (id: string, size = 0): JournalEntry =>
   ({ event: { id, agentId: 'a', agentName: 'A', agentType: 'claude-code', type: 'tool.call', timestamp: 1, payload: { text: 'x'.repeat(size) } } as AgentEvent });
 const ids = (journal: EventJournal): string[] => journal.entries().map((e) => e.event.id);
 
-beforeEach(() => { vi.useFakeTimers(); });
-afterEach(() => { vi.useRealTimers(); });
-
 /** Links without a network; everything passes through JSON. */
 function connect(host: EventJournal, source: string) {
   const handlers = new Map<string, (params: unknown, windowId: string) => unknown>();
   const listeners: Array<(message: LinkMessage) => void> = [];
   const hostLink = {
     handle: (method: string, handler: (params: unknown, windowId: string) => unknown) => { handlers.set(method, handler); },
+    onWindowChange: () => {},
     windows: () => Array.from({ length: 1 + listeners.length }),
     broadcast: (message: LinkMessage) => { for (const fn of listeners) fn(JSON.parse(JSON.stringify(message))); },
   } as unknown as HostLink;
@@ -44,7 +42,7 @@ describe('EventJournal', () => {
     host.send();
     await joining;
     host.add(entry('3'));
-    vi.advanceTimersByTime(50);
+    host.send();
     expect(ids(replica)).toEqual(['1', '2', '3']);
     host.markSaved(2);
     expect(ids(host)).toEqual(['3']);
@@ -78,6 +76,19 @@ describe('EventJournal', () => {
     const fresh = new EventJournal();
     await connect(fresh, 's2').join(replica);
     expect(ids(fresh)).toEqual(['1']);
+  });
+
+  it('keeps what it has received when the host ends before it gives the journal', async () => {
+    const replica = new EventJournal();
+    const listeners: Array<(message: LinkMessage) => void> = [];
+    await expect(replica.follow({
+      onMessage: (fn: (message: LinkMessage) => void) => { listeners.push(fn); },
+      request: async () => {
+        for (const fn of listeners) fn({ type: 'event', name: 'journal.events', data: { source: 's', last: 1, entries: [entry('1')] } });
+        throw new Error('ended');
+      },
+    } as unknown as ReplicaLink)).rejects.toThrow('ended');
+    expect(ids(replica)).toEqual(['1']);
   });
 
   it('drops the oldest events at its limit, and says so until the rest is saved', () => {

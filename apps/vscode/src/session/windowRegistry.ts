@@ -62,8 +62,13 @@ export class WindowRegistry {
     });
   }
 
-  onChange(listener: () => void): void {
+  /** Returns how to stop listening. */
+  onChange(listener: () => void): () => void {
     this.listeners.push(listener);
+    return () => {
+      const index = this.listeners.indexOf(listener);
+      if (index >= 0) this.listeners.splice(index, 1);
+    };
   }
 
   private emit(): void {

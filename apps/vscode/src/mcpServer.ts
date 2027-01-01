@@ -983,6 +983,8 @@ export interface McpServerDeps {
   showBudgetRequest?: (planId: string, currentLimit: number, requestedAmount: number, reason: string) => Promise<boolean>;
   traceStore?: TraceStore;
   workspaceRoot?: string;
+  /** Open folders of all windows. Absent where there is only this editor window. */
+  folders?: () => string[];
   modelTierManager?: ModelTierManager;
   tokenAnalyzer?: TokenAnalyzer;
   fileReadCache?: FileReadCache;
@@ -1015,16 +1017,23 @@ function planIdArg(args: Record<string, unknown>): string | undefined {
   return id === undefined || id === null || id === '' ? undefined : String(id);
 }
 
-function openFolders(): string[] {
-  return (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath);
-}
-
 export class McpServer {
   private deps: McpServerDeps;
   private currentRescan: Promise<void> | null = null;
 
   constructor(deps: McpServerDeps) {
     this.deps = deps;
+  }
+
+  private openFolders(): string[] {
+    return this.deps.folders?.() ?? (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath);
+  }
+
+  /** The folder to assume where none is known; none when it could be one of several projects. */
+  private defaultRoot(): string | undefined {
+    const folders = this.deps.folders?.();
+    if (!folders) return this.deps.workspaceRoot;
+    return folders.length === 1 ? folders[0] : undefined;
   }
 
   /** Wire the event search engine after the DB is initialized (called from extension.ts). */
@@ -1126,7 +1135,7 @@ export class McpServer {
     if (own) return own;
     const cwd = agentStateManager.getAgent(agentId)?.cwd;
     if (cwd) {
-      const root = await resolveProjectRoot(cwd, openFolders());
+      const root = await resolveProjectRoot(cwd, this.openFolders());
       return planBoardManager.getDefaultPlan(agentId, root);
     }
     // The first tool call can arrive before any hook event has reported a cwd.
@@ -1414,7 +1423,7 @@ export class McpServer {
           throw new Error('Pass file_path (path to the plan .md inside your project). `content` is only a legacy fallback.');
         }
 
-        const folders = openFolders();
+        const folders = this.openFolders();
         const agentCwd = agentStateManager.getAgent(agentId)?.cwd;
         const agentRoot = agentCwd ? await resolveProjectRoot(agentCwd, folders) : null;
 
@@ -1737,7 +1746,7 @@ export class McpServer {
 
       case 'eh_claim_handle': {
         const agentId = this.resolveAgentId(args.agent_id as string);
-        const cwd = agentStateManager.getAgent(agentId)?.cwd ?? this.deps.workspaceRoot ?? null;
+        const cwd = agentStateManager.getAgent(agentId)?.cwd ?? this.defaultRoot() ?? null;
         // A handle is only blocked by an agent that is still running — the
         // replacement for a stopped agent takes the name back.
         const result = messageQueue.claimHandle(
@@ -1845,7 +1854,8 @@ export class McpServer {
         }
 
         // Execute verify command
-        const cwd = plan.projectRoot ?? this.deps.workspaceRoot ?? process.cwd();
+        const cwd = plan.projectRoot ?? this.defaultRoot()
+          ?? agentStateManager.getAgent(args.agent_id as string)?.cwd ?? process.cwd();
         try {
           const result = await new Promise<{ exitCode: number; output: string }>((resolve) => {
             exec(task.verifyCommand!, { cwd, timeout: 60_000, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {

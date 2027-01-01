@@ -15,6 +15,7 @@ import { FileReadCache } from '../fileReadCache';
 import { HeartbeatManager } from '../heartbeatManager';
 import { HostMemory } from '../hostMemory';
 import { createHostServices, type HookSetup, type HostManagers, type HostServices } from '../hostServices';
+import { WindowRegistry } from '../session/windowRegistry';
 import { LockManager } from '../lockManager';
 import { FileActivityTracker } from '../mcpServer';
 import { MessageQueue } from '../messageQueue';
@@ -99,7 +100,7 @@ function createManagers(): HostManagers {
 }
 
 /** A window with the state in `managers`. Without the port it may not write shared files. */
-function setup(managers = createManagers(), journal = new EventJournal()) {
+function setup(managers = createManagers(), journal = new EventJournal(), windows?: WindowRegistry) {
   const port = { held: true };
   const posted: SharedMessage[] = [];
   const events: AgentEvent[] = [];
@@ -123,7 +124,8 @@ function setup(managers = createManagers(), journal = new EventJournal()) {
     globalState,
     isHost: () => port.held,
     journal,
-    folders: () => [dir],
+    folders: () => windows?.allFolders() ?? [dir],
+    windows,
     bus: { isOpen: true, publish: (message) => { posted.push(message); }, sendEvent: (event) => { events.push(event); } },
     server: { broadcast, setEventSearch, setProjectGraph: vi.fn(), setGraphBridge: vi.fn() },
     fileReadCache: new FileReadCache(),
@@ -552,5 +554,61 @@ describe('hooks', () => {
     finish();
     await stop;
     expect(hooks.writeSkills).not.toHaveBeenCalled();
+  });
+});
+
+describe('several windows', () => {
+  /** A registry with one window per list of project names. */
+  function registry(...windows: string[][]): WindowRegistry {
+    const result = new WindowRegistry();
+    windows.forEach((names, i) => result.set({
+      windowId: `w${i}`, editorName: 'Editor', extensionVersion: '1', folders: names.map(project),
+    }));
+    return result;
+  }
+
+  function project(name: string): string {
+    const folder = path.join(fs.realpathSync.native(dir), name);
+    fs.mkdirSync(path.join(folder, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(folder, 'src'), { recursive: true });
+    return folder;
+  }
+
+  it('gives an agent without a folder the only project, and none when there are several', async () => {
+    for (const [windows, expected] of [
+      [registry(['a']), project('a')],
+      [registry(['a'], ['b']), undefined],
+    ] as const) {
+      const { services, managers } = setup(createManagers(), new EventJournal(), windows);
+      await services.start({ dir });
+      services.onAgentEvent(event('agent.spawn', {}, 'claude-1'));
+      services.onAgentEvent(event('agent.spawn', { cwd: '/' }, 'claude-2'));
+
+      expect(managers.agents.getAgent('claude-1')?.cwd).toBe(expected);
+      expect(managers.agents.getAgent('claude-2')?.cwd).toBe(expected);
+      await services.stop();
+    }
+  });
+
+  async function shipsBetween(windows: WindowRegistry) {
+    const sameWorkspace = vi.spyOn(windows, 'sameWorkspace');
+    const { services, events } = setup(createManagers(), new EventJournal(), windows);
+    await services.start({ dir });
+    services.onAgentEvent(event('agent.spawn', { cwd: path.join(project('a'), 'src') }, 'claude-a'));
+    services.onAgentEvent(event('agent.spawn', { cwd: project('b') }, 'claude-b'));
+    return { sameWorkspace, ships: () => events.filter((e) => e.type === 'data.transfer') };
+  }
+
+  it('sends no ship between the projects of two windows', async () => {
+    const { sameWorkspace, ships } = await shipsBetween(registry(['a'], ['b']));
+
+    await vi.waitFor(() => expect(sameWorkspace).toHaveBeenCalledWith(project('a'), project('b')), { timeout: 5000 });
+    expect(ships()).toEqual([]);
+  });
+
+  it('sends ships between two projects of one window', async () => {
+    const { ships } = await shipsBetween(registry(['a', 'b']));
+
+    await vi.waitFor(() => expect(ships().length).toBeGreaterThan(0), { timeout: 5000 });
   });
 });

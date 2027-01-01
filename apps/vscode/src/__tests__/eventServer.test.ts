@@ -711,6 +711,10 @@ describe('commit barrier', () => {
     ['/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'eh_claim_task' } }],
     ['/lock', { action: 'check', filePath: '/w/a.ts', agentId: 'agent-1' }],
     ['/claude/inbox', { hook_event_name: 'UserPromptSubmit', session_id: 's1' }],
+    ['/claude', { hook_event_name: 'Stop', session_id: 's1' }],
+    ['/copilot', { hook_event_name: 'SessionStart', session_id: 's1' }],
+    ['/cursor', { hook_event_name: 'sessionStart', session_id: 's1' }],
+    ['/opencode', { event: 'session.created', sessionId: 's1' }],
   ];
 
   it.each(waiting)('holds the answer of %s until the change is confirmed', async (route, body) => {
@@ -722,7 +726,7 @@ describe('commit barrier', () => {
     await vi.waitFor(() => expect(barrier).toHaveBeenCalledTimes(1), { timeout: 5000 });
     // The change itself is done when the barrier starts.
     if (route === '/mcp') expect(claims).toHaveLength(1);
-    if (route === '/claude/inbox') expect(receivedEvents).toHaveLength(1);
+    if (route !== '/mcp' && route !== '/lock') expect(receivedEvents).toHaveLength(1);
     // Another complete request shows that the answer is held back, not just slow.
     expect((await get('/.well-known/oauth-protected-resource')).status).toBe(200);
     expect(answered).toBe(false);
@@ -730,10 +734,11 @@ describe('commit barrier', () => {
     expect((await answer).status).toBe(200);
   });
 
-  it('does not delay events', async () => {
+  it('does not delay raw events, heartbeats and streamed text', async () => {
     const barrier = vi.fn(() => new Promise<void>(() => {}));
     setCommitBarrier(barrier);
-    expect((await post('/claude', { hook_event_name: 'Stop', session_id: 's1' })).status).toBe(200);
+    expect((await post('/opencode', { event: 'session.created', sessionId: 's1', payload: { heartbeat: true } })).status).toBe(200);
+    await post('/opencode', { event: 'message.part.delta', sessionId: 's1' });
     expect((await post('/events', { id: 'e', agentId: 'a', type: 'agent.spawn', timestamp: 1 })).status).toBe(200);
     expect(barrier).not.toHaveBeenCalled();
   });

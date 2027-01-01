@@ -221,11 +221,12 @@ async function storedEvents(dir = currentDir()): Promise<string[]> {
   }
 }
 
-function storeReport(id: string): void {
+const READ = { hook_event_name: 'PreToolUse', tool_name: 'Read', session_id: 'agent-1' };
+
+function storeReport(id: string, route = 'claude', payload: object = { ...READ, cwd: root }): void {
   const dir = outboxDir(commonDir);
   fs.mkdirSync(dir, { recursive: true });
-  const name = `${Date.now()}-${id}.claude.json`;
-  const payload = { hook_event_name: 'PreToolUse', tool_name: 'Read', session_id: 'agent-1', cwd: root };
+  const name = `${Date.now()}-${id}.${route}.json`;
   fs.writeFileSync(path.join(dir, `${name}.tmp`), JSON.stringify(payload));
   fs.renameSync(path.join(dir, `${name}.tmp`), path.join(dir, name));
 }
@@ -269,7 +270,8 @@ describe('a session of several windows', () => {
 
     await replica.session.stop();
     expect(fs.readdirSync(ownCommonDir)).toEqual(['window.key']);
-    expect([...written].filter((name) => name !== 'window.key')).toEqual([]);
+    // macOS also reports the watched folder itself, by its name.
+    expect([...written].filter((name) => name !== 'window.key' && name !== path.basename(ownCommonDir))).toEqual([]);
     expect(fs.readdirSync(replica.storageDir)).toEqual([]);
     expect(replica.update).not.toHaveBeenCalled();
   });
@@ -328,6 +330,94 @@ describe('a session of several windows', () => {
     await replica.opened();
     await replica.session.stop();
     expect(await storedEvents()).toEqual(['delivered', 'in-the-gap', 'late'].map((id) => `${REPORT_EVENT_PREFIX}report-${id}`));
+  });
+
+  /** A report with costs, and the plan whose budget they count for. */
+  async function costlyReport(host: Window) {
+    const { id: planId } = host.managers.plans.loadPlan(PLAN, 'inline', 'orchestrator', root);
+    host.managers.plans.claimTask('1.1', 'agent-1', 'One');
+    await host.session.coordinator.hostLink!.commit();
+    const payload = {
+      event: 'message.updated', sessionId: 'agent-1', cwd: root,
+      payload: { properties: { info: { id: 'message-1', role: 'assistant', cost: 2, tokens: { input: 10, output: 5 } } } },
+    };
+    const expectOnce = async (next: Window) => {
+      await next.reaches('host');
+      await until(() => fs.readdirSync(outboxDir(commonDir)).length === 0, 'the report is read');
+      expect(next.managers.hostMemory.reports.keys()).toEqual([`${REPORT_EVENT_PREFIX}report-1`]);
+      expect(next.managers.costs.grandTotal()).toBe(2);
+      expect(next.managers.budgets.getRemaining(planId).spent).toBe(2);
+      await next.opened();
+      await next.session.stop();
+      expect(await storedEvents()).toEqual([`${REPORT_EVENT_PREFIX}report-1`]);
+    };
+    return { payload, expectOnce, send: () => post('/opencode', payload, tokenOf(host), { 'X-EH-Report-Id': 'report-1' }) };
+  }
+
+  it.each([
+    ['before another window has it', false],
+    ['after another window has it', true],
+  ])('processes a report once when the host ends without an answer, %s', async (_when, confirmed) => {
+    const host = await startHost();
+    const replica = await startReplica();
+    const report = await costlyReport(host);
+    host.server.setCommitBarrier(async () => {
+      if (confirmed) await host.session.coordinator.hostLink!.commit();
+      void host.crash();
+    });
+    await expect(report.send()).rejects.toThrow();
+    expect(replica.managers.costs.grandTotal()).toBe(confirmed ? 2 : 0);
+    storeReport('report-1', 'opencode', report.payload);
+    await report.expectOnce(replica);
+  });
+
+  it('keeps a report when the host ends right after the answer', async () => {
+    const host = await startHost();
+    const report = await costlyReport(host);
+    // It has just joined and may not have the journal yet.
+    const replica = await startReplica();
+    expect((await report.send()).status).toBe(200);
+    void host.crash();
+    fs.mkdirSync(outboxDir(commonDir), { recursive: true });
+    await report.expectOnce(replica);
+  });
+
+  it('answers a burst of reports in time with five other windows', async () => {
+    const host = await (await startHost()).opened();
+    for (const id of ['b', 'c', 'd', 'e', 'f']) await startReplica(id);
+    await settled(host);
+    const link = host.session.coordinator.hostLink!;
+    let commits = 0;
+    const commit = link.commit.bind(link);
+    vi.spyOn(link, 'commit').mockImplementation((...args) => { commits++; return commit(...args); });
+    const measure = async (count: number, intervalMs: number) => {
+      const times: number[] = [];
+      const from = performance.now();
+      commits = 0;
+      await Promise.all(Array.from({ length: count }, async (_, i) => {
+        await new Promise((resolve) => setTimeout(resolve, i * intervalMs));
+        const sent = performance.now();
+        const answer = await post('/claude', { ...READ, cwd: root }, tokenOf(host), { 'X-EH-Report-Id': `report-${nextEvent++}` });
+        times.push(performance.now() - sent);
+        expect(answer.status).toBe(200);
+      }));
+      times.sort((a, b) => a - b);
+      const at = (part: number) => times[Math.floor((times.length - 1) * part)].toFixed(1);
+      return { slowest: times.at(-1)!, text: `median ${at(0.5)}, 95% ${at(0.95)}, slowest ${at(1)} ms; ${commits} commits in ${Math.round(performance.now() - from)} ms` };
+    };
+    const confirm = () => (host.session as unknown as { confirm(l: typeof link): Promise<void> }).confirm(link);
+    for (const [name, barrier] of [['without', null], ['with', confirm]] as const) {
+      host.server.setCommitBarrier(barrier);
+      console.info(`idle ${name} confirmation: ${(await measure(10, 100)).text}`);
+      for (const [kind, intervalMs] of [['190 in a second', 5], ['190 at once', 0]] as const) {
+        await new Promise((resolve) => setTimeout(resolve, 1000)); // the rate limit counts per second
+        const burst = await measure(190, intervalMs);
+        console.info(`${kind} ${name} confirmation: ${burst.text}`);
+        // The hooks give up after 1.5 seconds.
+        expect(burst.slowest).toBeLessThan(1000);
+        if (intervalMs === 0) expect(commits).toBeLessThan(95);
+      }
+    }
   });
 
   it.each(['crash', 'close'] as const)('stores every event once over several hosts after a %s', async (end) => {

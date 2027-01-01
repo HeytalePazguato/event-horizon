@@ -33,6 +33,8 @@ const DRAIN_INTERVAL_MS = 5000;
 const WATCH_DELAY_MS = 50;
 /** What the services still do after they have saved everything must not hold the port. */
 const TIDY_UP_MS = 300;
+/** How long an answer waits for a window that has just joined to ask for the events. */
+const JOURNAL_MS = 250;
 const MAX_UNSENT_EVENTS = 1000;
 
 /** The functions of eventServer.ts, which imports `vscode`. */
@@ -51,7 +53,7 @@ export interface SharedSessionOptions {
   bus: WebviewBus;
   server: SessionServer;
   /** Called once, when the state follows every change of the managers. */
-  createServices(parts: { journal: EventJournal; isHost(): boolean }): HostServices;
+  createServices(parts: { journal: EventJournal; isHost(): boolean; windows: WindowRegistry }): HostServices;
   /** The data that this editor kept for itself before the shared session. */
   legacySource(): LegacySource;
   /** Applies this window's settings to the shared state. */
@@ -92,10 +94,11 @@ export class SharedSession {
     const isHost = (): boolean => this.coordinator.holdsPort;
 
     registerSharedSlices(this.hub, managers);
+    this.journal.register(this.hub);
     this.hub.onFlush(() => { if (isHost()) this.store.scheduleSave(() => this.hub.snapshot()); });
     // Replicas need the token as well: they can write hook files.
     this.hub.onReceive(() => this.useToken());
-    this.services = options.createServices({ journal: this.journal, isHost });
+    this.services = options.createServices({ journal: this.journal, isHost, windows: this.registry });
 
     this.store = new SessionStateStore(async () => {
       this.generation = null;
@@ -160,6 +163,9 @@ export class SharedSession {
 
   /** Takes an event that this window has noticed itself. */
   reportEvent(event: AgentEvent): void {
+    // The host could not tell which window an event without a folder came from.
+    const [folder] = this.window.folders;
+    if (folder && !event.payload?.cwd) event = { ...event, payload: { ...event.payload, cwd: folder } };
     if (this.coordinator.role === 'host') {
       this.services.onAgentEvent(event);
     } else if (!this.coordinator.replicaLink?.send({ type: 'event', name: AGENT_EVENT, data: event })) {
@@ -173,9 +179,9 @@ export class SharedSession {
   private async bind(): Promise<HostPort | null> {
     const { server, commonDir, managers, port } = this.options;
     const key = await loadOrCreateWindowKey(commonDir);
-    const link = new HostLink({ hub: this.hub, key, window: this.window });
-    // Registered after the link's own listener: the state first, then the events that led to it.
+    // Before the link's own listener, so that the events leave before the state that confirms them.
     const stopSending = this.hub.onFlush(() => this.journal.send());
+    const link = new HostLink({ hub: this.hub, key, window: this.window });
     this.journal.serve(link);
     link.handle(IMPORT_LEGACY, (source) => this.offer(source as LegacySource));
     for (const [method, run] of this.requests) link.handle(method, run);
@@ -186,7 +192,7 @@ export class SharedSession {
 
     server.setServing(false);
     server.setHostLink(link);
-    server.setCommitBarrier(() => link.commit());
+    server.setCommitBarrier(() => this.confirm(link));
     try {
       await server.startEventServer({
         onEvent: (event) => {
@@ -212,6 +218,13 @@ export class SharedSession {
         return server.stopEventServer();
       },
     };
+  }
+
+  /** Resolves when all other windows have the state and the events, or after a limit far below that of the hooks. */
+  private async confirm(link: HostLink): Promise<void> {
+    if (link.windows().length === 1) return;
+    await this.journal.sentToAll(JOURNAL_MS);
+    await link.commitShared();
   }
 
   /**
@@ -288,6 +301,8 @@ export class SharedSession {
     return drainOutbox(outboxDir(this.options.commonDir), async (...report) => {
       if (!this.accepting) throw new Error('This window no longer serves the agents');
       await this.options.server.deliverStoredReport(...report);
+      // Its file is deleted next.
+      if (this.coordinator.hostLink) await this.confirm(this.coordinator.hostLink);
     }).catch((err: unknown) => console.warn('[Event Horizon] Could not read the stored hook reports:', err));
   }
 
@@ -306,6 +321,8 @@ export class SharedSession {
         }, WATCH_DELAY_MS);
       });
       watcher.on('error', () => watcher?.close());
+      // For reports stored after the drain of the start and before this watcher.
+      void this.drain();
     } catch (err) {
       console.warn('[Event Horizon] Stored hook reports are read only every few seconds:', err);
     }
