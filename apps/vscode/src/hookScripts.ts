@@ -171,6 +171,7 @@ ${shReport(port)}
 report claude > /dev/null 2>&1 &
 TN= FP= AGENT= CWD=
 # One sed for all fields and no other program: each start takes up to 100 ms on Windows.
+# Without the newline, the sed of macOS prints all fields on one line.
 while IFS= read -r FIELD; do
   case $FIELD in
     T*) TN=${'${TN:-${FIELD#T}}'} ;;
@@ -179,7 +180,7 @@ while IFS= read -r FIELD; do
     C*) CWD=${'${CWD:-${FIELD#C}}'} ;;
   esac
 done <<EOF
-$(printf '%s' "$PAYLOAD" | sed -n \
+$(printf '%s\n' "$PAYLOAD" | sed -n \
   -e 'h;s/.*"tool_name" *: *"\([^"]*\)".*/T\1/p' -e 'g;s/.*"file_path" *: *"\([^"]*\)".*/F\1/p' \
   -e 'g;s/.*"session_id" *: *"\([^"]*\)".*/A\1/p' -e 'g;s/.*"cwd" *: *"\([^"]*\)".*/C\1/p')
 EOF
