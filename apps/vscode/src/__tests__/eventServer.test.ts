@@ -255,20 +255,25 @@ describe('HTTP server', () => {
       expect(typeof body.registration_endpoint).toBe('string');
     });
 
-    it('/oauth/authorize returns unsupported_response_type (stub endpoint)', async () => {
-      _setAuthToken(SECRET);
-      const res = await get('/oauth/authorize');
+    it.each(['', '?redirect_uri=abc', '?redirect_uri=http://evil.example/cb'])('/oauth/authorize%s gets 400', async (query) => {
+      const res = await get(`/oauth/authorize${query}`);
       expect(res.status).toBe(400);
-      expect((res.body as { error: string }).error).toBe('unsupported_response_type');
+      expect((res.body as { error: string }).error).toBe('invalid_request');
+    });
+
+    it('rejects /mcp with a refresh token', async () => {
+      _setAuthToken(SECRET);
+      const token = signJwt({ sub: 'test', iss: baseUrl, token_use: 'refresh' }, SECRET);
+      const res = await post('/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/list' }, { Authorization: `Bearer ${token}` });
+      expect(res.status).toBe(401);
     });
 
     it('DCR is open (RFC 7591) — registers without auth header', async () => {
       _setAuthToken(SECRET);
       const res = await post('/oauth/register', {});
       expect(res.status).toBe(201);
-      const body = res.body as Record<string, unknown>;
-      expect(typeof body.client_id).toBe('string');
-      expect(body.client_secret).toBe(SECRET);
+      expect(typeof (res.body as Record<string, unknown>).client_id).toBe('string');
+      expect(JSON.stringify(res.body)).not.toContain(SECRET);
     });
 
     it('DCR also works when the caller happens to send a Bearer header', async () => {
@@ -563,6 +568,75 @@ describe('HTTP server', () => {
   });
 });
 
+// ── Requests that a web page can cause ──────────────────────────────────────
+
+const GET_ROUTES = ['/.well-known/oauth-protected-resource', '/.well-known/oauth-authorization-server', '/logo.png', '/oauth/authorize', '/', '/unknown'];
+const POST_ROUTES = ['/oauth/register', '/oauth/token', '/mcp', '/claude', '/claude/inbox', '/claude/status', '/copilot', '/opencode', '/cursor',
+  '/events', '/lock', '/lock/status', '/otlp/v1/metrics', '/otlp/v1/logs', '/unknown'];
+/** Headers that no first-party client sends to a server on this port. */
+const foreignHeaders = (own: number): Array<Record<string, string>> => [
+  { Host: 'evil.example' },
+  { Host: `evil.example:${own}` },
+  { Host: `localhost.evil.example:${own}` },
+  { Host: '127.0.0.1' },
+  { Host: '127.0.0.1:1' },
+  { Origin: 'http://evil.example' },
+  { Origin: `http://evil.example:${own}` },
+  { Origin: 'http://127.0.0.1:1' },
+  { Origin: 'null' },
+];
+
+describe('foreign Host or Origin', () => {
+  const SECRET = 'test-startup-token-abcdef0123456789';
+  afterEach(() => setServing(true));
+
+  it.each([true, false])('gets 403 on every route, also with the token (serving: %s)', async (serving) => {
+    setServing(serving);
+    _setAuthToken(SECRET);
+    for (const foreign of foreignHeaders(port)) {
+      const headers = { Authorization: `Bearer ${SECRET}`, ...foreign };
+      for (const route of GET_ROUTES) expect([route, foreign, (await get(route, headers)).status]).toEqual([route, foreign, 403]);
+      for (const route of POST_ROUTES) {
+        const res = await post(route, { hook_event_name: 'Stop', session_id: 's1' }, headers);
+        expect([route, foreign, res.status]).toEqual([route, foreign, 403]);
+      }
+    }
+    expect(receivedEvents).toHaveLength(0);
+  });
+
+  it('does not stop the names of this computer and the own Origin', async () => {
+    _setAuthToken(SECRET);
+    for (const name of ['127.0.0.1', 'localhost', 'LOCALHOST', '[::1]']) {
+      const Host = `${name}:${port}`;
+      expect((await post('/oauth/register', {}, { Host })).status).toBe(201);
+      expect((await post('/oauth/register', {}, { Host, Origin: `http://${name}:${port}` })).status).toBe(201);
+    }
+  });
+});
+
+describe('a failure while handling a request', () => {
+  let warn: ReturnType<typeof vi.spyOn>;
+  beforeEach(() => { warn = vi.spyOn(console, 'warn').mockImplementation(() => {}); });
+  afterEach(() => warn.mockRestore());
+
+  it('after the body gives 500', async () => {
+    _setCallbacks({ onEvent: () => { throw new Error('broken'); } });
+    expect((await post('/claude', { hook_event_name: 'Stop', session_id: 's1' })).status).toBe(500);
+  });
+
+  it('before the body gives 500 and does not leave the handler', () => {
+    const req = { url: '/claude', socket: { localPort: 1 }, get headers() { throw new Error('broken'); } };
+    const res = { headersSent: false, writeHead: vi.fn(), end: vi.fn() };
+    expect(() => handleRequest(req as never, res as never)).not.toThrow();
+    expect(res.writeHead).toHaveBeenCalledWith(500, expect.anything());
+    expect(res.end).toHaveBeenCalledTimes(1);
+  });
+
+  it('a lock request without an object is a bad request', async () => {
+    expect((await post('/lock', null)).status).toBe(400);
+  });
+});
+
 describe('startEventServer', () => {
   const cbs = { onEvent: () => {} };
 
@@ -665,7 +739,7 @@ describe('setServing(false)', () => {
     try {
       let answer = '';
       socket.on('data', (d) => { answer += d; });
-      socket.write('POST /claude HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\n{');
+      socket.write(`POST /claude HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Length: 1000\r\n\r\n{`);
       await vi.waitFor(() => expect(answer).toMatch(/^HTTP\/1\.1 503/), { timeout: 5000 });
     } finally {
       socket.destroy();
@@ -680,7 +754,7 @@ describe('setServing(false)', () => {
       socket.on('data', (d) => { answer += d; });
       const body = JSON.stringify({ hook_event_name: 'Stop', session_id: 's1' });
       const accepted = new Promise<void>((resolve) => server.once('request', () => resolve()));
-      socket.write(`POST /claude HTTP/1.1\r\nHost: x\r\nContent-Length: ${body.length}\r\n\r\n`);
+      socket.write(`POST /claude HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Length: ${body.length}\r\n\r\n`);
       await accepted;
       setServing(false);
       socket.write(body);
@@ -800,6 +874,17 @@ describe('window link and stop', () => {
     expect(await open('/session')).toBe(101);
     setHostLink(null);
     expect(await open('/session')).toBe(503);
+  });
+
+  it('refuses a foreign Host or Origin on every WebSocket route', async () => {
+    setServing(true);
+    const token = { Authorization: `Bearer ${getAuthToken()}` };
+    for (const foreign of foreignHeaders(ownPort)) {
+      expect([foreign, await open('/session', foreign)]).toEqual([foreign, 403]);
+      expect([foreign, await open('/ws', { ...token, ...foreign })]).toEqual([foreign, 403]);
+      expect([foreign, await open('/unknown', foreign)]).toEqual([foreign, 403]);
+    }
+    expect(await open('/ws', { ...token, Host: `localhost:${ownPort}` })).toBe(101);
   });
 
   it('keeps /ws for other clients', async () => {

@@ -57,6 +57,25 @@ CREATE VIRTUAL TABLE IF NOT EXISTS graph_nodes_fts USING fts5(
 );
 `;
 
+/** What SQLite creates itself for the FTS5 table. */
+const FTS_TABLES_SQL = `
+CREATE TABLE 'graph_nodes_fts_data'(id INTEGER PRIMARY KEY, block BLOB);
+CREATE TABLE 'graph_nodes_fts_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID;
+CREATE TABLE 'graph_nodes_fts_docsize'(id INTEGER PRIMARY KEY, sz BLOB);
+CREATE TABLE 'graph_nodes_fts_config'(k PRIMARY KEY, v) WITHOUT ROWID;
+`;
+
+/** As in `sqlite_master`, apart from white space. */
+const normalizeSql = (sql: string): string => sql.replace('IF NOT EXISTS ', '').replace(/\s+/g, ' ').trim();
+
+/**
+ * Every definition that a graph file may contain. When the schema changes, the
+ * definitions of earlier versions have to stay in this list.
+ */
+const KNOWN_DEFINITIONS = new Set(`${GRAPH_SCHEMA_SQL}${FTS_TABLES_SQL}`.split(';').map(normalizeSql).filter(Boolean));
+
+export const isKnownDefinition = (sql: string): boolean => KNOWN_DEFINITIONS.has(normalizeSql(sql));
+
 /**
  * Idempotent DROP for the four graph tables. Used once during the upgrade
  * from v3.0.0-dev (graph stored in the global EventHorizonDB) to v3.0.0

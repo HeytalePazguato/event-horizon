@@ -16,6 +16,8 @@ export const LINK_SERVER_OPTIONS: ServerOptions = {
   maxPayload: MAX_MESSAGE,
 };
 
+/** Further connections are refused while so many have not proved that they know the key. */
+const MAX_UNPROVEN = 32;
 const COMMIT_MS = 250;
 /** A replica that is still busy with its snapshot has this long to confirm it. */
 const SNAPSHOT_MS = 10_000;
@@ -108,6 +110,11 @@ export class HostLink {
    * raw connection from the server's `upgrade` event.
    */
   accept(socket: WebSocket, connection: Duplex): void {
+    if ([...this.channels].filter((c) => !c.isTrusted).length >= MAX_UNPROVEN) {
+      socket.on('error', () => { /* it is ending anyway */ });
+      socket.terminate();
+      return;
+    }
     const nonce = createNonce();
     let hello: Extract<LinkMessage, { type: 'hello' }> | undefined;
     let replica: Replica | undefined;

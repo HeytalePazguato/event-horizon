@@ -930,6 +930,19 @@ async function openFile(filePath: string, line = 0): Promise<void> {
   editor.revealRange(new vscode.Range(pos, pos), vscode.TextEditorRevealType.InCenter);
 }
 
+/** Opens an address in the browser: `https:`, and `http:` only if the user typed it. Shows any other address instead. */
+function openWebAddress(address: string, isTyped: boolean): boolean {
+  const scheme = URL.canParse(address) ? new URL(address).protocol : '';
+  if (scheme === 'https:' || (scheme === 'http:' && isTyped)) {
+    void vscode.env.openExternal(vscode.Uri.parse(new URL(address).href));
+    return true;
+  }
+  // Without brackets, which would make a link in the message.
+  const shown = address.replace(/[[\]]/g, encodeURIComponent).slice(0, 300);
+  void vscode.window.showWarningMessage(`Event Horizon did not open this address, because it does not start with https: ${shown}`);
+  return false;
+}
+
 /** Runs the tab's actions that concern only this window. Returns the command that opens the tab. */
 export function createUniverseTab(
   context: vscode.ExtensionContext,
@@ -940,6 +953,9 @@ export function createUniverseTab(
   /** Lets the host do the shared part of an action. */
   const sendToHost = (message: SharedMessage): void => bus.handleAction(bus.windowId, message);
   const workspaceRoot = (): string | undefined => vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+
+  /** Marketplaces that the user searched. A result without an address of its own has that of its marketplace. */
+  const searchedMarketplaces = new Set<string>();
 
   /** Set while the tab's own settings are saved, which must not be sent back to it. */
   let suppressConfigEcho = false;
@@ -1044,15 +1060,16 @@ export function createUniverseTab(
         if (typeof msg.filePath === 'string' && typeof msg.newName === 'string') void handleDuplicateSkill(msg.filePath, msg.newName).then(rescan);
         return;
       case 'open-marketplace-url':
-        if (typeof msg.url === 'string') void vscode.env.openExternal(vscode.Uri.parse(msg.url));
+        // The address of an entry in the list of marketplaces, which only the user extends.
+        if (typeof msg.url === 'string') openWebAddress(msg.url, true);
         return;
       case 'install-skill-from-url':
-        if (typeof msg.url !== 'string') return;
-        void vscode.env.openExternal(vscode.Uri.parse(msg.url));
+        if (typeof msg.url !== 'string' || !openWebAddress(msg.url, searchedMarketplaces.has(msg.url))) return;
         void vscode.window.showInformationMessage(`Opening skill page. Use "skillhub install" or download manually to install.`);
         return;
       case 'marketplace-search':
         if (typeof msg.marketplaceUrl === 'string' && typeof msg.query === 'string') {
+          searchedMarketplaces.add(msg.marketplaceUrl);
           void handleMarketplaceSearch((m) => bus.show(m), msg.marketplaceUrl, msg.query);
         }
         return;

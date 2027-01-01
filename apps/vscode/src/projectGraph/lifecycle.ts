@@ -14,13 +14,15 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
+import { readRegularFile } from '../boundedFile.js';
 import { DatabaseFile } from '../databaseFile.js';
 import { pathKey, realPath } from '../projectRoot.js';
-import { readIfPresent } from '../session/stateStore.js';
 import { ProjectGraphDB } from './projectGraphDb.js';
 import type { ProjectGraphStore } from './store.js';
 
 const GRAPH_FILE = 'graph.db';
+const MAX_GRAPH_BYTES = 200 * 1024 * 1024;
+const MAX_GITIGNORE_BYTES = 1_048_576;
 const OLD_GITIGNORE = '*.db\n*.db-shm\n*.db-wal\n';
 const GITIGNORE_CONTENT = `${OLD_GITIGNORE}*.tmp\n`;
 
@@ -120,7 +122,7 @@ export class ProjectGraphLifecycle {
     const folder = path.join(realPath(root), '.eh');
     await fs.promises.mkdir(folder, { recursive: true });
     const gitignore = path.join(folder, '.gitignore');
-    const ignored = await readIfPresent(gitignore);
+    const ignored = await readRegularFile(gitignore, MAX_GITIGNORE_BYTES);
     if (!ignored || ignored.toString('utf8') === OLD_GITIGNORE) await fs.promises.writeFile(gitignore, GITIGNORE_CONTENT, 'utf8');
     const db = await ProjectGraphDB.create();
     if (!this.mayOpen()) {
@@ -219,7 +221,7 @@ export class ProjectGraphLifecycle {
     const file = path.join(realPath(root), '.eh', GRAPH_FILE);
     const key = keyOf(root);
     try {
-      const data = await readIfPresent(file);
+      const data = await readRegularFile(file, MAX_GRAPH_BYTES);
       if (!data || !isWanted()) return null;
       if (data.byteLength === 0) throw new Error('The file is empty');
       await removeLeftovers(path.dirname(file));

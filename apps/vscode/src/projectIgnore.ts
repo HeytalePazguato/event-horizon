@@ -1,13 +1,26 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import { readRegularFileSync } from './boundedFile';
 import { isInside, realPath } from './projectRoot';
 import { createGitignoreMatcher } from './secretScanner';
+
+const MAX_GITIGNORE_BYTES = 1_048_576;
 
 /** The nearest git repository above a file, or null. */
 function repositoryOf(file: string): string | null {
   for (let dir = path.dirname(file); ; dir = path.dirname(dir)) {
     if (fs.existsSync(path.join(dir, '.git'))) return dir;
     if (path.dirname(dir) === dir) return null;
+  }
+}
+
+/** What a `.gitignore` covers: everything if it cannot be used, because its rules then cannot be followed. */
+function readMatcher(gitignore: string, root: string): (file: string) => boolean {
+  try {
+    return createGitignoreMatcher(readRegularFileSync(gitignore, MAX_GITIGNORE_BYTES)?.toString('utf8') ?? '', root);
+  } catch (err) {
+    console.warn(`[Event Horizon] Could not use ${gitignore}. All files of this folder count as ignored:`, err);
+    return () => true;
   }
 }
 
@@ -24,7 +37,7 @@ export function createProjectIgnore(folders: () => string[]): (file: string) => 
     if (mtimeMs === undefined) return false;
     let matcher = matchers.get(root);
     if (matcher?.mtimeMs !== mtimeMs) {
-      matcher = { mtimeMs, isIgnored: createGitignoreMatcher(fs.readFileSync(gitignore, 'utf8'), root) };
+      matcher = { mtimeMs, isIgnored: readMatcher(gitignore, root) };
       matchers.set(root, matcher);
     }
     return matcher.isIgnored(file);

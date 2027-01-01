@@ -19,6 +19,7 @@ describe('PlanFileWatcher', () => {
   let handles: FakeHandle[];
   let selfHash: string | null;
   let content: string;
+  let readError: Error | null;
   let onContent: ReturnType<typeof vi.fn>;
   let onMissing: ReturnType<typeof vi.fn>;
   let w: PlanFileWatcher;
@@ -28,11 +29,12 @@ describe('PlanFileWatcher', () => {
     handles = [];
     selfHash = null;
     content = '# plan';
+    readError = null;
     onContent = vi.fn();
     onMissing = vi.fn();
     w = new PlanFileWatcher({
       factory: () => { const h = new FakeHandle(); handles.push(h); return h; },
-      readFile: async () => content,
+      readFile: async () => { if (readError) throw readError; return content; },
       getSelfWriteHash: () => selfHash,
       onContent,
       onMissing,
@@ -56,10 +58,20 @@ describe('PlanFileWatcher', () => {
     expect(onContent).not.toHaveBeenCalled();
   });
 
-  it('reports delete as missing', () => {
+  it('reports a deleted file as missing', async () => {
+    readError = new Error('ENOENT');
     w.watch('p', '/a/plan.md');
     handles[0].fireDelete();
+    await vi.advanceTimersByTimeAsync(400);
     expect(onMissing).toHaveBeenCalledWith('p');
+  });
+
+  it('does not report a file that was replaced in one step as missing', async () => {
+    w.watch('p', '/a/plan.md');
+    handles[0].fireDelete();
+    await vi.advanceTimersByTimeAsync(400);
+    expect(onMissing).not.toHaveBeenCalled();
+    expect(onContent).toHaveBeenCalledWith('p', '# plan');
   });
 
   it('reports read errors as missing', async () => {

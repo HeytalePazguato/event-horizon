@@ -1,239 +1,328 @@
 /**
- * Tests for cross-platform command resolution and argv-style spawn assembly.
- * Covers the fix for the "terminal process terminated with exit code 1" bug
- * that happened when PowerShell-only command strings were passed to cmd.exe.
+ * Tests for how agents and git are started: which program runs, and that a
+ * prompt arrives unchanged and never as an option, a command or a variable.
  */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as cp from 'child_process';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import * as vscode from 'vscode';
+import { launch, launchInTerminal, readCmdLauncher, resolveCommand, type ResolvedCommand } from '../programs.js';
+import { ClaudeCodeSpawner, CursorSpawner, OpenCodeSpawner, SpawnRegistry, type SpawnBackend, type SpawnOpts } from '../spawnRegistry.js';
+import { WorktreeManager } from '../worktreeManager.js';
 
-import { describe, it, expect, vi, afterEach } from 'vitest';
-import { ClaudeCodeSpawner, resolveCommand, buildFinalArgs, type SpawnOpts } from '../spawnRegistry.js';
+// The real one would write into the user's Cursor settings.
+vi.mock('../setupCursorHooks.js', () => ({
+  isCursorHooksInstalled: async () => true,
+  setupCursorHooks: async () => {},
+  registerCursorMcpServer: async () => {},
+  syncCursorAgents: async () => {},
+}));
 
-vi.mock('child_process', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('child_process')>();
-  return { ...actual, execFile: vi.fn(actual.execFile) };
+const windows = process.platform === 'win32';
+const NASTY = [
+  'Fix the 5" gap & echo INJECTED>injected.txt',
+  '"begins and" --evil "ends with quotes"',
+  'use %PATH% and %EH_AUTH_TOKEN% ^& !PATH! 100%',
+  'editor variable ${env:EH_TEST_VALUE}, $HOME, $(echo no) and `echo no`',
+  'line one\nline "two" | more\r\n\nlast line\\',
+  "it's a \\\" mix \\\\",
+  '--version',
+  '--add-dir=/ then the rest',
+  'update',
+  '\u00fcml\u00e4ut \u2019curly\u2018 \u{1F680}',
+];
+/** One space in front of a prompt that would be an option or a command is allowed. */
+const arrived = (prompt: string): string[] => [prompt, ...(/^(-|[\w-]+$)/.test(prompt) ? [` ${prompt}`] : [])];
+
+let dir: string;
+let bin: string;
+let project: string;
+let log: string[];
+let terminals: vscode.TerminalOptions[];
+const registries: SpawnRegistry[] = [];
+
+beforeEach(() => {
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'eh spawn '));
+  bin = path.join(dir, 'bin folder');
+  project = path.join(dir, 'project');
+  fs.mkdirSync(bin);
+  fs.mkdirSync(project);
+  vi.stubEnv('PATH', [bin, path.dirname(process.execPath), process.env.PATH].join(path.delimiter));
+  vi.stubEnv('EH_TEST_VALUE', 'EXPANDED');
+  vi.stubEnv('NoDefaultCurrentDirectoryInExePath', undefined);
+  log = [];
+  terminals = [];
+  // The registry creates its channel once for all tests, so this must find the log of the current one.
+  const append = (text: string): void => { log.push(text); };
+  Object.assign(vscode.window, { createOutputChannel: () => ({ append, appendLine: append }) });
+  vi.spyOn(vscode.window, 'createTerminal').mockImplementation(((options: vscode.TerminalOptions) => {
+    terminals.push(options);
+    return { name: options.name, show: () => {}, dispose: () => {}, sendText: () => {} };
+  }) as never);
+});
+afterEach(() => {
+  for (const registry of registries.splice(0)) registry.dispose();
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 });
 
-import { execFile } from 'child_process';
-import type { ChildProcess } from 'child_process';
+/** Like the launchers of npm, and one that only cmd.exe can run. */
+const LAUNCHERS = {
+  npm: (script: string) => `@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\r\nIF EXIST "%dp0%\\node.exe" (\r\n  SET "_prog=%dp0%\\node.exe"\r\n) ELSE (\r\n  SET "_prog=node"\r\n  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\${script}" %*\r\n`,
+  other: (script: string) => `@echo off\r\nset "TOOL=%~dp0${script}"\r\n"${process.execPath}" "%TOOL%" %*\r\n`,
+};
 
-/** The execFile callback shape `resolveCommand` invokes. */
-type ExecFileCallback = (error: Error | null, stdout: string, stderr: string) => void;
-
-/** `resolveCommand` ignores the returned handle, so an empty stand-in is enough. */
-const noopChildProcess = (): ChildProcess => ({} as ChildProcess);
-
-function baseOpts(overrides: Partial<SpawnOpts> = {}): SpawnOpts {
-  return {
-    prompt: 'hello world',
-    ...overrides,
-  };
+/** A CLI that writes what it gets into a file. `fail` prints it as well and ends with an error. */
+function installCli(name: string, { launcher = 'npm', fail = false }: { launcher?: keyof typeof LAUNCHERS; fail?: boolean } = {}): void {
+  fs.writeFileSync(path.join(bin, 'cli.js'), `
+    const fs = require('fs');
+    const args = process.argv.slice(2);
+    const input = process.env.EH_TEST_NO_INPUT ? '' : fs.readFileSync(0, 'utf8');
+    fs.writeFileSync(${JSON.stringify(path.join(dir, 'got.json'))}, JSON.stringify({ args, input, cwdSearch: process.env.NoDefaultCurrentDirectoryInExePath }));
+    if (${fail}) {
+      const text = input || args[args.length - 1];
+      process.stderr.write('error: ' + text);
+      process.stdout.write(JSON.stringify({ type: 'result', is_error: true, result: text }) + '\\n' + text);
+      process.exitCode = 1;
+    }
+  `);
+  if (windows) fs.writeFileSync(path.join(bin, `${name}.cmd`), LAUNCHERS[launcher]('cli.js'));
+  else fs.writeFileSync(path.join(bin, name), `#!/bin/sh\nexec '${process.execPath}' '${path.join(bin, 'cli.js')}' "$@"\n`, { mode: 0o755 });
 }
 
-describe('ClaudeCodeSpawner.buildArgs — batch mode', () => {
-  it('passes the prompt as a literal argv element (not a shell fragment)', () => {
-    const args = ClaudeCodeSpawner.buildArgs(baseOpts({ prompt: 'test prompt' }), 'batch');
-    const idx = args.indexOf('-p');
-    expect(idx).toBeGreaterThanOrEqual(0);
-    expect(args[idx + 1]).toBe('test prompt');
+interface Got { args: string[]; input: string; cwdSearch?: string }
+const got = (): Got => JSON.parse(fs.readFileSync(path.join(dir, 'got.json'), 'utf8')) as Got;
+
+const BACKENDS = { 'claude-code': ['claude', ClaudeCodeSpawner], opencode: ['opencode', OpenCodeSpawner], cursor: ['cursor', CursorSpawner] } as const;
+type Type = keyof typeof BACKENDS;
+
+function createRegistry(type: Type): SpawnRegistry {
+  const registry = new SpawnRegistry();
+  registries.push(registry);
+  registry.register(new BACKENDS[type][1](registry, 1, () => 'secret-token') as SpawnBackend);
+  return registry;
+}
+
+/** Runs a worker to its end. */
+async function run(type: Type, opts: Partial<SpawnOpts>): Promise<Got> {
+  const registry = createRegistry(type);
+  const result = await registry.spawn(type, { prompt: 'go', cwd: project, ...opts });
+  expect(result).toMatchObject({ status: 'spawned' });
+  const child = registry.getSpawnedAgent(result.agentId)!.process!;
+  await new Promise<void>((resolve, reject) => {
+    child.once('error', reject);
+    child.once('close', () => resolve());
+  });
+  return got();
+}
+
+/** What the editor does with the options of a terminal: it replaces variables and starts the program. */
+function runTerminal({ shellPath, shellArgs, env }: vscode.TerminalOptions): Got {
+  const resolve = (text: string): string => text.replace(/\$\{env:(\w+)\}/g, (_, name: string) => process.env[name] ?? '');
+  const isLine = typeof shellArgs === 'string';
+  const args = isLine ? [resolve(shellArgs)] : (shellArgs ?? []).map(resolve);
+  const clean = Object.fromEntries(Object.entries(env ?? {}).filter(([, value]) => value !== null)) as NodeJS.ProcessEnv;
+  const result = cp.spawnSync(resolve(shellPath!), args, {
+    cwd: project, env: { ...clean, EH_TEST_NO_INPUT: '1' }, stdio: ['ignore', 'ignore', 'pipe'], windowsVerbatimArguments: isLine,
+    // The editor quotes the program itself.
+    ...(isLine && { argv0: `"${shellPath}"` }),
+  });
+  expect(result.error).toBeUndefined();
+  expect(result.status, String(result.stderr)).toBe(0);
+  return got();
+}
+
+describe('a prompt', () => {
+  const launchers: Array<keyof typeof LAUNCHERS> = windows ? ['npm', 'other'] : ['npm'];
+
+  for (const launcher of launchers) {
+    it.each(['claude-code', 'opencode'] as const)(`reaches %s through standard input (${launcher} launcher)`, async (type) => {
+      installCli(BACKENDS[type][0], { launcher });
+      for (const prompt of NASTY) {
+        const { args, input } = await run(type, { prompt });
+        expect(input).toBe(prompt);
+        expect(args.join('\n')).not.toContain(prompt);
+      }
+      expect(fs.readdirSync(project)).toEqual([]);
+    }, 60_000);
+  }
+
+  it('reaches Cursor as one argument that is no option', async () => {
+    installCli('cursor');
+    for (const prompt of NASTY) {
+      const { args } = await run('cursor', { prompt });
+      expect(args.slice(0, -1)).toEqual(['--cli', '-p']);
+      expect(arrived(prompt)).toContain(args[2]);
+      expect(args[2]).not.toMatch(/^(-|[\w-]+$)/);
+    }
+    expect(fs.readdirSync(project)).toEqual([]);
+  }, 60_000);
+
+  it('reaches interactive Claude Code as the last argument, behind the options', async () => {
+    installCli('claude');
+    const registry = createRegistry('claude-code');
+    for (const prompt of NASTY) {
+      expect(await registry.spawn('claude-code', { prompt, cwd: project, interactive: true, model: 'opus' })).toMatchObject({ status: 'spawned' });
+      // The editor would quote a list wrongly on Windows.
+      expect(typeof terminals.at(-1)!.shellArgs).toBe(windows ? 'string' : 'object');
+      const { args } = runTerminal(terminals.at(-1)!);
+      expect(args.slice(0, -1)).toEqual(['--allowedTools', expect.stringContaining('Edit,Write'), '--model', 'opus', '--']);
+      expect(arrived(prompt)).toContain(args.at(-1));
+      // A single word could be a command of the CLI.
+      expect(args.at(-1)).not.toMatch(/^\w+$/);
+    }
+    expect(fs.readdirSync(project)).toEqual([]);
+  }, 60_000);
+
+  it.runIf(windows)('is refused where only cmd.exe could pass it on and would change it', async () => {
+    installCli('cursor', { launcher: 'other' });
+    const registry = createRegistry('cursor');
+    for (const prompt of ['5" & echo INJECTED>injected.txt', 'use %PATH%', 'two\nlines']) {
+      const result = await registry.spawn('cursor', { prompt, cwd: project });
+      expect(result).toMatchObject({ status: 'error', message: expect.stringContaining('cannot be passed safely') });
+    }
+    expect((await run('cursor', { prompt: 'a & b | c > d ^ e !PATH! \\' })).args[2]).toBe('a & b | c > d ^ e !PATH! \\');
+    expect(fs.readdirSync(project)).toEqual([]);
+  }, 30_000);
+
+  it.runIf(windows)('is refused for a Windows terminal when it is too long', async () => {
+    installCli('claude');
+    const result = await createRegistry('claude-code').spawn('claude-code', { prompt: 'x '.repeat(20_000), cwd: project, interactive: true });
+    expect(result).toMatchObject({ status: 'error', message: expect.stringContaining('too long') });
+    expect(terminals).toEqual([]);
   });
 
-  it('preserves prompts that would have broken shell escaping (quotes, parens, backticks)', () => {
-    const nasty = `prompt with "double" 'single' $(subshell) \`backticks\` and [brackets] — negative -93.7474 values`;
-    const args = ClaudeCodeSpawner.buildArgs(baseOpts({ prompt: nasty }), 'batch');
-    const idx = args.indexOf('-p');
-    expect(args[idx + 1]).toBe(nasty);
+  it('may be longer than a command line', async () => {
+    installCli('claude');
+    const prompt = 'long "text" '.repeat(20_000);
+    expect((await run('claude-code', { prompt })).input).toBe(prompt);
+  });
+});
+
+describe('the output channel', () => {
+  const PROMPT = 'MARKER-ONE "quoted" text\nMARKER-TWO second line';
+
+  it.each([
+    ['claude-code', false], ['claude-code', true], ['opencode', false], ['opencode', true], ['cursor', false], ['cursor', true],
+  ] as const)('never shows the prompt (%s, interactive: %s)', async (type, interactive) => {
+    installCli(BACKENDS[type][0], { fail: true });
+    const registry = createRegistry(type);
+    const result = await registry.spawn(type, { prompt: PROMPT, cwd: project, interactive });
+    const child = registry.getSpawnedAgent(result.agentId)?.process;
+    if (child) {
+      await new Promise<void>((resolve) => { child.once('close', () => resolve()); });
+      expect(log.join('\n')).toContain('stderr: error: <prompt>');
+      expect(log.join('\n')).toContain('exited with code 1');
+    }
+    expect(log.join('\n')).toContain(`prompt: ${PROMPT.length} characters`);
+    expect(log.join('\n')).not.toContain('MARKER');
+  });
+});
+
+describe('a model name', () => {
+  it.each(['opus', 'claude-opus-4-6[1m]', 'anthropic/claude-sonnet-4', 'us.anthropic.claude-v1:0'])('%s is accepted', async (model) => {
+    installCli('claude');
+    const { args } = await run('claude-code', { model });
+    expect(args[args.indexOf('--model') + 1]).toBe(model);
   });
 
-  it('includes --verbose and --output-format stream-json for batch mode', () => {
-    const args = ClaudeCodeSpawner.buildArgs(baseOpts(), 'batch');
-    expect(args).toContain('--verbose');
-    const ofIdx = args.indexOf('--output-format');
-    expect(args[ofIdx + 1]).toBe('stream-json');
+  it.each(['--dangerously-skip-permissions', 'opus" & calc', 'a b', '%PATH%', 'x\ny'])('%j is refused', async (model) => {
+    installCli('claude');
+    for (const type of ['claude-code', 'opencode', 'cursor'] as const) {
+      const registry = createRegistry(type);
+      expect(await registry.spawn(type, { prompt: 'go', model })).toMatchObject({ status: 'error', message: expect.stringContaining('model') });
+      expect(await registry.open(type, { prompt: 'go', model })).toMatchObject({ status: 'error' });
+    }
+    expect(fs.existsSync(path.join(dir, 'got.json'))).toBe(false);
   });
+});
 
-  it('passes --allowedTools as a single unquoted argv element', () => {
-    const args = ClaudeCodeSpawner.buildArgs(baseOpts(), 'batch');
-    const idx = args.indexOf('--allowedTools');
-    expect(idx).toBeGreaterThanOrEqual(0);
-    // Must NOT be wrapped in single quotes or otherwise shell-escaped — that was the old behavior
-    expect(args[idx + 1]).toBe('Edit,Write,Read,Grep,Glob,Bash,NotebookEdit,Skill,mcp__event-horizon__*');
-    expect(args[idx + 1].startsWith("'")).toBe(false);
-  });
-
-  it('includes --model when provided', () => {
-    const args = ClaudeCodeSpawner.buildArgs(baseOpts({ model: 'claude-opus-4-6' }), 'batch');
-    const idx = args.indexOf('--model');
-    expect(args[idx + 1]).toBe('claude-opus-4-6');
-  });
-
-  it('does NOT include --model when not provided', () => {
-    const args = ClaudeCodeSpawner.buildArgs(baseOpts(), 'batch');
+describe('ClaudeCodeSpawner.buildCall', () => {
+  it('asks for stream-json and names the role in batch mode', () => {
+    const { args } = ClaudeCodeSpawner.buildCall({ prompt: 'go', role: 'implementer' }, 'batch');
+    expect(args.slice(0, 4)).toEqual(['-p', '--verbose', '--output-format', 'stream-json']);
+    expect(args[args.indexOf('--append-system-prompt') + 1]).toContain('implementer');
     expect(args).not.toContain('--model');
   });
 
-  it('includes role-scoped system prompt when role is provided, unquoted', () => {
-    const args = ClaudeCodeSpawner.buildArgs(baseOpts({ role: 'implementer' }), 'batch');
-    const idx = args.indexOf('--append-system-prompt');
-    expect(idx).toBeGreaterThanOrEqual(0);
-    expect(args[idx + 1]).toContain('implementer');
-    expect(args[idx + 1].startsWith("'")).toBe(false);
+  it('stays readable in interactive mode', () => {
+    const { args } = ClaudeCodeSpawner.buildCall({ prompt: 'go' }, 'interactive');
+    expect(args).toEqual(['--allowedTools', expect.any(String), '--']);
   });
 });
 
-describe('ClaudeCodeSpawner.buildArgs — interactive mode', () => {
-  it('passes the prompt as a positional arg, no -p flag', () => {
-    const args = ClaudeCodeSpawner.buildArgs(baseOpts({ prompt: 'start here' }), 'interactive');
-    expect(args[0]).toBe('start here');
-    expect(args).not.toContain('-p');
+describe('resolveCommand', () => {
+  it('ignores relative entries of PATH and the working folder', () => {
+    installCli('tool');
+    expect(path.dirname(resolveCommand('tool')!.fullPath)).toBe(bin);
+    expect(resolveCommand('tool', bin)).toBeNull();
+    vi.stubEnv('PATH', ['', '.', path.relative(process.cwd(), bin)].join(path.delimiter));
+    expect(resolveCommand('tool')).toBeNull();
   });
 
-  it('omits --verbose and --output-format so the REPL stays human-readable', () => {
-    const args = ClaudeCodeSpawner.buildArgs(baseOpts(), 'interactive');
-    expect(args).not.toContain('--verbose');
-    expect(args).not.toContain('--output-format');
-  });
-
-  it('still pre-authorizes tools so the interactive agent can edit without prompts', () => {
-    const args = ClaudeCodeSpawner.buildArgs(baseOpts(), 'interactive');
-    expect(args).toContain('--allowedTools');
-  });
-});
-
-describe('resolveCommand — Windows shim preference', () => {
-  const mockExecFile = execFile as unknown as ReturnType<typeof vi.fn>;
-
-  afterEach(() => { vi.restoreAllMocks(); });
-
-  it('prefers .cmd over extensionless file when where returns both', async () => {
-    // Simulate Windows
-    vi.spyOn(process, 'platform', 'get').mockReturnValue('win32' as NodeJS.Platform);
-    mockExecFile.mockImplementation((_cmd: string, _args: string[], cb: ExecFileCallback) => {
-      cb(null, 'C:\\Program Files\\nodejs\\opencode\r\nC:\\Program Files\\nodejs\\opencode.cmd\r\n', '');
-      return noopChildProcess();
-    });
-
-    const result = await resolveCommand('opencode');
-    expect(result).not.toBeNull();
-    expect(result!.fullPath).toBe('C:\\Program Files\\nodejs\\opencode.cmd');
-    expect(result!.bin).toBe('cmd.exe');
-    expect(result!.wrapForCmd).toBe(true);
-    // prefix no longer carries fullPath — it's combined via buildFinalArgs()
-    expect(result!.prefix).toEqual(['/d', '/s', '/c']);
-  });
-
-  it('prefers .exe over extensionless file on Windows', async () => {
-    vi.spyOn(process, 'platform', 'get').mockReturnValue('win32' as NodeJS.Platform);
-    mockExecFile.mockImplementation((_cmd: string, _args: string[], cb: ExecFileCallback) => {
-      cb(null, 'C:\\tools\\mytool\r\nC:\\tools\\mytool.exe\r\n', '');
-      return noopChildProcess();
-    });
-
-    const result = await resolveCommand('mytool');
-    expect(result).not.toBeNull();
-    expect(result!.fullPath).toBe('C:\\tools\\mytool.exe');
-    // .exe is not a shim — no wrapping
-    expect(result!.bin).toBe('C:\\tools\\mytool.exe');
-    expect(result!.prefix).toEqual([]);
-  });
-
-  it('falls back to extensionless file if no Windows-executable extension found', async () => {
-    vi.spyOn(process, 'platform', 'get').mockReturnValue('win32' as NodeJS.Platform);
-    mockExecFile.mockImplementation((_cmd: string, _args: string[], cb: ExecFileCallback) => {
-      cb(null, 'C:\\tools\\mytool\r\n', '');
-      return noopChildProcess();
-    });
-
-    const result = await resolveCommand('mytool');
-    expect(result).not.toBeNull();
-    expect(result!.fullPath).toBe('C:\\tools\\mytool');
-    expect(result!.bin).toBe('C:\\tools\\mytool');
-  });
-
-  it('does not apply Windows preference logic on non-Windows platforms', async () => {
-    vi.spyOn(process, 'platform', 'get').mockReturnValue('linux' as NodeJS.Platform);
-    mockExecFile.mockImplementation((_cmd: string, _args: string[], cb: ExecFileCallback) => {
-      cb(null, '/usr/bin/opencode\n', '');
-      return noopChildProcess();
-    });
-
-    const result = await resolveCommand('opencode');
-    expect(result).not.toBeNull();
-    expect(result!.fullPath).toBe('/usr/bin/opencode');
-    expect(result!.bin).toBe('/usr/bin/opencode');
-    expect(result!.prefix).toEqual([]);
+  it.runIf(windows)('prefers an .exe file and skips a file without extension', () => {
+    installCli('tool');
+    fs.writeFileSync(path.join(bin, 'tool'), '#!/bin/sh\n');
+    expect(resolveCommand('tool')).toMatchObject({ bin: expect.stringMatching(/node\.exe$/i), prefix: [path.join(bin, 'cli.js')] });
+    fs.writeFileSync(path.join(bin, 'tool.exe'), '');
+    expect(resolveCommand('tool')).toEqual({ fullPath: path.join(bin, 'tool.exe'), bin: path.join(bin, 'tool.exe'), prefix: [] });
   });
 });
 
-describe('buildFinalArgs — cmd.exe wrapping for paths with spaces', () => {
-  it('wraps .cmd fullPath + args into a single /c command string', () => {
-    const resolved = {
-      bin: 'cmd.exe',
-      prefix: ['/d', '/s', '/c'],
-      fullPath: 'C:\\Program Files\\nodejs\\opencode.cmd',
-      wrapForCmd: true,
-    };
-    const { args, verbatimArgs } = buildFinalArgs(resolved, ['-p', 'hello world', '-f', 'json']);
-    expect(verbatimArgs).toBe(true);
-    expect(args[0]).toBe('/d');
-    expect(args[1]).toBe('/s');
-    expect(args[2]).toBe('/c');
-    // The /c argument should be wrapped in outer quotes with inner quoting
-    expect(args[3]).toMatch(/^".*"$/);
-    // Inner quoting must preserve the full path
-    expect(args[3]).toContain('"C:\\Program Files\\nodejs\\opencode.cmd"');
-    // Args with spaces must be quoted
-    expect(args[3]).toContain('"hello world"');
+describe('readCmdLauncher', () => {
+  const read = (content: string, files: string[] = []) =>
+    readCmdLauncher('C:\\x y\\bin\\tool.cmd', content, (file) => files.includes(file) || file === 'C:\\n\\node.exe', () => 'C:\\n\\node.exe');
+
+  it('reads the launchers of npm, pnpm and editors', () => {
+    expect(read(LAUNCHERS.npm('m\\cli.js'))).toMatchObject({ bin: 'C:\\n\\node.exe', prefix: ['C:\\x y\\bin\\m\\cli.js'] });
+    expect(read(LAUNCHERS.npm('m\\cli.js'), ['C:\\x y\\bin\\node.exe'])?.bin).toBe('C:\\x y\\bin\\node.exe');
+    expect(read('@ECHO off\r\nSETLOCAL\r\n"%dp0%\\m\\tool.exe"   %*\r\n', ['C:\\x y\\bin\\m\\tool.exe'])).toMatchObject({ bin: 'C:\\x y\\bin\\m\\tool.exe', prefix: [] });
+    expect(read('@IF EXIST "%~dp0\\node.exe" (\n  "%~dp0\\node.exe"  "%~dp0\\..\\t.js" %*\n) ELSE (\n  @SET PATHEXT=%PATHEXT:;.JS;=;%\n  node --no-warnings "%~dp0\\..\\t.js" %*\n)'))
+      .toMatchObject({ bin: 'C:\\n\\node.exe', prefix: ['--no-warnings', 'C:\\x y\\t.js'] });
+    expect(read('@echo off\nsetlocal\nset VSCODE_DEV=\nset ELECTRON_RUN_AS_NODE=1\n"%~dp0..\\Ed.exe" "%~dp0..\\out\\cli.js" %*\nIF %ERRORLEVEL% NEQ 0 EXIT /b %ERRORLEVEL%\nendlocal', ['C:\\x y\\Ed.exe']))
+      .toEqual({ bin: 'C:\\x y\\Ed.exe', prefix: ['C:\\x y\\out\\cli.js'], env: { VSCODE_DEV: undefined, ELECTRON_RUN_AS_NODE: '1' } });
   });
 
-  it('passes args unchanged for non-cmd resolvedCommands', () => {
-    const resolved = {
-      bin: '/usr/bin/opencode',
-      prefix: [],
-      fullPath: '/usr/bin/opencode',
-    };
-    const { args, verbatimArgs } = buildFinalArgs(resolved, ['-p', 'test']);
-    expect(verbatimArgs).toBeUndefined();
-    expect(args).toEqual(['-p', 'test']);
-  });
-
-  it('escapes percent signs for cmd.exe variable expansion', () => {
-    const resolved = {
-      bin: 'cmd.exe',
-      prefix: ['/d', '/s', '/c'],
-      fullPath: 'C:\\cli\\tool.cmd',
-      wrapForCmd: true,
-    };
-    const { args } = buildFinalArgs(resolved, ['-p', 'use 100% effort']);
-    expect(args[3]).toContain('100%%');
-  });
-
-  it('escapes double quotes in arguments', () => {
-    const resolved = {
-      bin: 'cmd.exe',
-      prefix: ['/d', '/s', '/c'],
-      fullPath: 'C:\\cli\\tool.cmd',
-      wrapForCmd: true,
-    };
-    const { args } = buildFinalArgs(resolved, ['-p', 'say "hello"']);
-    // Inner quotes must be escaped as \"
-    expect(args[3]).toContain('\\"hello\\"');
+  it('leaves everything else to cmd.exe', () => {
+    for (const content of ['', 'echo %*', 'call other.cmd %*', '"%TOOL%" %*', '"C:\\gone.exe" %*', 'node "%~dp0x.js" %1']) expect(read(content)).toBeNull();
   });
 });
 
-describe('argv contains no shell metacharacters that could fail in a non-shell spawn', () => {
-  it('no argv element wraps content in shell substitution syntax', () => {
-    const args = ClaudeCodeSpawner.buildArgs(
-      baseOpts({
-        prompt: 'normal prompt',
-        role: 'implementer',
-        model: 'claude-opus-4-6',
-      }),
-      'batch',
-    );
-    for (const arg of args) {
-      // Shell syntax that broke cmd.exe:
-      expect(arg.startsWith('([System.IO.File]::')).toBe(false);
-      expect(arg.startsWith('$(cat')).toBe(false);
-      expect(arg).not.toMatch(/^'.*'$/); // legacy single-quote wrapping
-    }
+describe('launch', () => {
+  const command: ResolvedCommand = { fullPath: '/bin/tool', bin: '/bin/tool', prefix: ['first'] };
+
+  it('passes arguments as they are', () => {
+    expect(launch(command, NASTY)).toEqual({ bin: '/bin/tool', args: ['first', ...NASTY] });
   });
+
+  it('refuses a null character', () => {
+    expect(() => launch(command, ['a\0b'])).toThrow('null character');
+    expect(() => launchInTerminal(command, ['a\0b'])).toThrow('null character');
+  });
+});
+
+describe.runIf(windows)('a program in the project', () => {
+  /** Node under another name: it ends with an error where the real program would work. */
+  function plant(name: string): void {
+    const file = path.join(project, name);
+    try { fs.linkSync(process.execPath, file); } catch { fs.copyFileSync(process.execPath, file); }
+  }
+
+  it('is not run in place of git', async () => {
+    const git = resolveCommand('git')!.bin;
+    const commit = ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', 'commit', '-q', '--allow-empty', '-m', 'x'];
+    for (const args of [['init', '-q'], commit]) cp.execFileSync(git, args, { cwd: project });
+    plant('git.exe');
+    const worktree = await new WorktreeManager().create('agent', '1.1', project);
+    expect(fs.existsSync(path.join(worktree.path, '.git'))).toBe(true);
+  }, 30_000);
+
+  it('is not run in place of cmd.exe', async () => {
+    installCli('claude', { launcher: 'other' });
+    plant('cmd.exe');
+    expect(await run('claude-code', { prompt: 'go' })).toMatchObject({ input: 'go', cwdSearch: '1' });
+  }, 30_000);
 });

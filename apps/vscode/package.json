@@ -54,6 +54,9 @@
     "type": "git",
     "url": "https://github.com/HeytalePazguato/event-horizon.git"
   },
+  "activationEvents": [
+    "onStartupFinished"
+  ],
   "contributes": {
     "commands": [
       {

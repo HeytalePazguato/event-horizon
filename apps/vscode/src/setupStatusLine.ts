@@ -27,7 +27,9 @@ import * as fs from 'fs';
 import * as fsp from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
-import { CURL_AUTH, writeCurlConfig } from './hookScripts.js';
+import { CURL_AUTH, writeCurlConfig, writeScript } from './hookScripts.js';
+import { ensureCommonFolder } from './session/stateStore.js';
+import { makePrivate, readJsonFile, writePrivateFile } from './setupFiles.js';
 
 export type StatusLineMode = 'chain' | 'always' | 'off';
 
@@ -197,20 +199,15 @@ try {
 
 // ── File I/O ────────────────────────────────────────────────────────────────
 
-async function readJson<T>(file: string): Promise<T | null> {
-  try { return JSON.parse(await fsp.readFile(file, 'utf8')) as T; } catch { return null; }
-}
-
 async function writeScripts(port: number, token: string | null, paths: StatusLinePaths, platform: NodeJS.Platform): Promise<void> {
-  await fsp.mkdir(paths.dir, { recursive: true });
+  await ensureCommonFolder(paths.dir);
   if (platform === 'win32') {
     // With a BOM: Windows PowerShell 5.1 reads a BOM-less script as ANSI, which
     // garbles the middle dot and any non-ASCII character in the user's home path.
-    await fsp.writeFile(paths.ps1Path, '\uFEFF' + buildPs1Bridge(port, token, paths), 'utf8');
+    await writeScript(paths.ps1Path, '\uFEFF' + buildPs1Bridge(port, token, paths));
   } else {
     await writeCurlConfig(paths.dir, token);
-    await fsp.writeFile(paths.shPath, buildShBridge(port, paths), 'utf8');
-    await fsp.chmod(paths.shPath, 0o755).catch(() => {});
+    await writeScript(paths.shPath, buildShBridge(port, paths));
   }
 }
 
@@ -227,11 +224,11 @@ export interface SetupStatusLineOptions {
 export async function setupStatusLine(opts: SetupStatusLineOptions): Promise<StatusLineAction['kind']> {
   const paths = opts.paths ?? defaultStatusLinePaths();
   const platform = opts.platform ?? process.platform;
-  const settings = (await readJson<Record<string, unknown>>(paths.settingsPath)) ?? {};
+  const settings = (await readJsonFile<Record<string, unknown>>(paths.settingsPath)) ?? {};
   const current = settings.statusLine && typeof settings.statusLine === 'object'
     ? settings.statusLine as Record<string, unknown>
     : undefined;
-  const backup = await readJson<StatusLineBackup>(paths.backupPath);
+  const backup = await readJsonFile<StatusLineBackup>(paths.backupPath);
   const action = planStatusLine(current, backup, opts.mode, bridgeCommand(platform, paths));
 
   if (action.kind === 'restore') {
@@ -241,27 +238,28 @@ export async function setupStatusLine(opts: SetupStatusLineOptions): Promise<Sta
   if (action.kind === 'refresh') {
     // Token may have changed; keep the scripts current.
     await writeScripts(opts.port, opts.token, paths, platform);
+    for (const file of [paths.backupPath, paths.commandPath]) await makePrivate(file);
     return 'refresh';
   }
   if (action.kind === 'install') {
     const original = action.backup?.original ?? null;
     const bashPath = platform === 'win32' ? (opts.gitBash !== undefined ? opts.gitBash : findGitBash()) : null;
-    await fsp.mkdir(paths.dir, { recursive: true });
-    await fsp.writeFile(paths.backupPath, JSON.stringify({ original, bashPath }, null, 2), 'utf8');
-    if (original && typeof original.command === 'string') await fsp.writeFile(paths.commandPath, original.command, 'utf8');
+    await ensureCommonFolder(paths.dir);
+    await writePrivateFile(paths.backupPath, JSON.stringify({ original, bashPath }, null, 2));
+    if (original && typeof original.command === 'string') await writePrivateFile(paths.commandPath, original.command);
     else await fsp.rm(paths.commandPath, { force: true });
     await writeScripts(opts.port, opts.token, paths, platform);
     settings.statusLine = action.statusLine;
     await fsp.mkdir(path.dirname(paths.settingsPath), { recursive: true });
-    await fsp.writeFile(paths.settingsPath, JSON.stringify(settings, null, 2), 'utf8');
+    await writePrivateFile(paths.settingsPath, JSON.stringify(settings, null, 2));
   }
   return action.kind;
 }
 
 /** Restore the original statusLine (or remove ours) and delete bridge files. */
 export async function removeStatusLine(paths = defaultStatusLinePaths()): Promise<boolean> {
-  const backup = await readJson<StatusLineBackup>(paths.backupPath);
-  const settings = await readJson<Record<string, unknown>>(paths.settingsPath);
+  const backup = await readJsonFile<StatusLineBackup>(paths.backupPath);
+  const settings = await readJsonFile<Record<string, unknown>>(paths.settingsPath);
   let changed = false;
   if (settings) {
     const current = settings.statusLine as Record<string, unknown> | undefined;
@@ -269,7 +267,7 @@ export async function removeStatusLine(paths = defaultStatusLinePaths()): Promis
     if (current && isBridgeCommand(current.command)) {
       if (backup?.original) settings.statusLine = backup.original;
       else delete settings.statusLine;
-      await fsp.writeFile(paths.settingsPath, JSON.stringify(settings, null, 2), 'utf8');
+      await writePrivateFile(paths.settingsPath, JSON.stringify(settings, null, 2));
       changed = true;
     }
   }

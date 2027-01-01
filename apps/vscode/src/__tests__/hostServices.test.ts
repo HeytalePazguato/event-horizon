@@ -54,7 +54,8 @@ function planFileHandle(): WatchHandle {
 }
 
 beforeEach(() => {
-  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'eh-host-'));
+  // A plan is stored with its real path.
+  dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'eh-host-')));
   services = null;
   open = new Set();
   const event = () => ({ dispose: () => {} });
@@ -693,6 +694,67 @@ describe('a host that continues a session', () => {
     await vi.waitFor(() => expect(fs.readFileSync(planFile, 'utf8')).toContain('[x] 1.1'), { timeout: 8000 });
     await vi.waitFor(() => expect(first.managers.hostMemory.unwrittenPlans.keys()).toEqual([]));
   }, 15_000);
+
+  it('takes a plan whose folder was replaced by a link as missing, until the file is back', async () => {
+    const docs = path.join(dir, 'docs');
+    const target = path.join(dir, 'elsewhere');
+    const planFile = path.join(docs, 'plan.md');
+    fs.mkdirSync(docs);
+    fs.writeFileSync(planFile, PLAN);
+    const { services, managers, watchPlanFile } = setup();
+    let change = (): void => {};
+    watchPlanFile.mockImplementation(() => ({ ...planFileHandle(), onDidChange: (cb: () => void) => { change = cb; } }));
+    const { id } = managers.plans.loadPlan(PLAN, planFile, 'orchestrator', dir);
+    await services.start({ dir });
+    const finishTask = (): void => {
+      managers.plans.claimTask('1.1', 'claude-1', 'One');
+      managers.plans.updateTask('1.1', 'claude-1', 'done');
+    };
+    const isMissing = (): boolean | undefined => managers.plans.getPlan(id)?.sourceMissing;
+
+    fs.renameSync(docs, target);
+    fs.symlinkSync(target, docs, 'junction');
+    finishTask();
+    await vi.waitFor(() => expect(isMissing()).toBe(true), { timeout: 8000 });
+    expect(fs.readFileSync(path.join(target, 'plan.md'), 'utf8')).toBe(PLAN);
+
+    fs.unlinkSync(docs);
+    fs.renameSync(target, docs);
+    change();
+    await vi.waitFor(() => expect(isMissing()).toBe(false), { timeout: 8000 });
+    // The file decides, and the task is still open in it.
+    finishTask();
+    await vi.waitFor(() => expect(fs.readFileSync(planFile, 'utf8')).toContain('[x] 1.1'), { timeout: 8000 });
+
+    // Missing again, and back with exactly what the last write left.
+    fs.renameSync(planFile, `${planFile}.away`);
+    change();
+    await vi.waitFor(() => expect(isMissing()).toBe(true), { timeout: 8000 });
+    fs.renameSync(`${planFile}.away`, planFile);
+    change();
+    await vi.waitFor(() => expect(isMissing()).toBe(false), { timeout: 8000 });
+  }, 40_000);
+
+  it('asks only an OpenCode on this computer for the costs of a session', async () => {
+    const fetched = vi.fn(async (_url: string) => new Response('[]'));
+    vi.stubGlobal('fetch', fetched);
+    try {
+      const { services } = setup();
+      await services.start({ dir });
+      const report = (serverUrl: unknown, agentId: string): void => services.onAgentEvent({ ...event('agent.spawn', { serverUrl }, agentId), agentType: 'opencode' });
+      const refused = [
+        'http://example.com:4096', 'http://192.168.0.5:4096', 'http://169.254.169.254/latest', 'http://localhost.example.com', 'http://127.0.0.1.example.com',
+        'http://127.0.0.1@example.com', 'http://0.0.0.0:4096', 'http://[2001:db8::1]:4096', 'file:///etc/passwd', 'localhost:4096', 'text', 5, { href: 'http://127.0.0.1' },
+      ];
+      refused.forEach((url, i) => report(url, `opencode-refused-${i}`));
+      expect(fetched).not.toHaveBeenCalled();
+      const allowed = ['http://127.0.0.1:4096', 'http://localhost:4096/', 'http://[::1]:4096', 'https://127.1.2.3:4096'];
+      allowed.forEach((url, i) => report(url, `opencode-allowed-${i}`));
+      expect(fetched.mock.calls.map(([url]) => new URL(url).origin)).toEqual(allowed.map((url) => new URL(url).origin));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 
   it('does not bring back an agent that has ended', async () => {
     const first = setup();

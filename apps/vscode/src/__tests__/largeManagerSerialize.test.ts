@@ -567,7 +567,7 @@ describe('SpawnRegistry', () => {
   function filledRegistry(): SpawnRegistry {
     const registry = new SpawnRegistry();
     registry.trackAgent('claude-1', worker({ terminal: terminal(), process: { exitCode: null, killed: false } as never, pid: 42 }));
-    registry.linkSession('session-1');
+    registry.linkSession('session-1', { taskId: 't1' });
     registry.trackAgent('claude-2', worker({ terminal: terminal(), interactive: true, role: 'reviewer' }));
     return registry;
   }
@@ -615,11 +615,11 @@ describe('SpawnRegistry', () => {
   });
 
   it('fires onChange exactly when something changed', () => {
-    const info = worker();
+    const info = worker({ cwd: '/a' });
     expectChangesMatchState(new SpawnRegistry(), [
       (r: SpawnRegistry, pick: (n: number) => number) => { r.trackAgent(`claude-${pick(4)}`, info); },
       (r: SpawnRegistry, pick: (n: number) => number) => { r.untrackAgent(`claude-${pick(4)}`); },
-      (r: SpawnRegistry, pick: (n: number) => number) => { r.linkSession(`session-${pick(4)}`); },
+      (r: SpawnRegistry, pick: (n: number) => number) => { r.linkSession(`session-${pick(4)}`, pick(2) ? { taskId: 't1' } : { type: 'claude-code', cwd: '/a' }); },
       (r: SpawnRegistry) => { r.getSpawnedAgents(); r.getAgentRoleMap(); r.isProcessAlive('claude-1'); },
     ]);
   });

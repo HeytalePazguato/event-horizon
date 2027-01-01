@@ -206,6 +206,46 @@ describe('linkSession', () => {
     expect(registry.linkSession('s1', { type: 'claude-code', cwd: '/b' })).toBeNull();
     expect(registry.linkSession('s1', { type: 'claude-code', cwd: '/a/src' })).toBe('w1');
   });
+
+  it('guesses only with a known type and folder, and gives a guess no rights', () => {
+    const registry = new SpawnRegistry();
+    registry.trackAgent('w1', record({ cwd: '/a', taskId: '1.1', planId: 'p' }));
+    for (const hints of [{}, { type: 'claude-code' }, { cwd: '/a' }, { type: 'unknown', cwd: '/a' }, { planId: 'p', taskId: '1.2' }]) {
+      expect(registry.linkSession('stranger', hints)).toBeNull();
+    }
+    const known = { type: 'claude-code', cwd: '/a' };
+    expect(registry.linkSession('stranger', { ...known, planId: 'p', taskId: '1.2' })).toBe('w1');
+    expect(registry.findRecord('stranger')).toBeDefined();
+    expect(registry.findRecord('stranger', true)).toBeUndefined();
+
+    expect(registry.linkSession('worker', { ...known, planId: 'p', taskId: '1.1' })).toBe('w1');
+    expect(registry.findRecord('worker', true)?.taskId).toBe('1.1');
+    expect(registry.findRecord('stranger')).toBeUndefined();
+    expect(registry.linkSession('stranger', { planId: 'p', taskId: '1.1' })).toBeNull();
+    expect(registry.findRecord('w1', true)).toBeDefined();
+  });
+
+  it('confirms its own guess when the session names the task, also in another window', () => {
+    const registry = new SpawnRegistry();
+    registry.trackAgent('w1', record({ cwd: '/a', taskId: '1.1', planId: 'p' }));
+    registry.linkSession('worker', { type: 'claude-code', cwd: '/a' });
+    registry.linkSession('worker', { planId: 'p', taskId: '1.1' });
+    const other = new SpawnRegistry();
+    other.restore(JSON.parse(JSON.stringify(registry.serialize())));
+    expect(other.findRecord('worker', true)).toBeDefined();
+    other.restore({ ...registry.serialize(), confirmedSessions: undefined });
+    expect(other.findRecord('worker')).toBeDefined();
+    expect(other.findRecord('worker', true)).toBeUndefined();
+  });
+
+  it('does not take a task number for a name when two plans have it', () => {
+    const registry = new SpawnRegistry();
+    registry.trackAgent('w1', record({ taskId: '1.1', planId: 'p' }));
+    expect(registry.linkSession('s1', { taskId: '1.1' })).toBe('w1');
+    registry.trackAgent('w2', record({ taskId: '1.2', planId: 'p' }));
+    registry.trackAgent('w3', record({ taskId: '1.2', planId: 'q' }));
+    expect(registry.linkSession('s2', { taskId: '1.2' })).toBeNull();
+  });
 });
 
 describe('workers of several windows', () => {
@@ -320,7 +360,7 @@ describe('workers of several windows', () => {
     expect(a.workers.getSpawnedAgent('worker-b-1')).toMatchObject({ windowId: 'b', cwd: path.join(FOLDER.b, 'src') });
     const terminal = b.workers.getTerminal('worker-b-1')!;
     const [show, dispose] = [vi.spyOn(terminal, 'show'), vi.spyOn(terminal, 'dispose')];
-    a.workers.linkSession('session-1');
+    a.workers.linkSession('session-1', { type: 'claude-code', cwd: FOLDER.b });
     expect(await a.workers.showTerminal('session-1', true)).toBe('b');
     expect(show).toHaveBeenCalledWith(true);
 
@@ -328,6 +368,15 @@ describe('workers of several windows', () => {
     expect(dispose).toHaveBeenCalled();
     expect(list(a)).toEqual([]);
     expect(a.ended).toEqual([['worker-b-1', 'process-exit', ['session-1']]]);
+  });
+
+  it('passes on only the known fields of a request', async () => {
+    const { all: { b } } = createSession('b');
+    const open = b.inWindow.get('workers.spawn')!;
+    const extra = { envVars: { NODE_OPTIONS: '--require x' }, args: ['--evil'], role: 5, interactive: 'yes', request: { id: 1 } };
+    await open({ type: 'claude-code', opts: { ...task(FOLDER.b), model: 'opus', ...extra } });
+    expect(JSON.parse(JSON.stringify(b.started))).toEqual([{ ...task(FOLDER.b), model: 'opus', interactive: false }]);
+    expect(() => open({ type: 'claude-code', opts: {} })).toThrow('no prompt');
   });
 
   it('opens a worker without a window for its folder in the host, and stops all workers', async () => {
@@ -406,7 +455,7 @@ describe('workers of several windows', () => {
     const { all: { a }, lead, leave, join } = createSession('a', 'b');
     await lead('a');
     await a.workers.spawn('claude-code', task(FOLDER.b));
-    a.workers.linkSession('session-1');
+    a.workers.linkSession('session-1', { type: 'claude-code', cwd: FOLDER.b });
     leave('b');
     await vi.advanceTimersByTimeAsync(9_000);
     join('b');

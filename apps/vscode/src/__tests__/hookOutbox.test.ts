@@ -227,6 +227,7 @@ const hooks: Hook[] = SHELLS.flatMap((shell): Hook[] => {
     { name: 'Claude Code lock check', route: 'claude', shell, command: () => claudeCommand('PreToolUse', shell), payload: { hook_event_name: 'PreToolUse', session_id: 's1', tool_name: 'Edit', text: TEXT, tool_input: { file_path: '/w/a.ts' } }, type: 'tool.call' },
     { name: 'Cursor', route: 'cursor', shell, command: () => reportCommand(common, 'cursor', true, platform), payload: { hook_event_name: 'stop', conversation_id: 's1', text: TEXT }, type: 'task.complete' },
     { name: 'Copilot', route: 'copilot', shell, command: () => reportCommand(common, 'copilot', true, platform), payload: { hook_event_name: 'Stop', session_id: 's1', text: TEXT }, type: 'agent.idle' },
+    { name: 'Old OpenCode', route: 'opencode', shell, command: () => reportCommand(common, 'opencode', true, platform), payload: { event: 'session.idle', sessionId: 's1', text: TEXT }, type: 'agent.idle' },
   ];
 });
 

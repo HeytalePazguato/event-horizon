@@ -7,6 +7,7 @@
 import * as cp from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
+import { launch, resolveCommand, safeSearchEnv } from './programs.js';
 import { sameRoot } from './projectRoot.js';
 
 export interface WorktreeInfo {
@@ -142,10 +143,14 @@ export class WorktreeManager {
     for (const fn of this.listeners) fn();
   }
 
-  /** Execute a git command safely using execFile (no shell interpolation). */
+  /** Runs git without a shell, and never a program of that name in `cwd`. */
   private execGit(args: string[], cwd: string): Promise<string> {
     return new Promise((resolve, reject) => {
-      cp.execFile('git', args, { cwd, timeout: 30_000 }, (err, stdout) => {
+      const git = resolveCommand('git', cwd);
+      if (!git) throw new Error('git is not available in PATH');
+      const { bin, args: all, verbatimArgs } = launch(git, args);
+      const env = { ...process.env, ...git.env, ...safeSearchEnv() };
+      cp.execFile(bin, all, { cwd, env, timeout: 30_000, windowsVerbatimArguments: verbatimArgs }, (err, stdout) => {
         if (err) reject(err);
         else resolve(stdout.trim());
       });

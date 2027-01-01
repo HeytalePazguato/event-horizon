@@ -739,7 +739,8 @@ describe('two editors with old data', () => {
     const first = await startWindows(['a', 'b'], (id) => editors[id]);
     await until(() => mergedEditors() === 2, 'the data of both editors');
     expect(planNames(await sameState(first))).toEqual(['Plan of one', 'Plan of two']);
-    expect(Object.values(editors).map((editor) => editor.savedState!.eventServerToken)).toContain(startupToken);
+    // Other users of the computer may have read the tokens of earlier versions.
+    expect(Object.values(editors).map((editor) => editor.savedState!.eventServerToken)).not.toContain(startupToken);
     await closeOneByOne(first);
     const ids = () => afterRestart('storedEvents');
     expect(await ids()).toEqual(['old-both', 'old-one', 'old-two']);

@@ -1,5 +1,5 @@
 /**
- * The scripts that Claude Code, Cursor and Copilot run as hooks. They run in
+ * The scripts that Claude Code, Cursor, Copilot and old OpenCode setups run as hooks. They run in
  * the agents' processes, so they always succeed (only a held lock blocks a
  * tool), print nothing the agent did not ask for, and give up quickly.
  *
@@ -31,7 +31,8 @@ const MAX_AGE_DAYS = OUTBOX_MAX_AGE_MS / (24 * 60 * 60 * 1000);
  * Gives curl the agents' token, because arguments are visible in the process
  * list. curl runs in the folder of this file and gets only its name: Git Bash
  * would change non-ASCII characters of a path. Older versions of curl cannot
- * read a header from a file with -H, but all know --config.
+ * read a header from a file with -H, but all know --config. The OpenCode
+ * plugin reads the token from this file too.
  */
 const CURL_CONFIG = 'eh-curl.conf';
 export const CURL_AUTH = `--config ${CURL_CONFIG}`;
@@ -57,7 +58,7 @@ export function powershellCommand(dir: string, script: string, ...args: string[]
  * Reports to `/<route>` from an agent whose shell on Windows is not known.
  * Starting PowerShell this way works in cmd, PowerShell and Git Bash.
  */
-export function reportCommand(dir: string, route: 'cursor' | 'copilot', store = true, platform = process.platform): string {
+export function reportCommand(dir: string, route: 'cursor' | 'copilot' | 'opencode', store = true, platform = process.platform): string {
   return platform === 'win32'
     ? powershellCommand(dir, 'eh-hook.ps1', '-Route', route, ...(store ? [] : ['-NoStore']))
     // Without `|| true` a deleted script could block the agent: some shells then exit with 2.
@@ -156,7 +157,7 @@ case $1 in
     [ "$CODE" = 200 ] && printf '%s' "${'${REPLY%"$NL"*}'}"
     # The notice is lost, but the prompt is an event like any other.
     store_unless_taken "$CODE" claude > /dev/null 2>&1 ;;
-  /claude|/cursor|/copilot) report "${'${1#/}'}" "$2" > /dev/null 2>&1 ;;
+  /claude|/cursor|/copilot|/opencode) report "${'${1#/}'}" "$2" > /dev/null 2>&1 ;;
 esac
 exit 0
 `;
@@ -306,7 +307,7 @@ function Write-Utf8($stream, [string]$text) {
 /** Reports to `/<Route>`. With -Inbox it prints the prompt-submit notice instead. */
 export function buildHookPs1(port: number, token: string | null): string {
   return String.raw`# Event Horizon hook (PowerShell). Auto-generated, do not edit.
-param([switch]$Inbox, [ValidateSet('claude', 'cursor', 'copilot')][string]$Route = 'claude', [switch]$NoStore)
+param([switch]$Inbox, [ValidateSet('claude', 'cursor', 'copilot', 'opencode')][string]$Route = 'claude', [switch]$NoStore)
 ${ps1Report(port, token)}
 $task = $null
 $path = "/$Route"
@@ -414,16 +415,20 @@ async function replaceFile(file: string, content: string): Promise<void> {
 
 /** Writes the file for CURL_AUTH on its own, for a script that is not in this file. */
 export async function writeCurlConfig(dir: string, token: string | null): Promise<void> {
-  await replaceFile(path.join(dir, CURL_CONFIG), buildCurlConfig(token));
+  await writeScript(path.join(dir, CURL_CONFIG), buildCurlConfig(token));
 }
 
 /** Writes the scripts, readable only by the user because they contain the token. */
 export async function writeHookScripts(dir: string, port: number, token: string | null): Promise<void> {
   await ensureCommonFolder(dir);
   for (const [name, content] of Object.entries(hookScripts(port, token, process.platform))) {
-    const file = path.join(dir, name);
-    if (!(await isCurrent(file, content))) await replaceFile(file, content);
-    // Earlier versions made the scripts readable for everybody.
-    else await fs.promises.chmod(file, 0o600);
+    await writeScript(path.join(dir, name), content);
   }
+}
+
+/** Writes a script that only the user can read. */
+export async function writeScript(file: string, content: string): Promise<void> {
+  if (!(await isCurrent(file, content))) await replaceFile(file, content);
+  // Earlier versions made the scripts readable for everybody.
+  else await fs.promises.chmod(file, 0o600);
 }

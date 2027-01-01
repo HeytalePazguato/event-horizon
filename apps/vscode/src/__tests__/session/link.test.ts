@@ -341,6 +341,29 @@ describe('other versions and programs', () => {
 });
 
 describe('limits', () => {
+  it('admits 32 connections without a proof, and more after one of them ends', async () => {
+    const host = await startHost({ timing: { handshakeMs: 60_000 } });
+    // Joined windows do not count.
+    const first = await join(host.url, 'first');
+    const clients = Array.from({ length: 32 }, () => rawClient(host.url));
+    await Promise.all(clients.map(async (client, i) => {
+      await client.hello(`w${i}`);
+      await client.next('challenge');
+    }));
+    const refused = rawClient(host.url);
+    await until(() => refused.closed, 'refused connection');
+    expect(refused.received).toEqual([]);
+    expect(await createReplica().link.connect(host.url, KEY, info('late'))).toBe('unavailable');
+    expect(clients.some((client) => client.closed)).toBe(false);
+
+    clients[0].ws.terminate();
+    // The host notices the end a moment later.
+    let result = '';
+    while (result !== 'joined') result = await createReplica().link.connect(host.url, KEY, info('late'));
+    expect(host.link.windows().map((w) => w.windowId)).toEqual(['host', 'first', 'late']);
+    first.link.close();
+  });
+
   it('closes a socket without a completed proof', async () => {
     const host = await startHost({ timing: { handshakeMs: 50 } });
     const client = rawClient(host.url);

@@ -12,6 +12,8 @@ import { EH_PORT, assertPortNotBusy, pointsAtEh } from './port.js';
 import {
   buildHookPs1, buildLockCheckPs1, buildLockCheckSh, hookScriptsCurrent, powershellCommand, shCommand, writeHookScripts,
 } from './hookScripts.js';
+import { readJsonFile, writePrivateFile } from './setupFiles.js';
+import { updateLegacyOpenCodeConfigHooks } from './setupOpenCodeHooks.js';
 import { setupTelemetryEnv, removeTelemetryEnv } from './setupTelemetryEnv.js';
 import { setupStatusLine, removeStatusLine, findGitBash, type StatusLineMode } from './setupStatusLine.js';
 
@@ -75,9 +77,11 @@ function buildEhCommand(store = true): string {
     : `${shCommand(ehDir(), 'eh-hook.sh', '/claude', ...(store ? [] : ['no-store']))} > /dev/null 2>&1 || true`;
 }
 
-/** Writes the hook scripts to ~/.event-horizon with the current token. */
-export function ensureLockScripts(): Promise<void> {
-  return writeHookScripts(ehDir(), EH_PORT, getAuthToken());
+/** Runs at every start of a host: writes the hook scripts to ~/.event-horizon with the current token. */
+export async function ensureLockScripts(): Promise<void> {
+  await writeHookScripts(ehDir(), EH_PORT, getAuthToken());
+  // Here, because old commands can exist without the OpenCode plugin.
+  await updateLegacyOpenCodeConfigHooks();
 }
 
 /**
@@ -217,7 +221,7 @@ export async function removeClaudeCodeHooks(): Promise<void> {
       if (filtered.length > 0) cleaned[hookEvent] = filtered;
     }
     settings.hooks = cleaned;
-    await fsp.writeFile(settingsPath, JSON.stringify(settings, null, 2), 'utf8');
+    await writePrivateFile(settingsPath, JSON.stringify(settings, null, 2));
   } catch (e) {
     // File not found — nothing to remove; permission errors are worth surfacing
     const code = (e as NodeJS.ErrnoException)?.code;
@@ -235,16 +239,10 @@ export async function removeClaudeCodeHooks(): Promise<void> {
 export async function setupClaudeCodeHooks(): Promise<void> {
   assertPortNotBusy();
   // Before the hooks, which run these files.
-  await ensureLockScripts();
+  await writeHookScripts(ehDir(), EH_PORT, getAuthToken());
   const settingsPath = path.join(os.homedir(), '.claude', 'settings.json');
 
-  let settings: Record<string, unknown> = {};
-  try {
-    const raw = await fsp.readFile(settingsPath, 'utf8');
-    settings = JSON.parse(raw);
-  } catch {
-    // File doesn't exist or is invalid — start fresh
-  }
+  const settings = (await readJsonFile<Record<string, unknown>>(settingsPath)) ?? {};
 
   const existing = (settings.hooks ?? {}) as Record<string, unknown[]>;
   const merged: Record<string, unknown[]> = { ...existing };
@@ -276,7 +274,7 @@ export async function setupClaudeCodeHooks(): Promise<void> {
 
   const dir = path.dirname(settingsPath);
   await fsp.mkdir(dir, { recursive: true });
-  await fsp.writeFile(settingsPath, JSON.stringify(settings, null, 2), 'utf8');
+  await writePrivateFile(settingsPath, JSON.stringify(settings, null, 2));
 
   // OTel export to Event Horizon lives in the same file; keep it in step with the hooks.
   const telemetryEnabled = vscode.workspace.getConfiguration('eventHorizon').get<boolean>('claudeTelemetry.enabled', true);

@@ -5,7 +5,9 @@ import {
   buildProtectedResourceMetadata,
   buildAuthorizationServerMetadata,
   handleRegister,
+  handleAuthorize,
   handleToken,
+  isAllowedRedirect,
   validateAccessToken,
   JWT_TTL_SECONDS,
 } from '../mcpOAuth.js';
@@ -82,15 +84,14 @@ describe('mcpOAuth — metadata documents', () => {
 });
 
 describe('mcpOAuth — Dynamic Client Registration', () => {
-  it('returns a client_id and the startup token as client_secret', () => {
-    const result = handleRegister({}, SECRET);
+  it('registers a public client without a secret', () => {
+    const result = handleRegister({ token_endpoint_auth_method: 'client_secret_post', grant_types: ['authorization_code', 'refresh_token', 'client_credentials'] });
     expect(result.status).toBe(201);
     const r = result.response as Record<string, unknown>;
     expect(typeof r.client_id).toBe('string');
     expect((r.client_id as string).startsWith('eh-mcp-')).toBe(true);
-    expect(r.client_secret).toBe(SECRET);
-    expect(r.client_secret_expires_at).toBe(0);
-    // Defaults target the authorization_code flow (what Claude Code uses).
+    expect(r).not.toHaveProperty('client_secret');
+    expect(r.token_endpoint_auth_method).toBe('none');
     expect(r.grant_types).toEqual(['authorization_code', 'refresh_token']);
     expect(r.response_types).toEqual(['code']);
     expect(r.redirect_uris).toEqual([]);
@@ -104,13 +105,75 @@ describe('mcpOAuth — Dynamic Client Registration', () => {
       response_types: ['code'],
       token_endpoint_auth_method: 'none',
       scope: 'mcp',
-    }, SECRET);
+    });
     expect(result.status).toBe(201);
     const r = result.response as Record<string, unknown>;
     expect(r.redirect_uris).toEqual(['http://localhost:7777/callback']);
     expect(r.client_name).toBe('My MCP Client');
     expect(r.grant_types).toEqual(['authorization_code', 'refresh_token']);
     expect(r.token_endpoint_auth_method).toBe('none');
+  });
+});
+
+describe('mcpOAuth — redirect addresses', () => {
+  // As sent by VS Code 1.151, Cursor 3.17, OpenCode 1.19, Copilot CLI 1.0 and Claude Code.
+  it.each([
+    'http://127.0.0.1/', 'http://127.0.0.1:33418/', 'http://localhost:8787/callback',
+    'cursor://anysphere.cursor-mcp/oauth/callback', 'cursor://anysphere.cursor-mcp/oauth/user-event-horizon/callback',
+    'http://127.0.0.1:19876/mcp/oauth/callback', 'http://127.0.0.1:50123/', 'http://localhost:3118/callback',
+    'http://[::1]:5000/cb',
+  ])('allows %s', (uri) => {
+    expect(isAllowedRedirect(uri)).toBe(true);
+  });
+
+  it.each([
+    '', 'abc', 'http://evil.example/cb', 'https://evil.example/cb', 'http://localhost.evil.example/cb',
+    'http://localhost:1@evil.example/cb', 'http://user@localhost:1/cb', 'http://localhost:1/cb#x',
+    'cursor://evil.extension/oauth/callback', 'cursor://anysphere.cursor-mcp/other', 'javascript:alert(1)', 'file:///etc/passwd',
+  ])('refuses %j and sends nobody there', (uri) => {
+    const result = handleAuthorize(new URLSearchParams({
+      response_type: 'code', client_id: 'c', redirect_uri: uri, code_challenge: 'v', code_challenge_method: 'plain',
+    }));
+    expect(result.status).toBe(400);
+    expect(result.headers).toBeUndefined();
+    expect(handleRegister({ redirect_uris: [uri] })).toMatchObject({ status: 400, response: { error: 'invalid_redirect_uri' } });
+  });
+
+  it('registers the allowed ones of the addresses that VS Code sends', () => {
+    const result = handleRegister({
+      redirect_uris: ['https://insiders.vscode.dev/redirect', 'https://vscode.dev/redirect', 'http://127.0.0.1/', 'http://127.0.0.1:33418/'],
+    });
+    expect(result.status).toBe(201);
+    expect((result.response as { redirect_uris: string[] }).redirect_uris).toEqual(['http://127.0.0.1/', 'http://127.0.0.1:33418/']);
+  });
+});
+
+describe('mcpOAuth — clients registered by an earlier version', () => {
+  // Their secret is the startup token of that version, which may have been replaced since.
+  const old = { client_id: 'eh-mcp-0123456789abcdef', client_secret: 'token-of-an-earlier-version' };
+
+  it('can authorize with their client_id and the secret they got', () => {
+    const redirect_uri = 'http://127.0.0.1:33418/';
+    const answer = handleAuthorize(new URLSearchParams({
+      response_type: 'code', client_id: old.client_id, redirect_uri, code_challenge: 'v', code_challenge_method: 'plain',
+    }));
+    const code = new URL(answer.headers!.Location).searchParams.get('code');
+    const result = handleToken({ ...old, grant_type: 'authorization_code', code, redirect_uri, code_verifier: 'v' }, SECRET, ISSUER);
+    expect(result.status).toBe(200);
+  });
+
+  it('can refresh their token', () => {
+    const refresh_token = signJwt({ sub: old.client_id, iss: ISSUER, scope: 'mcp', token_use: 'refresh' }, SECRET);
+    const result = handleToken({ ...old, grant_type: 'refresh_token', refresh_token }, SECRET, ISSUER);
+    expect(result.status).toBe(200);
+    const { access_token } = result.response as { access_token: string };
+    expect(validateAccessToken(`Bearer ${access_token}`, SECRET).valid).toBe(true);
+  });
+
+  it('are told to authorize again when the startup token was replaced', () => {
+    const refresh_token = signJwt({ sub: old.client_id, iss: ISSUER, scope: 'mcp', token_use: 'refresh' }, old.client_secret);
+    expect(handleToken({ ...old, grant_type: 'refresh_token', refresh_token }, SECRET, ISSUER))
+      .toMatchObject({ status: 400, response: { error: 'invalid_grant' } });
   });
 });
 
@@ -165,7 +228,7 @@ describe('mcpOAuth — token endpoint', () => {
 
 describe('mcpOAuth — authorization_code + PKCE flow (S256)', () => {
   it('issues an auth code on /authorize and exchanges it for tokens', async () => {
-    const { handleAuthorize, _clearAuthCodes } = await import('../mcpOAuth.js');
+    const { _clearAuthCodes } = await import('../mcpOAuth.js');
     _clearAuthCodes();
     // S256: challenge = base64url(sha256(verifier))
     const crypto = await import('crypto');
@@ -206,7 +269,7 @@ describe('mcpOAuth — authorization_code + PKCE flow (S256)', () => {
   });
 
   it('rejects PKCE verification failure', async () => {
-    const { handleAuthorize, _clearAuthCodes } = await import('../mcpOAuth.js');
+    const { _clearAuthCodes } = await import('../mcpOAuth.js');
     _clearAuthCodes();
     const query = new URLSearchParams({
       response_type: 'code',
@@ -230,7 +293,7 @@ describe('mcpOAuth — authorization_code + PKCE flow (S256)', () => {
   });
 
   it('rejects reuse of a consumed auth code', async () => {
-    const { handleAuthorize, _clearAuthCodes } = await import('../mcpOAuth.js');
+    const { _clearAuthCodes } = await import('../mcpOAuth.js');
     _clearAuthCodes();
     const query = new URLSearchParams({
       response_type: 'code',
@@ -262,7 +325,7 @@ describe('mcpOAuth — authorization_code + PKCE flow (S256)', () => {
   });
 
   it('redirects with error on unsupported response_type (not code)', async () => {
-    const { handleAuthorize, _clearAuthCodes } = await import('../mcpOAuth.js');
+    const { _clearAuthCodes } = await import('../mcpOAuth.js');
     _clearAuthCodes();
     const query = new URLSearchParams({
       response_type: 'token',
@@ -280,7 +343,7 @@ describe('mcpOAuth — authorization_code + PKCE flow (S256)', () => {
   });
 
   it('rejects /authorize without PKCE code_challenge', async () => {
-    const { handleAuthorize, _clearAuthCodes } = await import('../mcpOAuth.js');
+    const { _clearAuthCodes } = await import('../mcpOAuth.js');
     _clearAuthCodes();
     const query = new URLSearchParams({
       response_type: 'code',
@@ -295,7 +358,7 @@ describe('mcpOAuth — authorization_code + PKCE flow (S256)', () => {
 
 describe('mcpOAuth — refresh_token flow', () => {
   it('refreshes an access token using a valid refresh_token', async () => {
-    const { handleAuthorize, _clearAuthCodes } = await import('../mcpOAuth.js');
+    const { _clearAuthCodes } = await import('../mcpOAuth.js');
     _clearAuthCodes();
     // First run the auth flow to get a refresh token.
     const query = new URLSearchParams({
@@ -353,6 +416,11 @@ describe('mcpOAuth — validateAccessToken', () => {
     const result = validateAccessToken('Basic dXNlcjpwYXNz', SECRET);
     expect(result.valid).toBe(false);
     expect(result.reason).toBe('missing_bearer');
+  });
+
+  it('rejects a refresh token', () => {
+    const token = signJwt({ sub: 'client-1', iss: ISSUER, token_use: 'refresh' }, SECRET);
+    expect(validateAccessToken(`Bearer ${token}`, SECRET)).toEqual({ valid: false, reason: 'refresh_token' });
   });
 
   it('rejects an empty Bearer value', () => {

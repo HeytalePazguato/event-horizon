@@ -596,6 +596,61 @@ describe('workers', () => {
   });
 });
 
+// ── Token ───────────────────────────────────────────────────────────────────
+
+describe('the token of an earlier version', () => {
+  const OLD = 'a'.repeat(48);
+  const status = async (token: string): Promise<number> => (await post('/events', agentEvent('agent.spawn'), token)).status;
+
+  async function sessionWithOldToken(): Promise<void> {
+    const window = await startHost('old');
+    window.managers.signingToken.set(OLD);
+    await window.session.stop();
+  }
+
+  it('is renewed once by the first host, and all windows have the new one', async () => {
+    await sessionWithOldToken();
+    const host = await startHost('a', { editor: 'old' });
+    const token = tokenOf(host);
+    expect(token).not.toBe(OLD);
+    expect([await status(OLD), await status(token)]).toEqual([401, 200]);
+    const replica = await startReplica('b');
+    expect([tokenOf(replica), replica.server.getAuthToken()]).toEqual([token, token]);
+
+    // Neither a takeover nor a later start renews it again.
+    await host.session.stop();
+    await replica.reaches('host');
+    expect([tokenOf(replica), await status(token)]).toEqual([token, 200]);
+    await replica.session.stop();
+    for (const id of ['c', 'd']) {
+      const next = await startHost(id, { editor: 'old' });
+      expect([tokenOf(next), next.server.getAuthToken()]).toEqual([token, token]);
+      await next.session.stop();
+    }
+  });
+
+  it('reaches a replica that joins while the first host starts', async () => {
+    await sessionWithOldToken();
+    const windows = [await createWindow('a', { editor: 'old' }), await createWindow('b', { editor: 'old' })];
+    for (const window of windows) window.session.start();
+    await until(() => windows.map((w) => w.role).sort().join() === 'host,replica', 'one host and one replica');
+    const token = tokenOf(windows.find((w) => w.role === 'host')!);
+    expect(token).not.toBe(OLD);
+    await until(() => windows.every((w) => tokenOf(w) === token && w.server.getAuthToken() === token), 'the new token everywhere');
+  });
+
+  it('is not renewed by a takeover, whose agents use it', async () => {
+    const host = await startHost('a');
+    const replica = await startReplica('b');
+    host.managers.signingToken.set(OLD);
+    await settled(host, replica);
+    await until(() => tokenOf(replica) === OLD, 'the old token in the replica');
+    await host.session.stop();
+    await replica.reaches('host');
+    expect([tokenOf(replica), await status(OLD)]).toEqual([OLD, 200]);
+  });
+});
+
 // ── Old data ────────────────────────────────────────────────────────────────
 
 describe('old data of the editors', () => {
@@ -615,20 +670,21 @@ describe('old data of the editors', () => {
 
   const planNames = (window: Window) => window.managers.plans.getAllPlans().map((p) => p.name).sort();
 
-  it('has plans and token of the first editor before it serves agents, and its history later', async () => {
+  it('has the plans of the first editor and a new token before it serves agents, and its history later', async () => {
     const editor = await oldEditor('one');
     const oldFile = path.join(root, 'one', DATABASE_FILE);
     const before = fs.readFileSync(oldFile);
     const window = await createWindow('a', editor);
     const atServing: string[][] = [];
     const setServing = vi.fn((value: boolean) => {
-      if (value) atServing.push([...planNames(window), tokenOf(window)]);
+      if (value) atServing.push([...planNames(window), window.server.getAuthToken()!]);
       window.server.setServing(value);
     });
     (window.session as unknown as { options: { server: object } }).options.server = { ...window.server, setServing };
     window.session.start();
     await window.reaches('host');
-    expect(atServing).toEqual([['Plan of one', tokenFrom('one')]]);
+    expect(atServing).toEqual([['Plan of one', tokenOf(window)]]);
+    expect(tokenOf(window)).toMatch(/^eh2_[0-9a-f]{48}$/);
 
     await until(() => path.basename(currentDir()) === 'generation-2', 'the old data is merged');
     await window.session.stop();
@@ -650,7 +706,8 @@ describe('old data of the editors', () => {
     const replica = await startReplica('b', await oldEditor('two'));
     await until(() => planNames(host).length === 2, 'the plan of the second editor');
     await until(() => planNames(replica).length === 2, 'the plan in the replica');
-    expect(tokenOf(replica)).toBe(tokenFrom('one'));
+    expect(tokenOf(replica)).toBe(tokenOf(host));
+    expect(tokenOf(host)).toMatch(/^eh2_/);
     await until(() => JSON.stringify(host.shown).includes('Plan of two'), 'the plan in the open tab');
     await host.session.stop();
     await (await replica.reaches('host')).opened();

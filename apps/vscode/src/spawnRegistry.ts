@@ -2,16 +2,15 @@
  * Spawn Registry — manages spawning AI agents in VS Code terminals.
  * Supports Claude Code, OpenCode, and Cursor via pluggable backends.
  *
- * Spawns use argv-style `cp.spawn(bin, args, { shell: false })` — no shell,
- * no escaping, no temp files. Windows shim files (.cmd / .bat / .ps1) are
- * detected and wrapped via `cmd.exe` or `powershell.exe` so the underlying
- * binary runs identically across platforms.
+ * Agents start without a shell (see programs.ts). A prompt goes through
+ * standard input where the CLI reads it there, and is else the last argument.
  */
 
 import * as vscode from 'vscode';
 import * as cp from 'child_process';
 import { createHash, randomUUID } from 'crypto';
 import * as fs from 'fs';
+import { launch, launchInTerminal, resolveCommand, safeSearchEnv, type ResolvedCommand } from './programs.js';
 import { isInside, realPath, sameRoot } from './projectRoot.js';
 
 // ── Interfaces ─────────────────────────────────────────────────────────────
@@ -23,7 +22,6 @@ export interface SpawnOpts {
   model?: string;
   planId?: string;
   taskId?: string;
-  envVars?: Record<string, string>;
   /** When 'worktree', create a git worktree before spawning and set cwd to it. */
   isolation?: 'none' | 'worktree';
   /**
@@ -136,6 +134,8 @@ export interface SpawnRegistryState {
   agents: Array<[string, SharedSpawnInfo]>;
   /** Session UUID → spawn ID. */
   sessionToSpawn: Array<[string, string]>;
+  /** The sessions among them whose link is more than a guess. */
+  confirmedSessions?: string[];
 }
 
 function withoutHandles(info: SpawnedAgentInfo): SharedSpawnInfo {
@@ -167,69 +167,30 @@ function overlap(a: string, b: string): boolean {
   return sameRoot(x, y) || isInside(x, y) || isInside(y, x);
 }
 
-// ── Cross-platform command resolution ───────────────────────────────────────
+// ── Command lines ───────────────────────────────────────────────────────────
 
-/**
- * A resolved CLI binary, ready to pass to `cp.spawn(bin, [...prefix, ...args])`.
- * On Windows, npm-installed CLIs are usually `.cmd` shim files which Node cannot
- * execute directly with `shell: false`. We detect those and wrap with `cmd.exe /c`.
- */
-export interface ResolvedCommand {
-  /** Binary to pass as the first arg to `cp.spawn`. */
-  bin: string;
-  /** Args that must precede the caller's args (for shim wrapping). Empty for direct execution. */
-  prefix: string[];
-  /** Underlying resolved path (for diagnostics). Same as `bin` when no wrapping is needed. */
-  fullPath: string;
-  /**
-   * When true, the command needs cmd.exe wrapping and the caller must use
-   * `buildFinalArgs()` to combine fullPath + user args into a single /c
-   * command string with correct quoting (paths with spaces, etc.).
-   */
-  wrapForCmd?: boolean;
+/** Names such as `opus`, `claude-opus-4-6[1m]`, `anthropic/claude-sonnet-4` or a Bedrock ARN. */
+const MODEL = /^[a-z0-9][\w.:/@[\]-]{0,199}$/i;
+
+/** How one CLI is called. */
+export interface CliCall {
+  /** Never contains the prompt, so it can be logged. */
+  args: string[];
+  prompt: string;
+  /** `stdin`: the CLI reads the prompt there. `argument`: it comes last on the command line. */
+  promptVia: 'stdin' | 'argument';
 }
 
 /**
- * Resolve a command name to a spawnable binary. Returns null when the command
- * is not on PATH. Handles Windows `.cmd`/`.bat`/`.ps1` shim files transparently.
+ * A prompt that a CLI cannot take for an option or one of its commands, such
+ * as `update`. Only those get a space in front, which changes nothing for the agent.
  */
-export async function resolveCommand(cmd: string): Promise<ResolvedCommand | null> {
-  const finder = process.platform === 'win32' ? 'where' : 'which';
-  const lines = await new Promise<string[]>((resolve) => {
-    cp.execFile(finder, [cmd], (err, stdout) => {
-      if (err) return resolve([]);
-      resolve(String(stdout).split(/\r?\n/).map((s) => s.trim()).filter((s) => s.length > 0));
-    });
-  });
-  if (lines.length === 0) return null;
+function asText(prompt: string, mayBeOption: boolean): string {
+  return /^[\w-]+$/.test(prompt) || (mayBeOption && prompt.startsWith('-')) ? ` ${prompt}` : prompt;
+}
 
-  // On Windows, `where` returns multiple matches (e.g. `opencode` and
-  // `opencode.cmd`). The extensionless entry is a Unix shell script that
-  // Node cannot execute with `shell: false`. Prefer the .cmd/.bat/.exe
-  // entry so the shim-wrapping logic below can kick in.
-  let fullPath = lines[0];
-  if (process.platform === 'win32' && lines.length > 1) {
-    const winExec = lines.find((l) => {
-      const lo = l.toLowerCase();
-      return lo.endsWith('.cmd') || lo.endsWith('.bat') || lo.endsWith('.exe') || lo.endsWith('.ps1');
-    });
-    if (winExec) fullPath = winExec;
-  }
-
-  if (process.platform === 'win32') {
-    const lower = fullPath.toLowerCase();
-    if (lower.endsWith('.cmd') || lower.endsWith('.bat')) {
-      return { bin: 'cmd.exe', prefix: ['/d', '/s', '/c'], fullPath, wrapForCmd: true };
-    }
-    if (lower.endsWith('.ps1')) {
-      return {
-        bin: 'powershell.exe',
-        prefix: ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', fullPath],
-        fullPath,
-      };
-    }
-  }
-  return { bin: fullPath, prefix: [], fullPath };
+function argvOf({ args, prompt, promptVia }: CliCall): string[] {
+  return promptVia === 'argument' ? [...args, prompt] : args;
 }
 
 // ── Stream-JSON failure parsing ─────────────────────────────────────────────
@@ -263,52 +224,6 @@ function parseStreamJsonFailure(stdoutTail: string): StreamJsonFailure {
   return result;
 }
 
-// ── cmd.exe argument escaping ───────────────────────────────────────────────
-
-/**
- * Escape a single argument for use inside a `cmd.exe /s /c "..."` command string.
- * Handles both C-runtime argv parsing (target program) and cmd.exe `%` expansion.
- */
-function escapeArgForCmd(arg: string): string {
-  if (arg === '') return '""';
-  // 1. Escape for C runtime: double backslashes before `"`, escape `"` → `\"`
-  let s = arg.replace(/(\\*)"/g, '$1$1\\"');
-  // Double trailing backslashes (they'd escape the closing quote)
-  s = s.replace(/(\\+)$/, '$1$1');
-  // 2. Wrap in double quotes
-  s = `"${s}"`;
-  // 3. Escape `%` for cmd.exe (the only metachar active inside double quotes)
-  s = s.replace(/%/g, '%%');
-  return s;
-}
-
-/**
- * Build the final args array for `cp.spawn` from a resolved command + user args.
- *
- * For cmd.exe-wrapped `.cmd`/`.bat` shims, combines `fullPath + userArgs` into a
- * single `/c` command string with correct quoting so **paths containing spaces**
- * work correctly. Returns `verbatimArgs: true` so the caller passes
- * `windowsVerbatimArguments: true` to `cp.spawn` (prevents Node from adding a
- * second layer of quotes that cmd.exe would mis-parse).
- *
- * For all other commands, simply spreads `[...prefix, ...userArgs]` unchanged.
- */
-export function buildFinalArgs(
-  resolved: ResolvedCommand,
-  userArgs: readonly string[],
-): { args: string[]; verbatimArgs?: boolean } {
-  if (!resolved.wrapForCmd) {
-    return { args: [...resolved.prefix, ...userArgs] };
-  }
-  // Build: cmd.exe /d /s /c ""fullPath" "arg1" "arg2 with spaces" ..."
-  // `/s /c` strips the outer quotes, leaving the inner quoting intact.
-  const parts = [resolved.fullPath, ...userArgs].map(escapeArgForCmd);
-  return {
-    args: ['/d', '/s', '/c', `"${parts.join(' ')}"`],
-    verbatimArgs: true,
-  };
-}
-
 // ── Spawn diagnostics output channel ────────────────────────────────────────
 
 let _agentOutputChannel: vscode.OutputChannel | null = null;
@@ -319,27 +234,20 @@ function agentOutputChannel(): vscode.OutputChannel {
   return _agentOutputChannel;
 }
 
-/** Redact long free-form strings (prompts) in argv for safe logging. */
-function redactArgsForLog(args: readonly string[]): string[] {
-  const REDACT_AFTER = new Set(['-p', '--prompt', '--append-system-prompt']);
-  return args.map((a, i) => {
-    const prev = i > 0 ? args[i - 1] : undefined;
-    if (prev && REDACT_AFTER.has(prev)) return `<${a.length} chars redacted>`;
-    return a;
-  });
+/** Replaces a prompt in the output of a CLI, also single lines of it and its JSON form. */
+function withoutPrompt(text: string, prompt: string): string {
+  const forms = [prompt, ...prompt.split(/\r?\n/)].map((part) => part.trim()).filter((part) => part.length >= 8);
+  const parts = forms.flatMap((part) => [part, JSON.stringify(part).slice(1, -1)]).sort((a, b) => b.length - a.length);
+  return parts.reduce((rest, part) => rest.split(part).join('<prompt>'), text);
 }
 
-function logSpawn(
-  agentId: string,
-  resolved: ResolvedCommand,
-  args: readonly string[],
-  cwd: string | undefined,
-): void {
+function logSpawn(agentId: string, resolved: ResolvedCommand, { args, prompt, promptVia }: CliCall, cwd: string | undefined): void {
   const ch = agentOutputChannel();
   ch.appendLine(`[${new Date().toISOString()}] spawn ${agentId}`);
   ch.appendLine(`  fullPath: ${resolved.fullPath}`);
-  if (resolved.prefix.length > 0) ch.appendLine(`  shimPrefix: ${JSON.stringify(resolved.prefix)}`);
-  ch.appendLine(`  args: ${JSON.stringify(redactArgsForLog(args))}`);
+  if (resolved.bin !== resolved.fullPath) ch.appendLine(`  starts: ${JSON.stringify([resolved.bin, ...resolved.prefix])}`);
+  ch.appendLine(`  args: ${JSON.stringify(args)}`);
+  ch.appendLine(`  prompt: ${prompt.length} characters, as ${promptVia === 'stdin' ? 'standard input' : 'last argument'}`);
   ch.appendLine(`  cwd: ${cwd ?? '(undefined)'}`);
 }
 
@@ -354,49 +262,45 @@ export interface SpawnedTerminalHandle {
 }
 
 /**
- * Spawn a binary with an argv array (no shell) and pipe its stdout/stderr into
- * a VS Code terminal via a Pseudoterminal. Returns the terminal AND the underlying
- * ChildProcess so the spawn registry can kill the real PID (not just dispose the
- * terminal).
+ * Starts a CLI without a shell and shows its output in a VS Code terminal via a
+ * Pseudoterminal. Returns the terminal AND the ChildProcess so the spawn registry
+ * can kill the real PID (not just dispose the terminal).
  *
- * Using `shell: false` means the binary is executed directly via `execve` (or the
- * Windows equivalent) and args flow as literal strings — no shell escaping, no
- * temp files, no cross-shell parse differences. Use `resolveCommand()` first to
- * get a `ResolvedCommand` that handles Windows shim files.
- *
- * stderr is duplicated to the `Event Horizon — Agents` output channel so a
- * terminal that dies instantly still leaves a debuggable trail.
+ * stderr is duplicated to the `Event Horizon — Agents` output channel, without
+ * the prompt, so a terminal that dies instantly still leaves a debuggable trail.
  */
 export function spawnWithTerminal(
-  bin: string,
-  args: readonly string[],
+  resolved: ResolvedCommand,
+  call: CliCall,
   opts: {
     cwd?: string;
-    env: NodeJS.ProcessEnv;
+    env: Record<string, string>;
     name: string;
     agentId?: string;
     onExit?: (code: number | null) => void;
-    /** When true, pass `windowsVerbatimArguments: true` to `cp.spawn` (for cmd.exe wrapping). */
-    verbatimArgs?: boolean;
   },
 ): SpawnedTerminalHandle {
+  const { bin, args, verbatimArgs } = launch(resolved, argvOf(call));
   const writeEmitter = new vscode.EventEmitter<string>();
   const closeEmitter = new vscode.EventEmitter<number | void>();
   const ch = agentOutputChannel();
   const logPrefix = opts.agentId ? `[${opts.agentId}]` : `[${opts.name}]`;
 
-  const child = cp.spawn(bin, args as string[], {
+  const child = cp.spawn(bin, args, {
     cwd: opts.cwd,
-    env: opts.env,
+    env: { ...process.env, ...resolved.env, ...opts.env },
     shell: false,
     windowsHide: true,
-    ...(opts.verbatimArgs ? { windowsVerbatimArguments: true } : {}),
+    ...(verbatimArgs ? { windowsVerbatimArguments: true } : {}),
   });
 
-  // Close stdin immediately — batch-mode agents receive their prompt via argv,
-  // not stdin. Leaving stdin open causes some CLIs (e.g. Claude Code) to wait
-  // for data that never arrives, printing a noisy warning before proceeding.
-  child.stdin?.end();
+  // A CLI that ends early does not read all of it; its exit tells more.
+  child.stdin?.on('error', () => { /* see above */ });
+  // Always closed, because some CLIs wait for more otherwise.
+  child.stdin?.end(call.promptVia === 'stdin' ? call.prompt : undefined);
+
+  child.stdout?.setEncoding('utf8');
+  child.stderr?.setEncoding('utf8');
 
   const toTerm = (buf: Buffer | string): string => {
     // VS Code pseudoterminal expects \r\n line endings
@@ -410,16 +314,33 @@ export function spawnWithTerminal(
   // is disposed before the user can read it.
   const TAIL_LIMIT = 8192;
   let stdoutTail = '';
+  let tailIsCut = false;
+  // Only whole lines are logged, so that no part of a prompt is missed.
+  let stderrRest = '';
+  const logStderr = (text: string): void => {
+    if (text) ch.append(`${logPrefix} stderr: ${withoutPrompt(text, call.prompt)}`);
+  };
 
   child.stdout?.on('data', (d) => {
     writeEmitter.fire(toTerm(d));
     const chunk = typeof d === 'string' ? d : d.toString('utf8');
-    stdoutTail = (stdoutTail + chunk).slice(-TAIL_LIMIT);
+    stdoutTail += chunk;
+    if (stdoutTail.length > TAIL_LIMIT) {
+      tailIsCut = true;
+      stdoutTail = stdoutTail.slice(-TAIL_LIMIT);
+    }
   });
   child.stderr?.on('data', (d) => {
     writeEmitter.fire(toTerm(d));
     // Mirror stderr to the output channel — survives terminal disposal
-    ch.append(`${logPrefix} stderr: ${typeof d === 'string' ? d : d.toString('utf8')}`);
+    stderrRest += typeof d === 'string' ? d : d.toString('utf8');
+    const end = stderrRest.lastIndexOf('\n') + 1;
+    logStderr(stderrRest.slice(0, end));
+    stderrRest = stderrRest.slice(end);
+  });
+  child.stderr?.on('end', () => {
+    logStderr(stderrRest && `${stderrRest}\n`);
+    stderrRest = '';
   });
 
   child.on('error', (err) => {
@@ -433,9 +354,10 @@ export function spawnWithTerminal(
     ch.appendLine(`${logPrefix} process exited with code ${code ?? 'null'}`);
     // On non-zero exit, dump the last chunk of stdout to the output channel.
     // This is the only way to capture stream-json errors from fast-failing agents.
-    if (code !== 0 && stdoutTail.length > 0) {
-      ch.appendLine(`${logPrefix} stdout (last ${stdoutTail.length} chars before exit):`);
-      ch.append(stdoutTail);
+    const tail = tailIsCut ? stdoutTail.slice(stdoutTail.indexOf('\n') + 1 || stdoutTail.length) : stdoutTail;
+    if (code !== 0 && tail.length > 0) {
+      ch.appendLine(`${logPrefix} stdout (last ${tail.length} chars before exit):`);
+      ch.append(withoutPrompt(tail, call.prompt));
       ch.appendLine('');
     }
     closeEmitter.fire(code ?? 0);
@@ -502,12 +424,13 @@ export class SpawnRegistry {
   private windows: WorkerWindows | null = null;
   /**
    * session UUID → spawn-time synthetic id. Populated when a worker's first
-   * MCP call reaches us (usually `eh_heartbeat` or `eh_claim_task`) — we match
-   * its unknown session UUID against the most-recently-spawned unlinked agent.
+   * MCP call reaches us (usually `eh_heartbeat` or `eh_claim_task`), see `linkSession`.
    * Without this map, `eh_stop_agent` called with a session UUID (which is all
    * `eh_list_agents` returns) would miss every spawn entry.
    */
   private sessionToSpawn = new Map<string, string>();
+  /** Sessions that named the task of their worker. All other links are guesses and give no rights. */
+  private confirmed = new Set<string>();
   private disposables: vscode.Disposable[] = [];
   private changeListeners: Array<() => void> = [];
   /**
@@ -564,6 +487,7 @@ export class SpawnRegistry {
     return {
       agents: [...this.spawnedAgents].map(([agentId, info]) => [agentId, withoutHandles(info)]),
       sessionToSpawn: [...this.sessionToSpawn],
+      confirmedSessions: [...this.confirmed],
     };
   }
 
@@ -574,6 +498,7 @@ export class SpawnRegistry {
   restore(data: Partial<SpawnRegistryState> | null | undefined): void {
     this.spawnedAgents = new Map((data?.agents ?? []).map(([agentId, info]) => [agentId, withoutHandles(info)]));
     this.sessionToSpawn = new Map(data?.sessionToSpawn ?? []);
+    this.confirmed = new Set(data?.confirmedSessions ?? []);
   }
 
   // ── The shared list ──
@@ -591,7 +516,7 @@ export class SpawnRegistry {
     const info = this.getSpawnedAgent(agentId);
     if (!info || !this.spawnedAgents.delete(agentId)) return;
     const sessions = [...this.sessionToSpawn].filter(([, spawnId]) => spawnId === agentId).map(([sessionId]) => sessionId);
-    for (const sessionId of sessions) this.sessionToSpawn.delete(sessionId);
+    for (const sessionId of sessions) this.unlink(sessionId);
     this.worktreeManager?.release(agentId);
     this.notifyChange();
     this.exitCallback?.(agentId, info, reason, sessions);
@@ -649,6 +574,8 @@ export class SpawnRegistry {
   /** Starts a worker in the window of its folder. Call it where the list is kept. */
   async spawn(type: string, opts: SpawnOpts): Promise<SpawnResult> {
     if (!this.backends.has(type)) return this.noBackend(type);
+    const refusal = this.badModel(type, opts);
+    if (refusal) return refusal;
     const { windows } = this;
     const key = requestKey(type, opts);
     const earlier = windows?.takeUnanswered(key);
@@ -708,13 +635,24 @@ export class SpawnRegistry {
   private async start(type: string, opts: SpawnOpts): Promise<SpawnResult> {
     const backend = this.backends.get(type);
     if (!backend) return this.noBackend(type);
+    const refusal = this.badModel(type, opts);
+    if (refusal) return refusal;
     if (!(await backend.isAvailable())) {
       return { agentId: '', type, status: 'unavailable', message: `${type} CLI is not available in PATH` };
     }
     if (opts.cwd && !fs.existsSync(opts.cwd)) {
       return { agentId: '', type, status: 'error', message: `The folder does not exist: ${opts.cwd}` };
     }
-    return backend.spawn(opts);
+    try {
+      return await backend.spawn(opts);
+    } catch (err) {
+      return { agentId: '', type, status: 'error', message: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  private badModel(type: string, { model }: SpawnOpts): SpawnResult | null {
+    if (!model || MODEL.test(model)) return null;
+    return { agentId: '', type, status: 'error', message: `Not a model name: ${JSON.stringify(model).slice(0, 100)}` };
   }
 
   private noBackend(type: string): SpawnResult {
@@ -724,9 +662,10 @@ export class SpawnRegistry {
   /**
    * Link a session UUID (the id that workers register with over MCP) to a
    * spawn-time synthetic id. Call this from MCP handlers that see worker-side
-   * calls (eh_heartbeat, eh_claim_task): we correlate the session with the
-   * unlinked spawn for its task, else with the most recent one. A spawn of
-   * another type or folder than that of the session is never used.
+   * calls (eh_heartbeat, eh_claim_task). A session that names the task of a
+   * worker is that worker. Without that, the most recent spawn of the same type
+   * and folder is a guess: good enough to find its terminal, but it gives no
+   * rights and makes way for the session that names the task.
    *
    * Returns the spawn id if linked, null otherwise.
    */
@@ -734,22 +673,39 @@ export class SpawnRegistry {
     if (this.spawnedAgents.has(sessionId)) return sessionId;
     const { type, cwd, planId, taskId } = hints;
     const linked = this.sessionToSpawn.get(sessionId);
-    const isForTask = (info: SharedSpawnInfo | undefined): boolean =>
-      !!taskId && info?.taskId === taskId && (!planId || !info.planId || info.planId === planId);
-    if (linked && (!taskId || isForTask(this.spawnedAgents.get(linked)))) return linked;
+    const knownType = type && type !== 'unknown' ? type : undefined;
+    const taken = new Set([...this.sessionToSpawn].filter(([id]) => id !== sessionId && this.confirmed.has(id)).map(([, spawnId]) => spawnId));
+    const forTask = [...this.spawnedAgents].filter(([spawnId, info]) => !!taskId && info.taskId === taskId
+      && (!planId || !info.planId || info.planId === planId)
+      && !taken.has(spawnId)
+      && (!knownType || info.type === knownType)
+      && (!cwd || !info.cwd || overlap(cwd, info.cwd))).map(([spawnId]) => spawnId);
+    // Without a plan, equal task numbers of two plans do not tell which one is meant.
+    const named = linked && forTask.includes(linked) ? linked : planId || forTask.length === 1 ? forTask[0] : undefined;
+    if (named) {
+      if (named === linked && this.confirmed.has(sessionId)) return linked;
+      for (const [other, spawnId] of [...this.sessionToSpawn]) if (spawnId === named) this.unlink(other);
+      this.sessionToSpawn.set(sessionId, named);
+      this.confirmed.add(sessionId);
+      this.notifyChange();
+      return named;
+    }
+    if (linked || !knownType || !cwd) return linked ?? null;
 
-    const taken = new Set(this.sessionToSpawn.values());
-    const free = [...this.spawnedAgents].filter(([spawnId, info]) => !taken.has(spawnId)
-      && (!type || type === 'unknown' || info.type === type)
-      && (!cwd || !info.cwd || overlap(cwd, info.cwd)));
-    // An older spawn is likely not the same agent, unless the task tells.
-    const recent = linked ? [] : free.filter(([, info]) => Date.now() - info.spawnedAt <= 5 * 60 * 1000);
-    const best = free.find(([, info]) => isForTask(info))
-      ?? recent.reduce<(typeof recent)[number] | undefined>((a, b) => (a && a[1].spawnedAt >= b[1].spawnedAt ? a : b), undefined);
-    if (!best) return linked ?? null;
-    this.sessionToSpawn.set(sessionId, best[0]);
+    const linkedSpawns = new Set(this.sessionToSpawn.values());
+    // An older spawn is likely not the same agent.
+    const [guess] = [...this.spawnedAgents].filter(([spawnId, info]) => !linkedSpawns.has(spawnId)
+      && info.type === knownType && !!info.cwd && overlap(cwd, info.cwd)
+      && Date.now() - info.spawnedAt <= 5 * 60 * 1000).sort(([, a], [, b]) => b.spawnedAt - a.spawnedAt);
+    if (!guess) return null;
+    this.sessionToSpawn.set(sessionId, guess[0]);
     this.notifyChange();
-    return best[0];
+    return guess[0];
+  }
+
+  private unlink(sessionId: string): void {
+    this.sessionToSpawn.delete(sessionId);
+    this.confirmed.delete(sessionId);
   }
 
   /** Lookup the spawn id for a given session UUID, if linked. */
@@ -854,8 +810,9 @@ export class SpawnRegistry {
     return this.spawnedAgents.has(agentId) || this.local.has(agentId) ? agentId : this.sessionToSpawn.get(agentId);
   }
 
-  /** Spawn record for a spawn id or a linked session UUID. */
-  findRecord(agentId: string): SpawnedAgentInfo | undefined {
+  /** Spawn record for a spawn id or a linked session UUID. Rights need `confirmedOnly`, because a link can be a guess. */
+  findRecord(agentId: string, confirmedOnly = false): SpawnedAgentInfo | undefined {
+    if (confirmedOnly && this.sessionToSpawn.has(agentId) && !this.confirmed.has(agentId)) return undefined;
     const spawnId = this.spawnIdOf(agentId);
     return spawnId ? this.getSpawnedAgent(spawnId) : undefined;
   }
@@ -926,7 +883,27 @@ export class SpawnRegistry {
   }
 }
 
+// ── What all spawners share ────────────────────────────────────────────────
+
+/** Variables for an agent, without those that it inherits. */
+function agentEnv(agentId: string, serverPort: number, token: string | null, { planId, taskId }: Partial<SpawnOpts> = {}): Record<string, string> {
+  return {
+    EH_AGENT_ID: agentId,
+    EH_API_URL: `http://127.0.0.1:${serverPort}`,
+    ...(token && { EH_AUTH_TOKEN: token }),
+    ...(planId && { EH_PLAN_ID: planId }),
+    ...(taskId && { EH_TASK_ID: taskId }),
+    ...safeSearchEnv(),
+  };
+}
+
+function workingFolder(opts: SpawnOpts): string | undefined {
+  return opts.cwd || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+}
+
 // ── Claude Code Spawner ────────────────────────────────────────────────────
+
+const CLAUDE_TOOLS = 'Edit,Write,Read,Grep,Glob,Bash,NotebookEdit,Skill,mcp__event-horizon__*';
 
 export class ClaudeCodeSpawner implements SpawnBackend {
   type = 'claude-code';
@@ -941,19 +918,12 @@ export class ClaudeCodeSpawner implements SpawnBackend {
   }
 
   async isAvailable(): Promise<boolean> {
-    return (await resolveCommand('claude')) !== null;
+    return resolveCommand('claude') !== null;
   }
 
-  /** Assemble the Claude CLI argv for a spawn (without any shim prefix). Exposed for tests. */
-  static buildArgs(opts: SpawnOpts, mode: 'batch' | 'interactive'): string[] {
-    const args: string[] = [];
-    if (mode === 'interactive') {
-      // Claude's interactive mode seeds the conversation from a positional prompt.
-      args.push(opts.prompt);
-    } else {
-      args.push('-p', opts.prompt, '--verbose', '--output-format', 'stream-json');
-    }
-    args.push('--allowedTools', 'Edit,Write,Read,Grep,Glob,Bash,NotebookEdit,Skill,mcp__event-horizon__*');
+  static buildCall(opts: SpawnOpts, mode: 'batch' | 'interactive'): CliCall {
+    const args = mode === 'batch' ? ['-p', '--verbose', '--output-format', 'stream-json'] : [];
+    args.push('--allowedTools', CLAUDE_TOOLS);
     if (opts.model) args.push('--model', opts.model);
     if (opts.role) {
       args.push(
@@ -961,7 +931,9 @@ export class ClaudeCodeSpawner implements SpawnBackend {
         `You are assigned the ${opts.role} role. Follow role-specific instructions from Event Horizon.`,
       );
     }
-    return args;
+    if (mode === 'batch') return { args, prompt: opts.prompt, promptVia: 'stdin' };
+    // Standard input is the keyboard here. `--` ends the options, but not the search for a command.
+    return { args: [...args, '--'], prompt: asText(opts.prompt, false), promptVia: 'argument' };
   }
 
   async spawn(opts: SpawnOpts): Promise<SpawnResult> {
@@ -969,35 +941,29 @@ export class ClaudeCodeSpawner implements SpawnBackend {
     const suffix = opts.interactive ? 'Interactive' : (opts.taskId ?? 'general');
     const terminalName = `\u2600\uFE0F Claude \u2014 ${opts.role ?? 'Worker'} (${suffix})`;
 
-    const resolved = await resolveCommand('claude');
+    const cwd = workingFolder(opts);
+    const resolved = resolveCommand('claude', cwd);
     if (!resolved) {
       return { agentId, type: this.type, status: 'unavailable', message: 'claude CLI is not available in PATH' };
     }
 
-    const args = ClaudeCodeSpawner.buildArgs(opts, opts.interactive ? 'interactive' : 'batch');
-    const cwd = opts.cwd || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-    const token = this.getAuthToken();
-    const env: Record<string, string> = {
-      EH_AGENT_ID: agentId,
-      EH_API_URL: `http://127.0.0.1:${this.serverPort}`,
-      ...(token ? { EH_AUTH_TOKEN: token } : {}),
-      ...(opts.planId ? { EH_PLAN_ID: opts.planId } : {}),
-      ...(opts.taskId ? { EH_TASK_ID: opts.taskId } : {}),
-      ...opts.envVars,
-    };
+    const call = ClaudeCodeSpawner.buildCall(opts, opts.interactive ? 'interactive' : 'batch');
+    const env = agentEnv(agentId, this.serverPort, this.getAuthToken(), opts);
 
-    logSpawn(agentId, resolved, args, cwd);
+    logSpawn(agentId, resolved, call, cwd);
 
     // Interactive mode: let VS Code run the CLI as the terminal's root process.
-    // `shellPath` + `shellArgs` avoids any user-shell layer entirely.
+    // `shellPath` + `shellArgs` avoids any user-shell layer.
     if (opts.interactive) {
-      const { args: shellArgs } = buildFinalArgs(resolved, args);
       const terminal = vscode.window.createTerminal({
         name: terminalName,
         cwd,
-        env: { ...process.env, ...env } as { [key: string]: string },
-        shellPath: resolved.bin,
-        shellArgs,
+        env: {
+          ...process.env,
+          ...Object.fromEntries(Object.entries(resolved.env ?? {}).map(([key, value]) => [key, value ?? null])),
+          ...env,
+        },
+        ...launchInTerminal(resolved, argvOf(call)),
         // Restored by the editor after a reload, it would run on without its window's registry.
         isTransient: true,
       });
@@ -1022,13 +988,11 @@ export class ClaudeCodeSpawner implements SpawnBackend {
     }
 
     const registry = this.registry;
-    const { args: finalArgs, verbatimArgs } = buildFinalArgs(resolved, args);
-    const handle = spawnWithTerminal(resolved.bin, finalArgs, {
+    const handle = spawnWithTerminal(resolved, call, {
       cwd,
-      env: { ...process.env, ...env },
+      env,
       name: terminalName,
       agentId,
-      verbatimArgs,
       onExit: (code) => {
         // Auto-remove from registry on natural exit (success or failure)
         if (registry.getSpawnedAgent(agentId)) {
@@ -1039,7 +1003,7 @@ export class ClaudeCodeSpawner implements SpawnBackend {
         if (code !== 0 && code !== null) {
           const failure = parseStreamJsonFailure(handle.getStdoutTail());
           const ch = agentOutputChannel();
-          ch.appendLine(`[${agentId}] failure analysis: auth=${failure.authFailed}, apiStatus=${failure.apiStatus}, msg=${failure.errorMessage}`);
+          ch.appendLine(`[${agentId}] failure analysis: auth=${failure.authFailed}, apiStatus=${failure.apiStatus}, msg=${withoutPrompt(failure.errorMessage ?? 'none', opts.prompt)}`);
 
           if (failure.authFailed) {
             const msg = 'Claude Code authentication expired. Re-authenticate in a terminal, then retry the spawn.';
@@ -1096,30 +1060,26 @@ export class ClaudeCodeSpawner implements SpawnBackend {
 
   async resume(agentId: string, sessionId: string, prompt: string): Promise<SpawnResult> {
     const terminalName = `\u2600\uFE0F Claude \u2014 Resume (${sessionId.slice(0, 8)})`;
-    const resolved = await resolveCommand('claude');
+    if (!/^\w[\w-]*$/.test(sessionId)) {
+      return { agentId, type: this.type, status: 'error', message: 'Not a session ID' };
+    }
+    const resolved = resolveCommand('claude');
     if (!resolved) {
       return { agentId, type: this.type, status: 'unavailable', message: 'claude CLI is not available in PATH' };
     }
 
-    const args: string[] = [
-      '--resume', sessionId,
-      '-p', prompt,
-      '--verbose', '--output-format', 'stream-json',
-      '--allowedTools', 'Edit,Write,Read,Grep,Glob,Bash,NotebookEdit,Skill,mcp__event-horizon__*',
-    ];
-
-    const token = this.getAuthToken();
-    const env: Record<string, string> = {
-      EH_AGENT_ID: agentId,
-      EH_API_URL: `http://127.0.0.1:${this.serverPort}`,
-      ...(token ? { EH_AUTH_TOKEN: token } : {}),
+    const call: CliCall = {
+      args: ['--resume', sessionId, '-p', '--verbose', '--output-format', 'stream-json', '--allowedTools', CLAUDE_TOOLS],
+      prompt,
+      promptVia: 'stdin',
     };
+    const env = agentEnv(agentId, this.serverPort, this.getAuthToken());
 
-    logSpawn(agentId, resolved, args, undefined);
+    logSpawn(agentId, resolved, call, undefined);
 
     const registry = this.registry;
-    const { terminal, process: child, pid } = spawnWithTerminal(resolved.bin, [...resolved.prefix, ...args], {
-      env: { ...process.env, ...env },
+    const { terminal, process: child, pid } = spawnWithTerminal(resolved, call, {
+      env,
       name: terminalName,
       agentId,
       onExit: () => {
@@ -1166,8 +1126,13 @@ export class OpenCodeSpawner implements SpawnBackend {
   }
 
   async isAvailable(): Promise<boolean> {
-    if ((await resolveCommand('opencode')) !== null) return true;
-    return (await resolveCommand('crush')) !== null;
+    if (resolveCommand('opencode') !== null) return true;
+    return resolveCommand('crush') !== null;
+  }
+
+  /** `opencode run` reads standard input unchanged. In an argument it would put quotes around the text. */
+  static buildCall({ prompt }: SpawnOpts): CliCall {
+    return { args: ['run', '--format', 'json'], prompt, promptVia: 'stdin' };
   }
 
   async spawn(opts: SpawnOpts): Promise<SpawnResult> {
@@ -1175,49 +1140,33 @@ export class OpenCodeSpawner implements SpawnBackend {
     const terminalName = `\uD83C\uDF3F OpenCode \u2014 ${opts.role ?? 'Worker'} (${opts.taskId ?? 'general'})`;
 
     // Prefer `opencode`, fall back to `crush` — resolve whichever is on PATH.
-    const resolved = (await resolveCommand('opencode')) ?? (await resolveCommand('crush'));
+    const cwd = workingFolder(opts);
+    const resolved = resolveCommand('opencode', cwd) ?? resolveCommand('crush', cwd);
     if (!resolved) {
       return { agentId, type: this.type, status: 'unavailable', message: 'opencode/crush CLI is not available in PATH' };
     }
 
-    // OpenCode CLI: `opencode run --format json "prompt"` — prompt is positional.
-    // Do NOT use `-p` (that's --password in OpenCode) or `-f` (--file).
-    const args: string[] = ['run', '--format', 'json', opts.prompt];
+    const call = OpenCodeSpawner.buildCall(opts);
 
-    const token = this.getAuthToken();
-    const env: Record<string, string> = {
-      EH_AGENT_ID: agentId,
-      EH_API_URL: `http://127.0.0.1:${this.serverPort}`,
-      ...(token ? { EH_AUTH_TOKEN: token } : {}),
-      ...(opts.planId ? { EH_PLAN_ID: opts.planId } : {}),
-      ...(opts.taskId ? { EH_TASK_ID: opts.taskId } : {}),
-      ...opts.envVars,
-    };
-    const cwd = opts.cwd || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const env = agentEnv(agentId, this.serverPort, this.getAuthToken(), opts);
 
-    logSpawn(agentId, resolved, args, cwd);
+    logSpawn(agentId, resolved, call, cwd);
 
     const registry = this.registry;
-    const { args: finalArgs, verbatimArgs } = buildFinalArgs(resolved, args);
-    const handle = spawnWithTerminal(resolved.bin, finalArgs, {
+    const { terminal, process: child, pid } = spawnWithTerminal(resolved, call, {
       cwd,
-      env: { ...process.env, ...env },
+      env,
       name: terminalName,
       agentId,
-      verbatimArgs,
       onExit: (code) => {
         if (registry.getSpawnedAgent(agentId)) {
           registry.untrackAgent(agentId);
         }
         if (code !== 0 && code !== null) {
-          const tail = handle.getStdoutTail();
-          const ch = agentOutputChannel();
-          ch.appendLine(`[${agentId}] exited ${code}, stdout tail: ${tail.slice(-500)}`);
           vscode.window.showErrorMessage(`OpenCode agent exited with code ${code}. Check "Event Horizon — Agents" output for details.`);
         }
       },
     });
-    const { terminal, process: child, pid } = handle;
 
     const focusSetting = vscode.workspace.getConfiguration('eventHorizon').get<string>('spawnTerminalFocus', 'focus-on-interaction');
     if (focusSetting === 'focus') {
@@ -1266,7 +1215,12 @@ export class CursorSpawner implements SpawnBackend {
   }
 
   async isAvailable(): Promise<boolean> {
-    return (await resolveCommand('cursor')) !== null;
+    return resolveCommand('cursor') !== null;
+  }
+
+  /** Nothing tells that the CLI reads standard input or knows `--`. */
+  static buildCall({ prompt }: SpawnOpts): CliCall {
+    return { args: ['--cli', '-p'], prompt: asText(prompt, true), promptVia: 'argument' };
   }
 
   async spawn(opts: SpawnOpts): Promise<SpawnResult> {
@@ -1283,47 +1237,33 @@ export class CursorSpawner implements SpawnBackend {
     const agentId = `cursor-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const terminalName = `\uD83D\uDC8E Cursor \u2014 ${opts.role ?? 'Worker'} (${opts.taskId ?? 'general'})`;
 
-    const resolved = await resolveCommand('cursor');
+    const cwd = workingFolder(opts);
+    const resolved = resolveCommand('cursor', cwd);
     if (!resolved) {
       return { agentId, type: this.type, status: 'unavailable', message: 'cursor CLI is not available in PATH' };
     }
 
-    const args: string[] = ['--cli', '-p', opts.prompt];
+    const call = CursorSpawner.buildCall(opts);
 
-    const token = this.getAuthToken();
-    const env: Record<string, string> = {
-      EH_AGENT_ID: agentId,
-      EH_API_URL: `http://127.0.0.1:${this.serverPort}`,
-      ...(token ? { EH_AUTH_TOKEN: token } : {}),
-      ...(opts.planId ? { EH_PLAN_ID: opts.planId } : {}),
-      ...(opts.taskId ? { EH_TASK_ID: opts.taskId } : {}),
-      ...opts.envVars,
-    };
-    const cwd = opts.cwd || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const env = agentEnv(agentId, this.serverPort, this.getAuthToken(), opts);
 
-    logSpawn(agentId, resolved, args, cwd);
+    logSpawn(agentId, resolved, call, cwd);
 
     const registry = this.registry;
-    const { args: finalArgs, verbatimArgs } = buildFinalArgs(resolved, args);
-    const handle = spawnWithTerminal(resolved.bin, finalArgs, {
+    const { terminal, process: child, pid } = spawnWithTerminal(resolved, call, {
       cwd,
-      env: { ...process.env, ...env },
+      env,
       name: terminalName,
       agentId,
-      verbatimArgs,
       onExit: (code) => {
         if (registry.getSpawnedAgent(agentId)) {
           registry.untrackAgent(agentId);
         }
         if (code !== 0 && code !== null) {
-          const tail = handle.getStdoutTail();
-          const ch = agentOutputChannel();
-          ch.appendLine(`[${agentId}] exited ${code}, stdout tail: ${tail.slice(-500)}`);
           vscode.window.showErrorMessage(`Cursor agent exited with code ${code}. Check "Event Horizon — Agents" output for details.`);
         }
       },
     });
-    const { terminal, process: child, pid } = handle;
 
     const focusSetting = vscode.workspace.getConfiguration('eventHorizon').get<string>('spawnTerminalFocus', 'focus-on-interaction');
     if (focusSetting === 'focus') {

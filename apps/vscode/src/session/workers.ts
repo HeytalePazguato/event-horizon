@@ -40,6 +40,27 @@ export interface SessionWorkersOptions {
 
 const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
+/** The known fields of a request from another window, if they have the right type. */
+function spawnOptsFrom(value: unknown): SpawnOpts {
+  const from = (value ?? {}) as Record<string, unknown>;
+  const text = (key: string): string | undefined => (typeof from[key] === 'string' ? from[key] : undefined);
+  const prompt = text('prompt');
+  if (prompt === undefined) throw new Error('The request for a worker has no prompt.');
+  const { id, key } = (from.request ?? {}) as Partial<SpawnRequest>;
+  return {
+    prompt,
+    role: text('role'),
+    cwd: text('cwd'),
+    model: text('model'),
+    planId: text('planId'),
+    taskId: text('taskId'),
+    isolation: from.isolation === 'worktree' || from.isolation === 'none' ? from.isolation : undefined,
+    interactive: from.interactive === true,
+    spawnedBy: text('spawnedBy'),
+    request: typeof id === 'string' && typeof key === 'string' ? { id, key } : undefined,
+  };
+}
+
 export class SessionWorkers implements WorkerWindows {
   readonly windowId: string;
   private readonly workers: SpawnRegistry;
@@ -68,8 +89,8 @@ export class SessionWorkers implements WorkerWindows {
     this.returnMs = returnMs;
     requests.handle(REPORT, (report, from) => this.receive(from, report as WorkerReport));
     requests.handleInWindow(SPAWN, (params) => {
-      const { type, opts } = params as { type: string; opts: SpawnOpts };
-      return workers.open(type, opts);
+      const { type, opts } = params as { type: string; opts: unknown };
+      return workers.open(type, spawnOptsFrom(opts));
     });
     requests.handleInWindow(STOP, (agentId) => workers.stopHere(agentId as string));
     requests.handleInWindow(SHOW, (params) => {

@@ -1,16 +1,27 @@
 // Shared transport for the OpenCode plugins (v1 and v2).
-// The installer substitutes the token placeholder below when it writes the plugin to disk.
+// The token stays in the private folder of Event Horizon and is read for every
+// request, so a new one needs no restart of OpenCode.
 // No subprocesses: the token must never reach the process table via argv.
 
 import { EH_PORT } from '../../../src/port';
 
 const BASE_URL = `http://127.0.0.1:${EH_PORT}`;
-const AUTH_TOKEN = '__EH_AUTH_TOKEN__';
 const TIMEOUT_MS = 2000;
 
-const AUTH_HEADERS: Record<string, string> = AUTH_TOKEN
-  ? { 'Content-Type': 'application/json', Authorization: 'Bearer ' + AUTH_TOKEN }
-  : { 'Content-Type': 'application/json' };
+function headers(): Record<string, string> {
+  const result: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (!modules) return result;
+  const [fs, os, path] = modules;
+  try {
+    // Written by src/hookScripts.ts.
+    const config = fs.readFileSync(path.join(os.homedir(), '.event-horizon', 'eh-curl.conf'), 'utf8');
+    const bearer = config.match(/^header = "Authorization: (.*)"$/m)?.[1];
+    if (bearer) result.Authorization = bearer.replace(/\\(.)/g, '$1');
+  } catch {
+    // Without the file the server refuses the request.
+  }
+  return result;
+}
 
 export type EventExtra = Record<string, unknown>;
 
@@ -20,10 +31,14 @@ interface Report {
   body: string;
 }
 
+let lastTime = 0;
+
 function createReport(eventName: string, extra?: EventExtra): Report {
   const c = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto;
   const id = c?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}0000`;
-  return { id, time: Date.now(), body: JSON.stringify({ event: eventName, ...extra }) };
+  // Stored reports are delivered in the order of their times, so no two are equal.
+  lastTime = Math.max(Date.now(), lastTime + 1);
+  return { id, time: lastTime, body: JSON.stringify({ event: eventName, ...extra }) };
 }
 
 /**
@@ -32,10 +47,12 @@ function createReport(eventName: string, extra?: EventExtra): Report {
  * repeated.
  */
 async function post(report: Report, keepalive = false): Promise<boolean> {
+  // No await once they are loaded: a request during shutdown must start at once.
+  if (!modules) await loading;
   try {
     const resp = await fetch(`${BASE_URL}/opencode`, {
       method: 'POST',
-      headers: { ...AUTH_HEADERS, 'X-EH-Report-Id': report.id },
+      headers: { ...headers(), 'X-EH-Report-Id': report.id },
       body: report.body,
       keepalive,
       signal: AbortSignal.timeout(TIMEOUT_MS),
@@ -89,9 +106,9 @@ export function sendFinal(eventName: string, extra?: EventExtra): void {
 type Modules = [typeof import('node:fs'), typeof import('node:os'), typeof import('node:path')];
 let modules: Modules | undefined;
 // Loaded at once because storing during shutdown must not wait for anything.
-void Promise.all([import('node:fs'), import('node:os'), import('node:path')]).then(
+const loading = Promise.all([import('node:fs'), import('node:os'), import('node:path')]).then(
   (loaded) => { modules = loaded; },
-  () => { /* without file access nothing is stored */ },
+  () => { /* without file access there is no token, and nothing is stored */ },
 );
 
 // The same limits as in src/hookOutbox.ts, whose Node imports must stay out of this bundle.
@@ -141,10 +158,11 @@ function remove(file: string): void {
 
 /** Throws if another agent holds the lock; network errors are ignored (EH may not be running). */
 export async function checkLock(filePath: string, agentId: string, agentName: string): Promise<void> {
+  if (!modules) await loading;
   try {
     const resp = await fetch(`${BASE_URL}/lock`, {
       method: 'POST',
-      headers: AUTH_HEADERS,
+      headers: headers(),
       body: JSON.stringify({ action: 'check', filePath, agentId, agentName }),
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
@@ -162,10 +180,11 @@ export async function checkLock(filePath: string, agentId: string, agentName: st
 }
 
 export async function releaseLock(filePath: string, agentId: string): Promise<void> {
+  if (!modules) await loading;
   try {
     await fetch(`${BASE_URL}/lock`, {
       method: 'POST',
-      headers: AUTH_HEADERS,
+      headers: headers(),
       body: JSON.stringify({ action: 'release', filePath, agentId }),
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });

@@ -1214,7 +1214,8 @@ export class McpServer {
     const { planBoardManager, spawnRegistry } = this.deps;
     const plans = target.plan ? [target.plan] : planBoardManager.getAllPlans()
       .filter((p) => p.status === 'active' && target.roots.some((root) => p.projectRoot && sameRoot(root, p.projectRoot)));
-    const worker = spawnRegistry?.findRecord(agentId);
+    // A link that is only a guess gives no rights.
+    const worker = spawnRegistry?.findRecord(agentId, true);
     return plans.some(({ id, orchestratorAgentId, tasks }) => orchestratorAgentId === agentId
       // Agents of other workspaces cannot claim a task, so the orchestrator gave it to them.
       || tasks.some((task) => task.assignee === agentId)
@@ -1512,7 +1513,9 @@ export class McpServer {
 
   /**
    * Links a session to the spawned worker it probably is, so that it can be
-   * stopped and its tasks released. An orchestrator is not taken for a worker.
+   * stopped and its tasks released. The plan for which the worker was started
+   * counts only if the session names its task. An orchestrator is not taken for
+   * a worker.
    */
   private linkWorker(agentId: string, planId?: string, taskId?: string): void {
     if (this.deps.planBoardManager.getAllOrchestratorAgentIds().has(agentId)) return;

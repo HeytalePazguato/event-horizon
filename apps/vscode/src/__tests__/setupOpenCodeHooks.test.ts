@@ -3,7 +3,7 @@
  *
  * v1 and v2 OpenCode load incompatible plugin shapes (v1: default-exported
  * function; v2: `{ id, setup }` literal). The installer must detect the major,
- * write the matching bundle with the auth token substituted, flag a v1 file as
+ * write the matching bundle without the auth token, flag a v1 file as
  * stale once OpenCode reports v2, and never touch ~/.config/opencode/package.json.
  *
  * `os.homedir()` is redirected to a throwaway temp dir so the real user config
@@ -25,17 +25,6 @@ vi.mock('os', async (importOriginal) => {
 });
 
 vi.mock('../eventServer.js', () => ({ getAuthToken: () => state.token }));
-
-// Record every path the installer writes, while still writing for real.
-const writes = vi.hoisted(() => [] as string[]);
-vi.mock('fs/promises', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('fs/promises')>();
-  const writeFile = ((file: Parameters<typeof actual.writeFile>[0], ...rest: unknown[]) => {
-    writes.push(String(file));
-    return (actual.writeFile as (...a: unknown[]) => Promise<void>)(file, ...rest);
-  }) as typeof actual.writeFile;
-  return { ...actual, writeFile, default: { ...actual, writeFile } };
-});
 
 import {
   detectOpenCodeMajor,
@@ -93,24 +82,17 @@ describe('parseOpenCodeMajor / detectOpenCodeMajor', () => {
 });
 
 describe('buildPluginSource', () => {
-  it('substitutes the token and drops the placeholder', () => {
+  it('starts with the marker', () => {
     for (const major of [1, 2] as const) {
-      const src = buildPluginSource(major, 'tok-abc123');
-      expect(src).toContain('AUTH_TOKEN = "tok-abc123"');
-      expect(src).not.toContain('__EH_AUTH_TOKEN__');
-      expect(src.startsWith('// @event-horizon/opencode-plugin')).toBe(true);
+      expect(buildPluginSource(major).startsWith('// @event-horizon/opencode-plugin')).toBe(true);
     }
   });
 
   it('picks the shape per major', () => {
-    expect(buildPluginSource(1, 't')).toMatch(V1_FUNCTION);
-    expect(buildPluginSource(1, 't')).not.toMatch(V2_LITERAL);
-    expect(buildPluginSource(2, 't')).toMatch(V2_LITERAL);
-    expect(buildPluginSource(2, 't')).not.toMatch(V1_FUNCTION);
-  });
-
-  it('cannot break out of the string literal with a hostile token', () => {
-    expect(buildPluginSource(2, 'a"b\\c')).toContain('AUTH_TOKEN = "a\\"b\\\\c"');
+    expect(buildPluginSource(1)).toMatch(V1_FUNCTION);
+    expect(buildPluginSource(1)).not.toMatch(V2_LITERAL);
+    expect(buildPluginSource(2)).toMatch(V2_LITERAL);
+    expect(buildPluginSource(2)).not.toMatch(V1_FUNCTION);
   });
 });
 
@@ -120,8 +102,8 @@ describe('setupOpenCodeHooks', () => {
     expect(result).toEqual({ detected: 1, written: 1 });
     const src = await readPlugin();
     expect(src).toMatch(V1_FUNCTION);
-    expect(src).toContain('AUTH_TOKEN = "tok-abc123"');
-    expect(src).not.toContain('__EH_AUTH_TOKEN__');
+    expect(src).not.toContain('tok-abc123');
+    expect(await fsp.readFile(path.join(state.home, '.event-horizon', 'eh-curl.conf'), 'utf8')).toContain('tok-abc123');
     expect(await isOpenCodeHooksInstalled()).toBe(true);
   });
 
@@ -130,7 +112,7 @@ describe('setupOpenCodeHooks', () => {
     expect(result).toEqual({ detected: 2, written: 2 });
     const src = await readPlugin();
     expect(src).toMatch(V2_LITERAL);
-    expect(src).not.toContain('__EH_AUTH_TOKEN__');
+    expect(src).not.toContain('tok-abc123');
   });
 
   it('falls back to v1 when the version cannot be detected', async () => {
@@ -146,12 +128,11 @@ describe('setupOpenCodeHooks', () => {
     expect(await readPlugin()).toMatch(V2_LITERAL);
   });
 
-  it('writes an empty token when the server has none, still without the placeholder', async () => {
+  it('works without a token', async () => {
     state.token = null;
     await setupOpenCodeHooks(versionIs('2.1.1'));
-    const src = await readPlugin();
-    expect(src).toContain('AUTH_TOKEN = ""');
-    expect(src).not.toContain('__EH_AUTH_TOKEN__');
+    expect(await readPlugin()).toMatch(V2_LITERAL);
+    expect(await hasStaleOpenCodeHooks(versionIs('2.1.1'))).toBe(false);
   });
 
   it('never writes package.json and leaves the user one byte-for-byte', async () => {
@@ -159,14 +140,14 @@ describe('setupOpenCodeHooks', () => {
     const pkgPath = path.join(configDir(), 'package.json');
     const original = '{\n  "dependencies": { "@opencode-ai/plugin": "1.2.27" }\n}\n';
     await fsp.writeFile(pkgPath, original, 'utf8');
-    writes.length = 0;
+    const { ino: inode, mtimeMs } = await fsp.stat(pkgPath);
 
     await setupOpenCodeHooks(versionIs('1.19.1'));
     await setupOpenCodeHooks(versionIs('2.1.1'));
 
     expect(await fsp.readFile(pkgPath, 'utf8')).toBe(original);
-    expect(writes.length).toBeGreaterThan(0);
-    expect(writes.some((p) => p.endsWith('package.json'))).toBe(false);
+    expect((await fsp.stat(pkgPath)).ino).toBe(inode);
+    expect((await fsp.stat(pkgPath)).mtimeMs).toBe(mtimeMs);
   });
 
   it('does not create package.json when none exists', async () => {

@@ -28,8 +28,12 @@ const AGENT_EVENT = 'agent-event';
 /** How long agents wait for stored reports to be processed before newer ones. */
 const DRAIN_TAKEOVER_MS = 200;
 const DRAIN_FIRST_START_MS = 1000;
-/** How long the first host waits for the token that agents of another editor already use. */
-const TOKEN_MS = 300;
+/**
+ * Every token starts with it. Versions before 3.5.0 also wrote theirs to files
+ * and command lines that other users of the computer could read, so a token
+ * without it is replaced. A new prefix would replace everybody's token again.
+ */
+const TOKEN_PREFIX = 'eh2_';
 const DRAIN_INTERVAL_MS = 5000;
 const WATCH_DELAY_MS = 50;
 /** What the services still do after they have saved everything must not hold the port. */
@@ -272,9 +276,10 @@ export class SharedSession {
     this.options.applySettings();
     this.preparing = !takeover;
     this.offer(this.options.legacySource());
-    if (!managers.signingToken.get()) {
-      if (link.windows().length > 1) await this.waitForToken(signal);
-      if (!managers.signingToken.get()) managers.signingToken.set(randomBytes(24).toString('hex'));
+    const token = managers.signingToken.get();
+    // A takeover keeps any token, because agents and windows are using it.
+    if (!token || (!takeover && !token.startsWith(TOKEN_PREFIX))) {
+      managers.signingToken.set(TOKEN_PREFIX + randomBytes(24).toString('hex'));
     }
     this.preparing = false;
     this.useToken();
@@ -327,11 +332,6 @@ export class SharedSession {
     } catch (err) {
       console.warn('[Event Horizon] Could not save the session state:', err);
     }
-  }
-
-  private async waitForToken(signal: AbortSignal): Promise<void> {
-    const deadline = Date.now() + TOKEN_MS;
-    while (!signal.aborted && !this.options.managers.signingToken.get() && Date.now() < deadline) await pause(10);
   }
 
   private useToken(): void {

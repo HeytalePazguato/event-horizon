@@ -95,11 +95,11 @@ describe.each(OLD_PORTS)('hook files written for port %i', (port) => {
     for (const target of [claudeSettings(), cursorHooks(), copilotHooks(), openCodePlugin(), openCodeConfig()]) {
       expect(read(target)).not.toContain(String(port));
     }
-    // The hooks of Claude Code, Cursor and Copilot run scripts, which contain the port.
-    for (const target of [hookScript(), openCodePlugin(), openCodeConfig()]) {
+    // All other hooks run scripts, which contain the port.
+    for (const target of [hookScript(), openCodePlugin()]) {
       expect(read(target)).toContain(String(EH_PORT));
     }
-    for (const target of [claudeSettings(), cursorHooks(), copilotHooks()]) {
+    for (const target of [claudeSettings(), cursorHooks(), copilotHooks(), openCodeConfig()]) {
       expect(read(target)).toContain('.event-horizon/eh-hook.');
     }
     expect(await claude.hasStaleClaudeCodeHooks()).toBe(false);

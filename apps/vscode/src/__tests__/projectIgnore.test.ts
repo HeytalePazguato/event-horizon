@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createProjectIgnore } from '../projectIgnore';
 
 let dir: string;
@@ -32,6 +32,22 @@ describe('createProjectIgnore', () => {
     const part = project('repo/part', '*.tmp\n');
     for (const folders of [[part], []]) expect(createProjectIgnore(() => folders)(path.join(part, 'x.local'))).toBe(true);
     expect(createProjectIgnore(() => [part])(path.join(part, 'x.tmp'))).toBe(true);
+  });
+
+  it('takes every file as ignored when the rules cannot be used', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const large = project('large', 'x'.repeat(1_048_577));
+    const folder = project('folder');
+    fs.mkdirSync(path.join(folder, '.gitignore'));
+    for (const root of [large, folder]) {
+      const isIgnored = createProjectIgnore(() => [root]);
+      expect(isIgnored(path.join(root, 'a.ts'))).toBe(true);
+      expect(isIgnored(path.join(root, 'b.ts'))).toBe(true);
+    }
+    expect(warn).toHaveBeenCalledTimes(2);
+    const allowed = project('allowed', `*.local\n#${'x'.repeat(1_000_000)}`);
+    expect(createProjectIgnore(() => [allowed])(path.join(allowed, 'a.ts'))).toBe(false);
+    warn.mockRestore();
   });
 
   it('follows changes of the folders and of the rules', () => {

@@ -21,6 +21,7 @@ import { AgentLifecycleManager, type DeathSignal } from './agentLifecycle';
 import { ensureBundledSkills } from './bundledSkills';
 import { costSampleFromEvent, type CostSample } from './costTracker';
 import { COST_SOURCE_PRECEDENCE } from './costResolver';
+import { RefusedFileError } from './boundedFile';
 import { CrossAgentCorrelator } from './crossAgentCorrelator';
 import { DatabaseFile } from './databaseFile';
 import { EventSearchEngine } from './eventSearch';
@@ -37,6 +38,7 @@ import { TelemetryStore } from './otlp/telemetryStore';
 import { EventHorizonDB } from './persistence';
 import { PlanEditAuthority } from './planEditAuthority';
 import { PlanFileWatcher, type WatchFactory } from './planFileWatcher';
+import { readPlanFile, writePlanFile } from './planPathResolver';
 import { PlanWriteBack } from './planWriteBack';
 import { pathKey, resolveFormerRoot, resolveProjectRoot, sameRoot } from './projectRoot';
 import { ProjectEventBridge, syncKnowledge, type GraphSink } from './projectGraph/eventBridge';
@@ -288,6 +290,14 @@ function editorWindow(folders: () => string[]): Pick<WindowRegistry, 'sameWorksp
 }
 
 /** One failing step must not keep the others from running. */
+/** OpenCode runs on this computer. Any other address in a report is not used. */
+function isLoopbackUrl(value: unknown): value is string {
+  if (typeof value !== 'string' || !URL.canParse(value)) return false;
+  const { protocol, hostname } = new URL(value);
+  return (protocol === 'http:' || protocol === 'https:')
+    && (hostname === 'localhost' || hostname === '[::1]' || /^127(\.\d+){3}$/.test(hostname));
+}
+
 function attempt(what: string, step: () => void): void {
   try {
     step();
@@ -866,11 +876,11 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
     if (event.agentType === 'copilot' && event.type === 'agent.idle') readCopilotTokens(event);
     if (event.agentType === 'claude-code') watchTranscript(event);
     // Subagents of OpenCode come from its plugin; OpenCodeSSEWatcher is not connected.
-    if (event.agentType === 'opencode' && event.payload?.serverUrl) {
+    if (event.agentType === 'opencode' && isLoopbackUrl(event.payload?.serverUrl)) {
       // The connector counts only what arrives while it is connected; OpenCode knows the whole session.
       void backfillSessionCost(
         event.agentId,
-        event.payload.serverUrl as string,
+        event.payload.serverUrl,
         event.payload.cwd as string | undefined,
         { log: (message) => console.log(message) },
       ).catch(() => { /* best effort */ });
@@ -1182,17 +1192,33 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
   function createPlanFileWatcher(): PlanFileWatcher {
     return new PlanFileWatcher({
       factory: deps.watchPlanFile,
-      readFile: (p) => fs.promises.readFile(p, 'utf8'),
-      getSelfWriteHash: (planId) => plans.getPlan(planId)?.lastSelfWriteHash ?? null,
+      readFile: readPlanFile,
+      getSelfWriteHash: (planId) => {
+        const plan = plans.getPlan(planId);
+        // A file that was missing is read even if nothing in it has changed: that ends the mark.
+        return plan && !plan.sourceMissing ? plan.lastSelfWriteHash ?? null : null;
+      },
       onContent: applyPlanFile,
       onMissing: (planId) => plans.markSourceMissing(planId, true),
     });
   }
 
+  /** Marks the plans of a file that is gone or is not the same file any more. */
+  async function reportMissing<T>(file: string, work: Promise<T>): Promise<T> {
+    try {
+      return await work;
+    } catch (err) {
+      if (current && err instanceof RefusedFileError) {
+        for (const plan of plans.getAllPlans()) if (plan.sourceFile === file) plans.markSourceMissing(plan.id, true);
+      }
+      throw err;
+    }
+  }
+
   function createPlanWriteBack(): PlanWriteBack {
     return new PlanWriteBack({
-      readFile: (p) => track(fs.promises.readFile(p, 'utf8')),
-      writeFile: (p, s) => track(fs.promises.writeFile(p, s, 'utf8')),
+      readFile: (p) => track(reportMissing(p, readPlanFile(p))),
+      writeFile: (p, s) => track(reportMissing(p, writePlanFile(p, s))),
       isLockedByOther: (p) => locks.query(p, '__eh_writeback__').allowed === false,
       setSelfWriteHash: (planId, hash) => plans.setSelfWriteHash(planId, hash),
       onSettled: (planId) => memory.unwrittenPlans.delete(planId),

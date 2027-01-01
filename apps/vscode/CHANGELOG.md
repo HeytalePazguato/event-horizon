@@ -6,6 +6,8 @@ All notable changes to the Event Horizon VS Code extension will be documented in
 
 ### After updating
 - **Reload every open editor window once.** All windows must run this version.
+- **Restart OpenCode and running Claude Code sessions once.** They still hold the old access token.
+- **MCP clients must connect again.** If one reports an authorization error, sign in to the `event-horizon` server again.
 - **Build project graphs again** if several folders shared one.
 
 ### Added
@@ -22,6 +24,7 @@ All notable changes to the Event Horizon VS Code extension will be documented in
 - **Plans, instruction files and cooperation ships follow the folders of all windows.** Ships fly only between agents of one workspace.
 - **Tools without `plan_id` use the agent's own plan.** That is the plan where it holds a task, then one it orchestrates, then the latest of its project. If there is none, the tool returns an error that lists the available plans. Before, it used the most recently loaded plan, even one of another project.
 - **`eh_verify_task` runs in the plan's project folder**, not in the first folder of the window.
+- **Event Horizon starts with every editor window**, shortly after the editor is ready. Before, it started only when you ran one of its commands, such as opening its tab. Every window can now take over, and its projects are known.
 - **Event Horizon always uses port 28765.** It no longer moves to another port when 28765 is busy, so agent hooks always find it. If another program uses the port, your windows show a message and do not receive agent events until it is free. `docs/manual/troubleshooting.md` explains how to find and close that program.
 
 ### Removed
@@ -36,10 +39,25 @@ All notable changes to the Event Horizon VS Code extension will be documented in
 - **Plan edits through a linked folder were not recognised.** An agent that is not the orchestrator could change a plan file that way.
 - **Up to a minute of events and costs was lost when the editor closed.** They are now saved at shutdown.
 - **Claude Code status updates could get lost on a busy computer** (macOS, Linux).
+- **Prompts reach agents unchanged.** Quotes, percent signs, line breaks and leading dashes in a prompt no longer cut it off, run a command or count as an option.
+- **A session that only looks like a worker no longer gets the worker's rights.** It has to name the worker's task.
+- **A plan file that was missing and came back unchanged** no longer stays marked as missing.
+- **Setup no longer risks replacing a `~/.claude/settings.json` that it cannot read.** It shows an error instead.
 
 ### Security
 - **Open security findings are fixed.** Dependabot updates are taken too. Overrides pin `minimatch` to 11.0.33 or later, `ws` to 8.23.4 or later, and `cross-spawn` to 7.1.2 or later. `pnpm audit` reports no known vulnerabilities.
-- **The access token is no longer visible in the process list.** Hook scripts and the status line read it from a file that only you can read.
+- **The access token is no longer visible in the process list.** Hook scripts, the status line and the OpenCode plugin read it from a file that only you can read. On Linux and macOS, `~/.claude/settings.json` and Event Horizon's own files now have mode 0600.
+- **The access token is renewed once with this update**, because other users of the same computer may have read the old one.
+- **MCP registration no longer returns the access token**, and refresh tokens no longer work as access tokens. Scripts that know the token can still use `client_credentials`.
+- **Web pages cannot use the local server.** Requests with a foreign `Host` or `Origin` get `403` on every route. Access through a forwarded port with another number is refused too.
+- **Sign-in codes go only to programs on this computer**: to a loopback address or to Cursor's own handler.
+- **Programs in a project folder are never started in place of `git` or `cmd.exe`** on Windows. Agents start with the same protection, so their cmd.exe commands need `.\` for programs in the current folder.
+- **The "Event Horizon — Agents" output no longer contains prompts**, and model names are checked before an agent starts.
+- **A project graph file is checked before use.** Files over 200 MiB, and files that Event Horizon did not write, are refused and can no longer block the editor.
+- **Unusual `.gitignore` files and file contents no longer block the editor.** If a `.gitignore` is over 1 MiB or has too many rules to check quickly, file contents from that folder are not kept.
+- **Links from skill marketplaces open only with `https:`**, or `http:` for a marketplace you added yourself. Other addresses are shown in a message.
+- **A plan file that was replaced by a link is reported as missing**, and the target of the link is not changed.
+- **Session costs are requested only from an OpenCode server on this computer.**
 
 ### Dependencies
 - TypeScript 6.0 (`^6.0.3`) in every package, and vite 8.4 (`^8.4.6`).

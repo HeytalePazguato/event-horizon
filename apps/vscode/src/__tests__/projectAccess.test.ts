@@ -342,6 +342,20 @@ describe('agents of two windows', () => {
     expect((await t('eh_write_shared', { agent_id: 'session-of-worker', plan_id: board.id, key: 'k', value: 'v' })).written).toBe(true);
   });
 
+  it('get no rights from a link to a worker that is only a guess, and leave the worker its own', async () => {
+    const elsewhere = path.join(parent, 'elsewhere');
+    fs.mkdirSync(elsewhere);
+    addWorker('spawned', { cwd: elsewhere, planId: board.id, taskId: '1.1', spawnedBy: 'agent-other' });
+    for (const [id, cwd] of [['stranger', elsewhere], ['unknown', undefined]] as const) {
+      addAgent(id, cwd);
+      expect((await t('eh_claim_task', { agent_id: id, plan_id: board.id, task_id: '1.2' })).access).toBe('read');
+      expect((await t('eh_write_shared', { agent_id: id, plan_id: board.id, key: 'k', value: 'v' })).access).toBe('read');
+    }
+    addAgent('session-of-worker', elsewhere);
+    expect((await t('eh_claim_task', { agent_id: 'session-of-worker', plan_id: board.id, task_id: '1.1' })).claimed).toBe(true);
+    expect(workers.findSpawnId('session-of-worker')).toBe('spawned');
+  });
+
   it('do not remove a worktree of the other project with their own folder as cwd', async () => {
     worktrees.getForTask.mockReturnValue({ path: path.join(other, '.eh-worktrees', 'gone') });
     addPlan(own, 'agent-own');

@@ -9,17 +9,17 @@
  *
  *   - `authorization_code` (+ PKCE + refresh_token) — the default flow used
  *     by Claude Code, Cursor, VS Code, and every other standard MCP client.
- *     Since EH is localhost-only and has no human user to prompt, the
- *     authorization endpoint auto-approves every request and redirects
- *     immediately with an auth code.
+ *     Clients are public: registration gives them no secret. Every valid
+ *     request is approved without asking, and the code goes only to an
+ *     address on this computer.
  *
  *   - `client_credentials` — for automation and CLI callers (curl, scripts)
  *     that already know the startup token and don't want to run a browser
  *     redirect dance.
  *
  * JWTs are HS256, signed with the startup token as HMAC key. Access tokens
- * live 1 hour, refresh tokens 30 days. All tokens are invalidated
- * automatically on extension restart (new startup token → HMAC mismatch).
+ * live 1 hour, refresh tokens 30 days. They survive a restart, because the
+ * startup token is part of the shared session.
  *
  * PKCE challenges and auth codes are held in-memory with short TTLs.
  */
@@ -30,6 +30,8 @@ export const JWT_TTL_SECONDS = 3600;
 export const REFRESH_TTL_SECONDS = 60 * 60 * 24 * 30;
 const AUTH_CODE_TTL_SECONDS = 60;
 const AUTH_CODE_STORE_LIMIT = 256;
+/** Grants for clients without a secret. */
+const PUBLIC_GRANTS = ['authorization_code', 'refresh_token'];
 const JWT_HEADER = { alg: 'HS256', typ: 'JWT' };
 const JWT_HEADER_B64 = base64UrlEncode(Buffer.from(JSON.stringify(JWT_HEADER)));
 
@@ -234,25 +236,53 @@ function verifyPkce(
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
+// ── Redirect addresses ─────────────────────────────────────────────────────
+
+export const LOOPBACK_HOSTS: readonly string[] = ['127.0.0.1', 'localhost', '[::1]'];
+const REDIRECT_RULE = 'redirect_uri must be an http address on this computer or the address of a supported app';
+
+/**
+ * Codes go only to a program on this computer: to a loopback address with any
+ * port, or to Cursor's own handler (`cursor://anysphere.cursor-mcp/oauth/callback`,
+ * with the name of the server in the path in some versions).
+ */
+export function isAllowedRedirect(uri: string): boolean {
+  let u: URL;
+  try {
+    u = new URL(uri);
+  } catch {
+    return false;
+  }
+  if (u.username || u.password || u.hash) return false;
+  if (u.protocol === 'http:') return LOOPBACK_HOSTS.includes(u.hostname);
+  return u.protocol === 'cursor:' && u.host === 'anysphere.cursor-mcp' && u.pathname.startsWith('/oauth/');
+}
+
 // ── DCR (RFC 7591) ─────────────────────────────────────────────────────────
 
 /**
- * Dynamic Client Registration. Open per RFC 7591 §1.5 — the localhost socket
- * binding is the security boundary. Echoes back client metadata from the
- * request so the strict Zod validator in the MCP SDK accepts the response.
+ * Dynamic Client Registration, open to everybody who reaches the port, so the
+ * answer never contains a secret: every client is a public one, whatever it
+ * asked for. Echoes back client metadata from the request so the strict Zod
+ * validator in the MCP SDK accepts the response.
+ *
+ * Nothing is stored, so clients of earlier versions stay valid.
  */
-export function handleRegister(body: unknown, startupToken: string): HandlerResult {
+export function handleRegister(body: unknown): HandlerResult {
   const b = (body as Record<string, unknown>) ?? {};
   const rawRedirects = Array.isArray(b.redirect_uris) ? (b.redirect_uris as unknown[]) : [];
-  const redirectUris = rawRedirects.filter((u): u is string => typeof u === 'string');
+  // VS Code and Cursor also send https addresses of their websites. RFC 7591
+  // allows to register only a part, so these do not make the request fail.
+  const redirectUris = rawRedirects.filter((u): u is string => typeof u === 'string' && isAllowedRedirect(u));
+  if (rawRedirects.length > 0 && redirectUris.length === 0) {
+    return { status: 400, response: { error: 'invalid_redirect_uri', error_description: REDIRECT_RULE } };
+  }
   const grantTypes = Array.isArray(b.grant_types)
-    ? (b.grant_types as unknown[]).filter((g): g is string => typeof g === 'string')
-    : ['authorization_code', 'refresh_token'];
+    ? (b.grant_types as unknown[]).filter((g): g is string => typeof g === 'string' && PUBLIC_GRANTS.includes(g))
+    : PUBLIC_GRANTS;
   const responseTypes = Array.isArray(b.response_types)
     ? (b.response_types as unknown[]).filter((r): r is string => typeof r === 'string')
     : ['code'];
-  const tokenEndpointAuthMethod =
-    typeof b.token_endpoint_auth_method === 'string' ? b.token_endpoint_auth_method : 'none';
   const clientName =
     typeof b.client_name === 'string' ? b.client_name : 'Event Horizon MCP Client';
   const scope = typeof b.scope === 'string' ? b.scope : 'mcp';
@@ -264,13 +294,11 @@ export function handleRegister(body: unknown, startupToken: string): HandlerResu
     status: 201,
     response: {
       client_id: clientId,
-      client_secret: startupToken,
       client_id_issued_at: now,
-      client_secret_expires_at: 0,
       redirect_uris: redirectUris,
       grant_types: grantTypes,
       response_types: responseTypes,
-      token_endpoint_auth_method: tokenEndpointAuthMethod,
+      token_endpoint_auth_method: 'none',
       client_name: clientName,
       scope,
     },
@@ -279,71 +307,61 @@ export function handleRegister(body: unknown, startupToken: string): HandlerResu
 
 // ── Authorization Endpoint ─────────────────────────────────────────────────
 
+type AuthorizationRequest = Omit<AuthCodeEntry, 'createdAt'> & { state: string };
+
+function redirectTo(redirectUri: string, params: Record<string, string>): HandlerResult {
+  const u = new URL(redirectUri);
+  for (const [name, value] of Object.entries(params)) {
+    if (value) u.searchParams.set(name, value);
+  }
+  return { status: 302, response: {}, headers: { Location: u.toString() } };
+}
+
+/** The checked request, or the answer that refuses it. */
+function parseAuthorizationRequest(query: URLSearchParams): { request: AuthorizationRequest } | { refusal: HandlerResult } {
+  const clientId = query.get('client_id') ?? '';
+  const redirectUri = query.get('redirect_uri') ?? '';
+  const state = query.get('state') ?? '';
+  const codeChallenge = query.get('code_challenge') ?? '';
+  const codeChallengeMethod = query.get('code_challenge_method') ?? 'plain';
+
+  // First of all, because every other error is reported to this address.
+  if (!isAllowedRedirect(redirectUri)) {
+    return { refusal: { status: 400, response: { error: 'invalid_request', error_description: REDIRECT_RULE } } };
+  }
+  const refuse = (error: string, description: string) =>
+    ({ refusal: redirectTo(redirectUri, { error, error_description: description, state }) });
+
+  if (!clientId) {
+    return { refusal: { status: 400, response: { error: 'invalid_request', error_description: 'Missing client_id' } } };
+  }
+  if (query.get('response_type') !== 'code') {
+    return refuse('unsupported_response_type', 'Only response_type=code is supported');
+  }
+  if (!codeChallenge) {
+    return refuse('invalid_request', 'PKCE code_challenge is required');
+  }
+  if (codeChallengeMethod !== 'S256' && codeChallengeMethod !== 'plain') {
+    return refuse('invalid_request', 'Unsupported code_challenge_method');
+  }
+  return { request: { clientId, redirectUri, codeChallenge, codeChallengeMethod, scope: query.get('scope') ?? 'mcp', state } };
+}
+
+function grantAuthorization({ state, ...entry }: AuthorizationRequest): HandlerResult {
+  return redirectTo(entry.redirectUri, { code: issueAuthCode(entry), state });
+}
+
 /**
  * RFC 6749 §3.1 Authorization Endpoint.
- * Because EH is localhost-only with no human user to prompt, every valid
- * request is auto-approved. We immediately redirect to `redirect_uri` with a
- * one-time auth code and the `state` value echoed back.
+ * Every valid request is approved and gets a one-time code. To ask the user
+ * first, await the answer between the check and the grant.
  *
  * PKCE (RFC 7636) is required — clients MUST send `code_challenge` and
  * `code_challenge_method`. We honor S256 and plain.
  */
 export function handleAuthorize(query: URLSearchParams): HandlerResult {
-  const responseType = query.get('response_type') ?? '';
-  const clientId = query.get('client_id') ?? '';
-  const redirectUri = query.get('redirect_uri') ?? '';
-  const state = query.get('state') ?? '';
-  const codeChallenge = query.get('code_challenge') ?? '';
-  const codeChallengeMethodRaw = query.get('code_challenge_method') ?? 'plain';
-  const scope = query.get('scope') ?? 'mcp';
-
-  const errorRedirect = (error: string, description: string): HandlerResult => {
-    if (redirectUri) {
-      const u = new URL(redirectUri);
-      u.searchParams.set('error', error);
-      u.searchParams.set('error_description', description);
-      if (state) u.searchParams.set('state', state);
-      return { status: 302, response: {}, headers: { Location: u.toString() } };
-    }
-    return { status: 400, response: { error, error_description: description } };
-  };
-
-  if (responseType !== 'code') {
-    return errorRedirect('unsupported_response_type', 'Only response_type=code is supported');
-  }
-  if (!clientId) {
-    return { status: 400, response: { error: 'invalid_request', error_description: 'Missing client_id' } };
-  }
-  if (!redirectUri) {
-    return { status: 400, response: { error: 'invalid_request', error_description: 'Missing redirect_uri' } };
-  }
-  try {
-    const u = new URL(redirectUri);
-    if (u.protocol === 'javascript:' || u.protocol === 'data:' || u.protocol === 'vbscript:') {
-      return { status: 400, response: { error: 'invalid_request', error_description: 'Unsafe redirect_uri scheme' } };
-    }
-  } catch {
-    return { status: 400, response: { error: 'invalid_request', error_description: 'Malformed redirect_uri' } };
-  }
-  if (!codeChallenge) {
-    return errorRedirect('invalid_request', 'PKCE code_challenge is required');
-  }
-  if (codeChallengeMethodRaw !== 'S256' && codeChallengeMethodRaw !== 'plain') {
-    return errorRedirect('invalid_request', 'Unsupported code_challenge_method');
-  }
-
-  const code = issueAuthCode({
-    clientId,
-    redirectUri,
-    codeChallenge,
-    codeChallengeMethod: codeChallengeMethodRaw,
-    scope,
-  });
-
-  const u = new URL(redirectUri);
-  u.searchParams.set('code', code);
-  if (state) u.searchParams.set('state', state);
-  return { status: 302, response: {}, headers: { Location: u.toString() } };
+  const checked = parseAuthorizationRequest(query);
+  return 'refusal' in checked ? checked.refusal : grantAuthorization(checked.request);
 }
 
 // ── Token Endpoint ─────────────────────────────────────────────────────────
@@ -516,5 +534,8 @@ export function validateAccessToken(
   if (!token) {
     return { valid: false, reason: 'empty_token' };
   }
-  return verifyJwt(token, startupToken);
+  const result = verifyJwt(token, startupToken);
+  // It lives 30 days and is only for the token endpoint.
+  if (result.valid && result.payload?.token_use === 'refresh') return { valid: false, reason: 'refresh_token' };
+  return result;
 }

@@ -21,6 +21,7 @@ import {
   handleToken as oauthHandleToken,
   handleAuthorize as oauthHandleAuthorize,
   validateAccessToken,
+  LOOPBACK_HOSTS,
 } from './mcpOAuth.js';
 import { REPORT_ID } from './hookOutbox.js';
 import { REPORT_EVENT_PREFIX } from './hostMemory.js';
@@ -563,18 +564,44 @@ function constantTimeEquals(a: string, b: string): boolean {
   return crypto.timingSafeEqual(ab, bb);
 }
 
+/**
+ * False for requests that a web page can cause. With DNS rebinding a foreign
+ * page counts as the server's own, but still sends its own name as the host.
+ * Agents, hooks and windows send no Origin.
+ */
+function isLocalRequest(req: http.IncomingMessage): boolean {
+  const own = LOOPBACK_HOSTS.map((host) => `${host}:${req.socket.localPort}`);
+  const { host, origin } = req.headers;
+  return host !== undefined && own.includes(host.toLowerCase())
+    && (origin === undefined || own.some((address) => origin.toLowerCase() === `http://${address}`));
+}
+
 const RETRY_SOON = { 'Retry-After': '1' };
 const PUBLIC_DOCUMENTS = ['/.well-known/oauth-authorization-server', '/logo.png'];
 const REPORTING_ROUTES = ['/claude', '/claude/inbox', '/copilot', '/opencode', '/cursor'];
 
+type Send = (status: number, body: string, extraHeaders?: Record<string, string>) => void;
+
+/** Every request gets an answer, also when handling it fails. */
 export function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): void {
-  const send = (status: number, body: string, extraHeaders: Record<string, string> = {}) => {
+  const send: Send = (status, body, extraHeaders = {}) => {
     if (!res.headersSent) {
       res.writeHead(status, { 'Content-Type': 'application/json', ...extraHeaders });
       res.end(body);
     }
   };
+  const fail = (err: unknown) => {
+    console.warn('[Event Horizon] A request failed:', err);
+    send(500, JSON.stringify({ error: 'Internal error' }));
+  };
+  try {
+    routeRequest(req, res, send, fail);
+  } catch (err) {
+    fail(err);
+  }
+}
 
+function routeRequest(req: http.IncomingMessage, res: http.ServerResponse, send: Send, fail: (err: unknown) => void): void {
   /** Answers before the body arrives, then reads it unused: a reset connection would hide the answer. */
   const refuse = (status: number, error: string, extraHeaders?: Record<string, string>) => {
     send(status, JSON.stringify({ error }), extraHeaders);
@@ -582,6 +609,11 @@ export function handleRequest(req: http.IncomingMessage, res: http.ServerRespons
     req.setTimeout(REQUEST_TIMEOUT_MS, () => req.destroy());
     req.resume();
   };
+
+  if (!isLocalRequest(req)) {
+    refuse(403, 'Forbidden');
+    return;
+  }
 
   if (!req.url?.startsWith('/')) {
     send(404, JSON.stringify({ error: 'Not found' }));
@@ -641,10 +673,9 @@ export function handleRequest(req: http.IncomingMessage, res: http.ServerRespons
     return;
   }
 
-  // ── /oauth/authorize (GET) — auto-approved for localhost ──────────────
-  // EH binds to 127.0.0.1 with no interactive user; every valid request is
-  // auto-approved and redirected back to the client's redirect_uri with a
-  // short-lived auth code. PKCE is required.
+  // ── /oauth/authorize (GET) ────────────────────────────────────────────
+  // Every valid request is approved and redirected back to the client's
+  // redirect_uri with a short-lived auth code. PKCE is required.
   if (method === 'GET' && route === '/oauth/authorize') {
     const query = new URL(req.url, 'http://localhost').searchParams;
     const result = oauthHandleAuthorize(query);
@@ -664,7 +695,7 @@ export function handleRequest(req: http.IncomingMessage, res: http.ServerRespons
   // Per-route auth policy.
   //   /mcp                 → JWT access token required (WWW-Authenticate on 401)
   //   /oauth/token         → body-authenticated (client_secret validated by handler)
-  //   /oauth/register      → open per RFC 7591 (localhost binding is the real boundary)
+  //   /oauth/register      → open per RFC 7591 (gives no secret)
   //   all other routes     → startup-token-authenticated (header Bearer)
   if (route === '/mcp') {
     if (authToken) {
@@ -681,7 +712,7 @@ export function handleRequest(req: http.IncomingMessage, res: http.ServerRespons
     }
   } else if (route === '/oauth/token' || route === '/oauth/register') {
     // /oauth/token: credential validation happens inside the handler.
-    // /oauth/register: open per RFC 7591; server binds to 127.0.0.1 only.
+    // /oauth/register: open per RFC 7591; the answer contains no secret.
   } else if (authToken && !hasValidStartupToken) {
     send(401, JSON.stringify({ error: 'Unauthorized' }));
     return;
@@ -691,6 +722,14 @@ export function handleRequest(req: http.IncomingMessage, res: http.ServerRespons
     refuse(413, 'Payload too large');
     return;
   }
+
+  const refuseBody = (err: { code?: string }) => {
+    if (err?.code === 'PAYLOAD_TOO_LARGE') {
+      send(413, JSON.stringify({ error: 'Payload too large' }));
+    } else {
+      send(400, JSON.stringify({ error: 'Invalid body' }));
+    }
+  };
 
   parseBody(req)
     .then((body) => {
@@ -705,7 +744,7 @@ export function handleRequest(req: http.IncomingMessage, res: http.ServerRespons
           send(503, JSON.stringify({ error: 'Server not ready' }));
           return;
         }
-        const result = oauthHandleRegister(body, authToken);
+        const result = oauthHandleRegister(body);
         send(result.status, JSON.stringify(result.response));
         return;
       }
@@ -766,7 +805,7 @@ export function handleRequest(req: http.IncomingMessage, res: http.ServerRespons
 
       // ── Lock API ──────────────────────────────────────────────────────
       if (route === '/lock') {
-        const b = body as Record<string, unknown>;
+        const b = (body ?? {}) as Record<string, unknown>;
         const action = b.action as string;
         const filePath = b.filePath as string;
         const agentId = b.agentId as string;
@@ -871,14 +910,8 @@ export function handleRequest(req: http.IncomingMessage, res: http.ServerRespons
       } else {
         send(400, JSON.stringify({ error: 'Could not parse event' }));
       }
-    })
-    .catch((err: { code?: string }) => {
-      if (err?.code === 'PAYLOAD_TOO_LARGE') {
-        send(413, JSON.stringify({ error: 'Payload too large' }));
-      } else {
-        send(400, JSON.stringify({ error: 'Invalid body' }));
-      }
-    });
+    }, refuseBody)
+    .catch(fail);
 }
 
 function tryListenOnPort(srv: http.Server, port: number): Promise<void> {
@@ -935,6 +968,7 @@ async function bindEventServer(cbs: EventServerCallbacks, port: number, eventBri
     socket.on('error', () => {});
     const refuse = (status: string, headers = '') =>
       socket.end(`HTTP/1.1 ${status}\r\n${headers}Connection: close\r\nContent-Length: 0\r\n\r\n`, () => socket.destroy());
+    if (!isLocalRequest(req)) return refuse('403 Forbidden');
     const route = req.url?.split('?')[0];
 
     if (route === '/session') {
