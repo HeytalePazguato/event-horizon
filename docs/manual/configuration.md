@@ -3,21 +3,7 @@
 Every Event Horizon setting, grouped by area. Settings live under the **Event Horizon** section of VS Code Settings (++ctrl+comma++ → search "Event Horizon"), or you can edit `settings.json` directly.
 
 !!! tip "Workspace vs. user settings"
-    Most settings work at either the user level (all projects) or the workspace level (one project). Port and file-locking changes need an extension restart or a hook reinstall — noted per setting.
-
----
-
-## Connection
-
-### eventHorizon.port
-
-**Type:** number &middot; **Default:** `28765` &middot; **Range:** 1024–65535
-
-Port for the local event server that receives agent hooks. The server binds to `127.0.0.1` only.
-
-**Requires an extension restart.** If you change this, you must also **reconnect every agent** so their hooks point at the new port.
-
-Change it if `28765` is already in use on your machine — see [Troubleshooting](troubleshooting.md#port-already-in-use).
+    Most settings work at either the user level (all projects) or the workspace level (one project). File-locking changes need a hook reinstall, noted per setting.
 
 ---
 

@@ -143,7 +143,7 @@ export class SessionCoordinator {
     return this.editor;
   }
 
-  /** From binding the port until it is free again, so also during start and stop. Use it as `isHost` of the store. */
+  /** From binding the port until it is given back, so also during start and stop. Use it as `isHost` of the store. */
   get holdsPort(): boolean {
     return this.port !== null;
   }
@@ -226,11 +226,9 @@ export class SessionCoordinator {
     await link.commit();
     this.known = new Set(link.copies().map((copy) => copy.windowId));
     link.close();
-    try {
-      await port.release();
-    } finally {
-      this.port = null;
-    }
+    // Releasing frees the port before its promise resolves, and then nothing may be written any more.
+    this.port = null;
+    await port.release();
     return failure === undefined ? 0 : this.block('error', signal, messageOf(failure));
   }
 

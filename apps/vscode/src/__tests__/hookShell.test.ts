@@ -10,6 +10,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { spawn, spawnSync } from 'child_process';
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
+import { writeCurlConfig } from '../hookScripts.js';
 import { __hookTestables, detectHookShell, buildLockCheckSh, buildLockCheckPs1, buildHookPs1 } from '../setupHooks.js';
 
 const { expectedCommandFor, isCurrentEhHook, isEhHook, setHookShell } = __hookTestables;
@@ -71,9 +72,18 @@ describe('hook commands per shell', () => {
   });
 });
 
+describe('hooks without an answer', () => {
+  it('are not stored for a permission request, in both shells', () => {
+    setHookShell('posix');
+    expect(expectedCommandFor('PermissionRequest')).toMatch(/eh-hook\.sh" \/claude no-store > \/dev\/null 2>&1 \|\| true$/);
+    setHookShell('powershell');
+    expect(expectedCommandFor('PermissionRequest')).toMatch(/eh-hook\.ps1" -NoStore$/);
+  });
+});
+
 describe('generated scripts never require bash', () => {
   it('sh lock check is POSIX', () => {
-    const sh = buildLockCheckSh(28765, 'tok');
+    const sh = buildLockCheckSh(28765);
     expect(sh.startsWith('#!/bin/sh\n')).toBe(true);
     expect(sh).not.toContain('echo "$PAYLOAD"');
   });
@@ -132,9 +142,10 @@ function run(cmd: string, args: string[], input: string): Promise<{ status: numb
     child.stdin.end(input);
   });
 }
-function runSh(input: string) {
+async function runSh(input: string) {
   const file = path.join(dir, 'check.sh');
-  fs.writeFileSync(file, buildLockCheckSh(port, 'tok'), 'utf8');
+  await writeCurlConfig(dir, 'tok');
+  fs.writeFileSync(file, buildLockCheckSh(port), 'utf8');
   return run('sh', [file], input);
 }
 function runPs(script: string, input: string, args: string[] = []) {

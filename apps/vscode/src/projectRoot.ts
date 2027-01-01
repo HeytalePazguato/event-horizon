@@ -1,3 +1,4 @@
+import * as fs from 'fs';
 import * as fsp from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
@@ -14,6 +15,20 @@ export function isInside(folder: string, target: string): boolean {
 
 export function sameRoot(a: string, b: string): boolean {
   return norm(path.resolve(a)) === norm(path.resolve(b));
+}
+
+/**
+ * Real path without symlinks or short Windows names. Parts that do not exist
+ * are kept as written.
+ */
+export function realPath(p: string): string {
+  const resolved = path.resolve(p);
+  try {
+    return fs.realpathSync.native(resolved);
+  } catch {
+    const parent = path.dirname(resolved);
+    return parent === resolved ? resolved : path.join(realPath(parent), path.basename(resolved));
+  }
 }
 
 async function realDir(p: string): Promise<string | null> {

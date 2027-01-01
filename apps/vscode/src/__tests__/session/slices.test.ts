@@ -5,6 +5,7 @@ import { AgentProfiler } from '../../agentProfiler';
 import { BudgetManager } from '../../budgetManager';
 import { CostTracker } from '../../costTracker';
 import { HeartbeatManager } from '../../heartbeatManager';
+import { HostMemory } from '../../hostMemory';
 import type { KnowledgeStore } from '../../knowledgeStore';
 import { LockManager } from '../../lockManager';
 import { FileActivityTracker } from '../../mcpServer';
@@ -43,6 +44,7 @@ function createManagers(): SharedManagers {
     costs: new CostTracker(),
     workers: new SpawnRegistry(),
     fileActivity: new FileActivityTracker(),
+    hostMemory: new HostMemory(),
     medals: new StateHolder({ unlockedAchievements: [], achievementTiers: {}, achievementCounts: {} }),
     singularity: new StateHolder<Record<string, unknown> | null>(null),
     signingToken: new StateHolder<string | null>(null),
@@ -83,6 +85,7 @@ const CHANGES: { [K in keyof SharedManagers]: (manager: SharedManagers[K]) => un
     agentId: 'w1', agentType: 'claude-code', terminalName: 'EH', spawnedAt: 1000,
   } as unknown as SpawnedAgentInfo),
   fileActivity: (m) => m.record({ filePath: 'a.ts', agentId: 'a1', agentName: 'One', action: 'edit', timestamp: 1000 }),
+  hostMemory: (m) => m.transcripts.set('a1', { path: '/t.jsonl', bytes: 5 }),
   medals: (m) => m.set({ unlockedAchievements: ['first'], achievementTiers: { first: 1 }, achievementCounts: { first: 3 } }),
   singularity: (m) => m.set({ planetsSwallowed: 2 }),
   signingToken: (m) => m.set('secret-token'),

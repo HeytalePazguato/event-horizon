@@ -19,6 +19,8 @@ export interface PlanWriteBackDeps {
   writeFile(p: string, s: string): Promise<void>;
   isLockedByOther(absPath: string): boolean;
   setSelfWriteHash(planId: string, hash: string): void;
+  /** The latest statuses of the plan are in its file, or were given up. */
+  onSettled?(planId: string): void;
   coalesceMs?: number;
   retryMs?: number;
   log?: (msg: string) => void;
@@ -63,6 +65,7 @@ export class PlanWriteBack {
     const entry = this.pending.get(planId);
     if (entry?.timer) clearTimeout(entry.timer);
     this.pending.delete(planId);
+    this.deps.onSettled?.(planId);
   }
 
   dispose(): void {
@@ -79,6 +82,7 @@ export class PlanWriteBack {
     if (this.deps.isLockedByOther(entry.absPath)) {
       if (entry.retries >= MAX_RETRIES) {
         this.pending.delete(planId);
+        this.deps.onSettled?.(planId);
         this.deps.log?.(`plan write-back dropped (still locked after ${MAX_RETRIES} retries): ${entry.absPath}`);
         return;
       }
@@ -91,12 +95,15 @@ export class PlanWriteBack {
     this.pending.delete(planId);
     try {
       const content = await this.deps.readFile(entry.absPath);
+      if (this.disposed) return;
       const updated = applyCheckboxes(content, entry.statuses);
       if (updated === content) return;
       this.deps.setSelfWriteHash(planId, createHash('sha256').update(updated).digest('hex'));
       await this.deps.writeFile(entry.absPath, updated);
     } catch (err) {
       this.deps.log?.(`plan write-back failed for ${entry.absPath}: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      if (!this.disposed && !this.pending.has(planId)) this.deps.onSettled?.(planId);
     }
   }
 }

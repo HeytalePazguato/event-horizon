@@ -4,7 +4,9 @@
  */
 
 import * as http from 'http';
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
+import * as net from 'net';
+import { WebSocket } from 'ws';
+import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
 import type { AgentEvent } from '@event-horizon/core';
 import {
   handleRequest,
@@ -19,9 +21,24 @@ import {
   startEventServer,
   stopEventServer,
   getAuthToken,
+  setServing,
+  setCommitBarrier,
+  setHostLink,
+  markReportsSeen,
+  getSeenReports,
+  _clearSeenReports,
+  _getMcpServer,
+  _setMcpServer,
+  lockManager,
+  messageQueue,
+  MAX_BODY_BYTES,
 } from '../eventServer.js';
 import { assertPortNotBusy } from '../port.js';
 import { signJwt, verifyJwt } from '../mcpOAuth.js';
+import { HostLink } from '../session/hostLink.js';
+import { ReplicaLink } from '../session/replicaLink.js';
+import { StateHub } from '../session/stateHub.js';
+import type { WindowInfo } from '../session/protocol.js';
 
 // ── Test HTTP server on random port ─────────────────────────────────────────
 
@@ -552,13 +569,13 @@ describe('startEventServer', () => {
     const blocker = http.createServer();
     await new Promise<void>((resolve) => blocker.listen(0, '127.0.0.1', resolve));
     const busy = (blocker.address() as { port: number }).port;
-    stopEventServer();
+    await stopEventServer();
     try {
       await expect(startEventServer(cbs, busy)).rejects.toMatchObject({ code: 'EADDRINUSE' });
       expect(getAuthToken()).toBeNull();
       expect(() => assertPortNotBusy()).toThrow(/another window or program/);
     } finally {
-      stopEventServer();
+      await stopEventServer();
       await new Promise((resolve) => blocker.close(resolve));
     }
   });
@@ -569,7 +586,271 @@ describe('startEventServer', () => {
       expect(getAuthToken()).not.toBeNull();
       expect(() => assertPortNotBusy()).not.toThrow();
     } finally {
-      stopEventServer();
+      await stopEventServer();
     }
+  });
+});
+
+// ── Shared session ──────────────────────────────────────────────────────────
+
+const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+describe('hook reports', () => {
+  const stop = { hook_event_name: 'Stop', session_id: 's1' };
+  const withId = (id: string) => ({ 'X-EH-Report-Id': id });
+  beforeEach(() => _clearSeenReports());
+
+  it('count once however often they arrive, and the event has the ID of the report', async () => {
+    for (let i = 0; i < 3; i++) expect((await post('/claude', stop, withId('abcdef-1'))).status).toBe(200);
+    await post('/claude', stop, withId('abcdef-2'));
+    expect(receivedEvents.map((e) => e.id)).toEqual(['report-abcdef-1', 'report-abcdef-2']);
+  });
+
+  it('count every time without a valid ID', async () => {
+    await post('/claude', stop);
+    await post('/claude', stop, withId('../../x'));
+    await post('/claude', stop, withId('../../x'));
+    expect(receivedEvents).toHaveLength(3);
+  });
+
+  it('still answer a repeated prompt', async () => {
+    const notice = vi.spyOn(messageQueue, 'summarizeUnread').mockReturnValue({ peer: 1, senders: ['reviewer'] } as never);
+    const prompt = { hook_event_name: 'UserPromptSubmit', session_id: 's1' };
+    await post('/claude/inbox', prompt, withId('abcdef-1'));
+    expect(String((await post('/claude/inbox', prompt, withId('abcdef-1'))).body)).toContain('unread message');
+    expect(receivedEvents).toHaveLength(1);
+    notice.mockRestore();
+  });
+
+  it('that another window processed are ignored, and the last 10,000 are remembered', async () => {
+    markReportsSeen(['ev-1', ...Array.from({ length: 10_001 }, (_, i) => `report-number-${i}`)]);
+    expect(getSeenReports()).toHaveLength(10_000);
+    await post('/claude', stop, withId('number-10000'));
+    expect(receivedEvents).toHaveLength(0);
+    await post('/claude', stop, withId('number-0'));
+    expect(receivedEvents).toHaveLength(1);
+  });
+
+  it('may start with a byte-order mark', async () => {
+    const res = await fetch(`${baseUrl}/claude`, { method: 'POST', body: '\uFEFF' + JSON.stringify(stop) });
+    expect(res.status).toBe(200);
+  });
+
+  it('that are too large get 413 instead of a broken connection', async () => {
+    const res = await post('/claude', { ...stop, text: 'x'.repeat(MAX_BODY_BYTES) });
+    expect(res.status).toBe(413);
+    expect(receivedEvents).toHaveLength(0);
+  });
+});
+
+describe('setServing(false)', () => {
+  beforeEach(() => setServing(false));
+  afterEach(() => setServing(true));
+
+  it('answers every agent route with 503 and Retry-After, before the limits and the token', async () => {
+    _setAuthToken('secret');
+    for (let i = 0; i < RATE_LIMIT_RPS; i++) isRateLimited('127.0.0.1');
+    for (const route of ['/claude', '/claude/inbox', '/claude/status', '/cursor', '/copilot', '/opencode', '/events', '/lock', '/mcp', '/otlp/v1/logs', '/oauth/token', '/oauth/register']) {
+      const res = await post(route, { hook_event_name: 'Stop', session_id: 's1' });
+      expect([route, res.status, res.headers['retry-after']]).toEqual([route, 503, '1']);
+    }
+    expect((await get('/oauth/authorize')).status).toBe(503);
+    expect(receivedEvents).toHaveLength(0);
+    expect((await get('/.well-known/oauth-protected-resource')).status).toBe(200);
+  });
+
+  it('answers before the body arrives', async () => {
+    const socket = net.connect(port, '127.0.0.1');
+    try {
+      let answer = '';
+      socket.on('data', (d) => { answer += d; });
+      socket.write('POST /claude HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\n{');
+      await vi.waitFor(() => expect(answer).toMatch(/^HTTP\/1\.1 503/), { timeout: 5000 });
+    } finally {
+      socket.destroy();
+    }
+  });
+
+  it('processes no request whose body arrives after the change', async () => {
+    setServing(true);
+    const socket = net.connect(port, '127.0.0.1');
+    try {
+      let answer = '';
+      socket.on('data', (d) => { answer += d; });
+      const body = JSON.stringify({ hook_event_name: 'Stop', session_id: 's1' });
+      const accepted = new Promise<void>((resolve) => server.once('request', () => resolve()));
+      socket.write(`POST /claude HTTP/1.1\r\nHost: x\r\nContent-Length: ${body.length}\r\n\r\n`);
+      await accepted;
+      setServing(false);
+      socket.write(body);
+      await vi.waitFor(() => expect(answer).toMatch(/^HTTP\/1\.1 503/), { timeout: 5000 });
+      expect(receivedEvents).toHaveLength(0);
+    } finally {
+      socket.destroy();
+    }
+  });
+});
+
+describe('commit barrier', () => {
+  const previousMcp = _getMcpServer();
+  const claims: unknown[] = [];
+  beforeEach(() => {
+    claims.length = 0;
+    _setMcpServer({
+      handleRequest: async (body: unknown) => { claims.push(body); return { jsonrpc: '2.0', id: 1, result: 'claimed' }; },
+      defaultPlanFor: async () => null,
+    } as never);
+  });
+  afterEach(() => {
+    setCommitBarrier(null);
+    _setMcpServer(previousMcp);
+    lockManager.releaseAll('agent-1');
+  });
+
+  const waiting: Array<[string, unknown]> = [
+    ['/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'eh_claim_task' } }],
+    ['/lock', { action: 'check', filePath: '/w/a.ts', agentId: 'agent-1' }],
+    ['/claude/inbox', { hook_event_name: 'UserPromptSubmit', session_id: 's1' }],
+  ];
+
+  it.each(waiting)('holds the answer of %s until the change is confirmed', async (route, body) => {
+    let confirm!: () => void;
+    const barrier = vi.fn(() => new Promise<void>((resolve) => { confirm = resolve; }));
+    setCommitBarrier(barrier);
+    let answered = false;
+    const answer = post(route, body).then((res) => { answered = true; return res; });
+    await vi.waitFor(() => expect(barrier).toHaveBeenCalledTimes(1), { timeout: 5000 });
+    // The change itself is done when the barrier starts.
+    if (route === '/mcp') expect(claims).toHaveLength(1);
+    if (route === '/claude/inbox') expect(receivedEvents).toHaveLength(1);
+    // Another complete request shows that the answer is held back, not just slow.
+    expect((await get('/.well-known/oauth-protected-resource')).status).toBe(200);
+    expect(answered).toBe(false);
+    confirm();
+    expect((await answer).status).toBe(200);
+  });
+
+  it('does not delay events', async () => {
+    const barrier = vi.fn(() => new Promise<void>(() => {}));
+    setCommitBarrier(barrier);
+    expect((await post('/claude', { hook_event_name: 'Stop', session_id: 's1' })).status).toBe(200);
+    expect((await post('/events', { id: 'e', agentId: 'a', type: 'agent.spawn', timestamp: 1 })).status).toBe(200);
+    expect(barrier).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['rejects', () => Promise.reject(new Error('broken'))],
+    ['throws', () => { throw new Error('broken'); }],
+  ])('answers also when the barrier %s', async (_name, barrier) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    setCommitBarrier(barrier);
+    for (const [route, body] of waiting) expect((await post(route, body)).status).toBe(200);
+    warn.mockRestore();
+  });
+});
+
+describe('window link and stop', () => {
+  const key = Buffer.alloc(32, 7);
+  const windowInfo = (windowId: string): WindowInfo => ({
+    windowId, editorName: 'Test', extensionVersion: '3.5.0', folders: [],
+  });
+  let link: HostLink;
+  let ownPort: number;
+
+  beforeEach(async () => {
+    link = new HostLink({ hub: new StateHub(), key, window: windowInfo('host') });
+    setHostLink(link);
+    setServing(false);
+    ownPort = await startEventServer({ onEvent: (e) => receivedEvents.push(e) }, 0);
+  });
+  afterEach(async () => {
+    link.close();
+    await stopEventServer();
+  });
+
+  /** The status with which the server refuses a WebSocket, or 101. */
+  function open(route: string, headers: Record<string, string> = {}): Promise<number> {
+    return new Promise((resolve, reject) => {
+      const socket = new WebSocket(`ws://127.0.0.1:${ownPort}${route}`, { headers });
+      socket.on('open', () => { socket.terminate(); resolve(101); });
+      socket.on('unexpected-response', (_req, res) => { resolve(res.statusCode!); socket.terminate(); });
+      socket.on('error', reject);
+    });
+  }
+
+  it('lets a window with the key join while agents still get 503', async () => {
+    const replica = new ReplicaLink(new StateHub());
+    const joined = replica.connect(`ws://127.0.0.1:${ownPort}/session`, key, windowInfo('replica'));
+    await vi.waitFor(() => expect(link.windows().map((w) => w.windowId)).toEqual(['host', 'replica']), { timeout: 5000 });
+    expect((await fetch(`http://127.0.0.1:${ownPort}/claude`, { method: 'POST', body: '{}' })).status).toBe(503);
+    link.open();
+    expect(await joined).toBe('joined');
+    replica.close();
+  });
+
+  it('refuses an agent token and an Origin header', async () => {
+    expect(await open('/session', { Authorization: `Bearer ${getAuthToken()}` })).toBe(401);
+    expect(await open('/session', { Origin: 'http://127.0.0.1' })).toBe(403);
+    expect(await open('/session')).toBe(101);
+    setHostLink(null);
+    expect(await open('/session')).toBe(503);
+  });
+
+  it('keeps /ws for other clients', async () => {
+    const headers = { Authorization: `Bearer ${getAuthToken()}` };
+    expect(await open('/ws', headers)).toBe(503);
+    setServing(true);
+    expect(await open('/ws')).toBe(401);
+    const socket = new WebSocket(`ws://127.0.0.1:${ownPort}/ws`, { headers });
+    const answers: unknown[] = [];
+    socket.on('message', (data) => answers.push(JSON.parse(String(data))));
+    await new Promise((resolve) => socket.on('open', resolve));
+    socket.send(JSON.stringify({ id: 'e1', agentId: 'a', type: 'agent.spawn' }));
+    await vi.waitFor(() => expect(answers).toEqual([{ ok: true, id: 'e1' }]), { timeout: 5000 });
+    setServing(false);
+    socket.send(JSON.stringify({ id: 'e2', agentId: 'a', type: 'agent.spawn' }));
+    await vi.waitFor(() => expect(answers).toHaveLength(2), { timeout: 5000 });
+    expect(answers[1]).toMatchObject({ ok: false, id: 'e2' });
+    expect(receivedEvents.map((e) => e.id)).toEqual(['e1']);
+    socket.terminate();
+  });
+
+  it('stopEventServer ends open requests and window links and frees the port', async () => {
+    const socket = new WebSocket(`ws://127.0.0.1:${ownPort}/session`);
+    const linkEnded = new Promise((resolve) => socket.on('close', resolve));
+    await new Promise((resolve) => socket.on('open', resolve));
+    setServing(true);
+    setCommitBarrier(() => new Promise(() => {}));
+    const request = fetch(`http://127.0.0.1:${ownPort}/lock`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${getAuthToken()}` },
+      body: JSON.stringify({ action: 'query', filePath: '/w/a.ts', agentId: 'agent-1' }),
+    }).then(() => 'answered', () => 'ended');
+    await wait(0);
+
+    await stopEventServer();
+    const next = net.createServer();
+    await new Promise<void>((resolve, reject) => {
+      next.once('error', reject);
+      next.listen(ownPort, '127.0.0.1', resolve);
+    });
+    await new Promise((resolve) => next.close(resolve));
+    expect(await request).toBe('ended');
+    await linkEnded;
+  });
+
+  it('can start again at once, without the link and barrier of before', async () => {
+    void stopEventServer();
+    const samePort = await startEventServer({ onEvent: () => {} }, ownPort);
+    expect(samePort).toBe(ownPort);
+    expect(await open('/session')).toBe(503);
+  });
+
+  it('a stop during the start leaves the port free', async () => {
+    await stopEventServer();
+    const start = startEventServer({ onEvent: () => {} }, ownPort).then(() => 'started', () => 'stopped');
+    await stopEventServer();
+    expect(await start).toBe('stopped');
+    await expect(fetch(`http://127.0.0.1:${ownPort}/`)).rejects.toThrow();
   });
 });

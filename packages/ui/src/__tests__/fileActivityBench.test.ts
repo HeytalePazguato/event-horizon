@@ -59,13 +59,18 @@ describe('recordFileOp benchmark', () => {
       for (let i = 0; i < n; i++) slice.recordFileOp(`/f${i % 50}`, 'f', 'a1', 'A', 'c', 'read');
       return performance.now() - start;
     };
-    // Best of 5 runs per size: a single ~2ms sample is dominated by GC pauses and
-    // runner contention, which made this flaky on shared CI hosts.
-    const best = (n: number) => Math.min(...Array.from({ length: 5 }, () => bench(n)));
-    const t1k = best(1000);
-    const t10k = best(10_000);
-    // 10× workload should cost ≤ 20× — i.e. per-op cost does not inflate.
-    expect(t10k).toBeLessThan(t1k * 20 + 10);
+    // Both sides do 10,000 ops, so a busy CI runner slows them alike. They take
+    // turns, and the best round counts.
+    let inSmallRuns = Infinity;
+    let inOneRun = Infinity;
+    for (let round = 0; round < 7; round++) {
+      let small = 0;
+      for (let i = 0; i < 10; i++) small += bench(1000);
+      inSmallRuns = Math.min(inSmallRuns, small);
+      inOneRun = Math.min(inOneRun, bench(10_000));
+    }
+    // A cost that grows with the number of ops would make the one run about 10× slower.
+    expect(inOneRun).toBeLessThan(inSmallRuns * 3 + 10);
   });
 
   it('caps file activity at 200 entries under heavy churn', () => {

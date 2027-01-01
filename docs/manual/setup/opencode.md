@@ -57,7 +57,6 @@ An OpenCode agent can orchestrate or be a worker. A Claude Code orchestrator spa
 ??? failure "No planet appears when I start OpenCode"
     - Confirm the Event Horizon panel is open.
     - Confirm the plugin exists in `~/.config/opencode/plugins/`. If not, run **Connect** again.
-    - If you changed [`eventHorizon.port`](../configuration.md#eventhorizonport), **reconnect** so the plugin points at the right port.
 
 ??? failure "OpenCode 2 says \"Plugin must export a default definition with an id and an effect or setup function\""
     That plugin was written for OpenCode 1. Run **Connect** again so Event Horizon writes the OpenCode 2 plugin, then restart OpenCode. Any other plugin in `~/.config/opencode/plugins/` written for OpenCode 1 shows the same error.

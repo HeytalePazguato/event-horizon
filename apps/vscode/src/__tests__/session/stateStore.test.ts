@@ -3,8 +3,12 @@ import * as os from 'os';
 import * as path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  completeGeneration,
+  createGeneration,
   ensureCommonFolder,
+  openGeneration,
   SessionStateStore,
+  useGeneration,
   writeFileAtomic,
   writeFileAtomicSync,
 } from '../../session/stateStore';
@@ -242,5 +246,96 @@ describe('SessionStateStore', () => {
     await vi.waitFor(() => expect(saved()).toEqual(snapshot(4)), { timeout: 5000 });
     expect(saved(backup())).toEqual(snapshot(3));
     expect(files()).toEqual(['session-state.bak.json', 'session-state.json']);
+  });
+});
+
+describe('generations', () => {
+  const isHost = () => host;
+  const pointer = () => path.join(dir, 'current.json');
+  const next = async (sources: string[]) => completeGeneration(await createGeneration(dir), sources);
+
+  it('creates the first one and finds it again', async () => {
+    const first = await openGeneration(dir, isHost);
+    expect(first).toEqual({ number: 1, dir: path.join(dir, 'generation-1'), mergedSources: [] });
+    expect(await openGeneration(dir, isHost)).toEqual(first);
+    expect(files()).toEqual(['current.json', 'generation-1']);
+  });
+
+  it('uses the one named in current.json and removes the others', async () => {
+    await openGeneration(dir, isHost);
+    const second = await next(['/code']);
+    useGeneration(dir, second);
+    await next(['/code', '/cursor']);
+    await createGeneration(dir);
+
+    expect(await openGeneration(dir, isHost)).toEqual(second);
+    expect(files()).toEqual(['current.json', 'generation-2']);
+  });
+
+  it.each(['', '{"generation":"../x"}', '{"generation":"generation-9"}', 'null'])(
+    'uses the newest complete one when current.json holds %j',
+    async (content) => {
+      await openGeneration(dir, isHost);
+      const second = await next(['/code']);
+      await createGeneration(dir);
+      fs.writeFileSync(pointer(), content);
+      expect(await openGeneration(dir, isHost)).toEqual(second);
+      expect(JSON.parse(fs.readFileSync(pointer(), 'utf8'))).toEqual({ generation: 'generation-2' });
+    },
+  );
+
+  it('fails instead of forgetting what was merged', async () => {
+    const { dir: folder } = await openGeneration(dir, isHost);
+    const list = path.join(folder, 'merged-sources.json');
+    fs.writeFileSync(list, '{');
+    await expect(openGeneration(dir, isHost)).rejects.toThrow('Damaged');
+    fs.rmSync(list);
+    await expect(openGeneration(dir, isHost)).rejects.toThrow('Missing');
+    fs.rmSync(pointer());
+    fs.mkdirSync(pointer());
+    await expect(openGeneration(dir, isHost)).rejects.toThrow();
+    expect(files()).toEqual(['current.json', 'generation-1']);
+  });
+
+  it('removes nothing without the host role', async () => {
+    await openGeneration(dir, isHost);
+    await createGeneration(dir);
+    host = false;
+    await expect(openGeneration(dir, isHost)).rejects.toThrow('host');
+    expect(files()).toEqual(['current.json', 'generation-1', 'generation-2']);
+  });
+
+  it('lets the store follow the current generation', async () => {
+    const following = new SessionStateStore(async () => (await openGeneration(dir, isHost)).dir, isHost);
+    following.flushSync(snapshot(1)); // the folder is not known yet
+    expect(files()).toEqual([]);
+    expect(await following.load()).toBeNull();
+    following.flushSync(snapshot(2));
+    expect(saved(path.join(dir, 'generation-1', 'session-state.json'))).toEqual(snapshot(2));
+
+    const second = await next([]);
+    useGeneration(dir, second);
+    expect(await following.load()).toBeNull();
+    following.flushSync(snapshot(3));
+    expect(saved(path.join(second.dir, 'session-state.json'))).toEqual(snapshot(3));
+  });
+
+  it('does not bring an older state to the folder that the store moves to', async () => {
+    const target = path.join(dir, 'next');
+    fs.mkdirSync(target);
+    fs.writeFileSync(path.join(target, 'session-state.json'), JSON.stringify(snapshot(5)));
+    let started = false;
+    store.scheduleSave(() => {
+      started = true;
+      queueMicrotask(() => store.moveTo(target));
+      return snapshot(1);
+    });
+    await vi.waitFor(() => expect(started).toBe(true));
+    store.scheduleSave(() => snapshot(6));
+
+    const moved = (name: string) => saved(path.join(target, name));
+    await vi.waitFor(() => expect(moved('session-state.json')).toEqual(snapshot(6)), { timeout: 5000 });
+    expect(moved('session-state.bak.json')).toEqual(snapshot(5));
+    expect(fs.existsSync(main())).toBe(false);
   });
 });

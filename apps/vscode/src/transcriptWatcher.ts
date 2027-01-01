@@ -247,6 +247,8 @@ function parseEntry(entry: Record<string, unknown>): ParsedEntry | null {
 
 export interface TranscriptWatcherCallbacks {
   onEvent: (event: AgentEvent) => void;
+  /** All complete lines within the first `bytes` of the file have been processed. */
+  onPosition?: (bytes: number) => void;
 }
 
 let nextEventId = 0;
@@ -276,6 +278,8 @@ export class TranscriptWatcher {
   private tokensByModel = new Map<string, TranscriptTokens>();
   /** Partial line buffer for incomplete trailing lines. */
   private partialLine = '';
+  /** Reading what was processed before: only the totals count. */
+  private quiet = false;
 
   constructor(
     transcriptPath: string,
@@ -290,12 +294,20 @@ export class TranscriptWatcher {
     this.callbacks = callbacks;
   }
 
-  /** Start watching the transcript file. Reads existing content first (catch-up). */
-  async start(): Promise<void> {
+  /**
+   * Start watching the transcript file. Reads existing content first (catch-up).
+   * The first `processed` bytes only add to the totals and emit no events.
+   */
+  async start(processed = 0): Promise<void> {
     if (this.destroyed) return;
 
     try {
       // Initial read — process existing content to build up cumulative state
+      if (processed > 0) {
+        this.quiet = true;
+        await this.readNewLines(processed);
+        this.quiet = false;
+      }
       await this.readNewLines();
 
       // Watch for changes
@@ -330,21 +342,23 @@ export class TranscriptWatcher {
   }
 
   /** Read new lines since last offset, parse, and emit events. */
-  private async readNewLines(): Promise<void> {
+  private async readNewLines(end = Infinity): Promise<void> {
     if (this.destroyed) return;
 
     try {
       const stat = await fs.promises.stat(this.path);
-      if (stat.size <= this.offset) return; // No new data
+      const size = Math.min(stat.size, end);
+      if (size <= this.offset) return; // No new data
 
-      const buf = Buffer.alloc(stat.size - this.offset);
+      const buf = Buffer.alloc(size - this.offset);
       const fd = await fs.promises.open(this.path, 'r');
       try {
         await fd.read(buf, 0, buf.length, this.offset);
       } finally {
         await fd.close();
       }
-      this.offset = stat.size;
+      if (this.destroyed) return;
+      this.offset = size;
 
       const text = this.partialLine + buf.toString('utf-8');
       const lines = text.split('\n');
@@ -451,12 +465,14 @@ export class TranscriptWatcher {
 
         this.emitEvent(parsed.eventType, parsed.payload);
       }
+      if (!this.quiet) this.callbacks.onPosition?.(this.offset - Buffer.byteLength(this.partialLine));
     } catch {
       // Read error — file may be locked or deleted
     }
   }
 
   private emitEvent(type: AgentEventType, payload: Record<string, unknown>): void {
+    if (this.quiet) return;
     this.callbacks.onEvent({
       id: makeEventId(),
       agentId: this.agentId,

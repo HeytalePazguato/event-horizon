@@ -5,23 +5,8 @@
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { EventHorizonDB } from '../persistence.js';
-import {
-  KnowledgeStore,
-  migrateLegacyKnowledgeOnce,
-  LEGACY_KNOWLEDGE_KEY,
-  KNOWLEDGE_MIGRATED_FLAG,
-  type KnowledgeMemento,
-} from '../knowledgeStore.js';
+import { KnowledgeStore } from '../knowledgeStore.js';
 import { SharedKnowledgeStore, type KnowledgeEntry } from '../sharedKnowledge.js';
-
-function makeMemento(initial: Record<string, unknown> = {}): KnowledgeMemento & { data: Record<string, unknown> } {
-  const data: Record<string, unknown> = { ...initial };
-  return {
-    data,
-    get<T>(key: string): T | undefined { return data[key] as T | undefined; },
-    update(key: string, value: unknown): void { data[key] = value; },
-  };
-}
 
 function legacyEntry(overrides: Partial<KnowledgeEntry> = {}): KnowledgeEntry {
   const now = Date.now();
@@ -171,44 +156,14 @@ describe('KnowledgeStore', () => {
     expect(shared.hasStore()).toBe(true);
   });
 
-  describe('migrateLegacyKnowledgeOnce', () => {
-    it('imports the legacy globalState blob and sets the flag', () => {
-      const store = new KnowledgeStore(db);
-      const legacy = legacyEntry({ tier: 'L1', source: 'user' });
-      const memento = makeMemento({ [LEGACY_KNOWLEDGE_KEY]: [legacy] });
-
-      expect(migrateLegacyKnowledgeOnce(store, memento)).toBe(1);
-      expect(memento.data[KNOWLEDGE_MIGRATED_FLAG]).toBe(true);
-
-      const [row] = store.load();
-      expect(row.entry).toEqual(legacy);
-    });
-
-    it('runs exactly once — never re-imports after the flag is set', () => {
-      const store = new KnowledgeStore(db);
-      const memento = makeMemento({ [LEGACY_KNOWLEDGE_KEY]: [legacyEntry()] });
-      migrateLegacyKnowledgeOnce(store, memento);
-
-      // User deletes the migrated entry, then the extension restarts.
-      store.delete('workspace', 'legacy-key');
-      expect(migrateLegacyKnowledgeOnce(store, memento)).toBeNull();
-      expect(store.load({ includeExpired: true })).toEqual([]);
-    });
-
-    it('sets the flag even when there is nothing to migrate', () => {
-      const memento = makeMemento();
-      expect(migrateLegacyKnowledgeOnce(new KnowledgeStore(db), memento)).toBe(0);
-      expect(memento.data[KNOWLEDGE_MIGRATED_FLAG]).toBe(true);
-    });
-
-    it('does not overwrite a newer SQLite row with an older legacy entry', () => {
-      const store = new KnowledgeStore(db);
-      store.upsert(legacyEntry({ value: 'fresh', updatedAt: Date.now() }));
-      const memento = makeMemento({ [LEGACY_KNOWLEDGE_KEY]: [legacyEntry({ value: 'old' })] });
-
-      expect(migrateLegacyKnowledgeOnce(store, memento)).toBe(0);
-      expect(store.load()[0].entry.value).toBe('fresh');
-    });
+  it('imports an entry unless it has a newer one', () => {
+    const store = new KnowledgeStore(db);
+    const old = legacyEntry({ tier: 'L1', source: 'user' });
+    expect(store.importEntries([old])).toBe(1);
+    expect(store.load()[0].entry).toEqual(old);
+    store.upsert({ ...old, value: 'fresh', updatedAt: old.updatedAt + 1 });
+    expect(store.importEntries([old])).toBe(0);
+    expect(store.load()[0].entry.value).toBe('fresh');
   });
 
   it('adds the 3.3.0 columns to a pre-3.3.0 knowledge table', async () => {

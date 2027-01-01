@@ -30,7 +30,7 @@ export class LockManager {
   private locks = new Map<string, StoredLock>();
   private listeners: Array<() => void> = [];
   private enabled = false;
-  private ownershipRule: ((normPath: string) => string | null) | null = null;
+  private ownershipRule: ((normPath: string, filePath: string) => string | null) | null = null;
   private readonly ttlMs: number;
   private waitResolvers = new Map<string, Array<() => void>>();
 
@@ -45,8 +45,8 @@ export class LockManager {
     if (changed) this.emitChange();
   }
 
-  /** Set a rule mapping a normalized path to its sole permitted owner agentId (or null). */
-  setOwnershipRule(rule: ((normPath: string) => string | null) | null): void {
+  /** Set a rule mapping a path, given normalized and as the agent reported it, to its sole permitted owner agentId (or null). */
+  setOwnershipRule(rule: ((normPath: string, filePath: string) => string | null) | null): void {
     this.ownershipRule = rule;
   }
 
@@ -59,7 +59,7 @@ export class LockManager {
     if (!this.enabled) return { allowed: true };
     this.pruneExpired();
     const norm = this.normalize(filePath);
-    const ruleOwner = this.ownershipRule ? this.ownershipRule(norm) : null;
+    const ruleOwner = this.ownershipRule ? this.ownershipRule(norm, filePath) : null;
     if (ruleOwner && ruleOwner !== agentId) {
       return {
         allowed: false,

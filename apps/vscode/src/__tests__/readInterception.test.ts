@@ -12,6 +12,7 @@ import { spawn, spawnSync } from 'child_process';
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import { ReadInterceptor, type KnowledgeLike } from '../readInterception.js';
 import { handleRequest, _setAuthToken, _setCallbacks, _clearRateLimits, sharedKnowledge, setReadInterception } from '../eventServer.js';
+import { writeCurlConfig } from '../hookScripts.js';
 import { buildLockCheckSh, buildLockCheckPs1 } from '../setupHooks.js';
 
 const FILE = '/repo/src/auth.ts';
@@ -173,7 +174,8 @@ const canPs = process.platform === 'win32' && spawnSync('powershell', ['-NoProfi
 describe.skipIf(!canSh)('sh lock script passes the digest to Claude Code', () => {
   it('prints the hook JSON on the first Read and nothing on the retry', async () => {
     const script = path.join(tmp, 'check.sh');
-    fs.writeFileSync(script, buildLockCheckSh(port, TOKEN), 'utf8');
+    await writeCurlConfig(tmp, TOKEN);
+    fs.writeFileSync(script, buildLockCheckSh(port), 'utf8');
     // JSON-escape the path (Windows backslashes) the way Claude Code would send it.
     const payload = JSON.stringify({ session_id: `sh-${agentSeq}`, cwd: tmp, tool_name: 'Read', tool_input: { file_path: hotFile.split('\\').join('/') } });
     const first = await run('sh', [script], payload);

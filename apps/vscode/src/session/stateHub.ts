@@ -38,6 +38,7 @@ export class StateHub {
   private slices = new Map<string, StateSlice>();
   private dirty = new Set<string>();
   private listeners = new Set<(changes: StateChange[]) => void>();
+  private receivers: Array<() => void> = [];
   private undelivered: StateChange[][] = [];
   private delivering = false;
   private applying = false;
@@ -117,6 +118,7 @@ export class StateHub {
     }
     this.currentEpoch = snapshot.epoch;
     this.currentSeq = snapshot.seq;
+    this.notifyReceivers();
   }
 
   /** 'gap' means the caller needs a new snapshot; 'stale' changes can be dropped. */
@@ -139,12 +141,22 @@ export class StateHub {
       }
     }
     this.currentSeq = change.seq;
+    this.notifyReceivers();
     return 'applied';
+  }
+
+  /** Called after `restore` and `apply`, which fire no listener of the managers. */
+  onReceive(listener: () => void): void {
+    this.receivers.push(listener);
   }
 
   beginEpoch(epoch: number): void {
     this.currentEpoch = epoch;
     this.currentSeq = 0;
+  }
+
+  private notifyReceivers(): void {
+    for (const listener of this.receivers) listener();
   }
 
   private replace(slice: StateSlice, data: unknown): void {

@@ -524,6 +524,17 @@ describe('messages and requests', () => {
     await expect(host.link.request('nobody', 'spawn')).rejects.toThrow('not connected');
   });
 
+  it('reach a window also while it gets a new snapshot', async () => {
+    const host = await startHost();
+    const client = rawClient(host.url);
+    await client.join('a');
+    await client.next('snapshot');
+    host.hub.onFlush(() => host.link.broadcast({ type: 'event', name: 'with-the-changes' }));
+    host.add('x');
+    client.send({ type: 'ack', epoch: 0, seq: 0, needSnapshot: true });
+    await client.next('event');
+  });
+
   it('requests fail when the window leaves or does not answer', async () => {
     const host = await startHost();
     const a = await join(host.url, 'a');

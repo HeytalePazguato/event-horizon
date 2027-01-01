@@ -409,6 +409,75 @@ describe('EventHorizonDB', () => {
     });
   });
 
+  describe('merging another database', () => {
+    let other: EventHorizonDB;
+    beforeEach(async () => { other = await EventHorizonDB.create(); });
+    afterEach(() => other.close());
+
+    const session = (eventCount: number): AgentSession => ({
+      agentId: 'a', agentType: 'x', sessionStart: 1, totalTokensIn: 0, totalTokensOut: 0, totalCostUsd: 0, eventCount,
+    });
+    const costEntry = (costUsd: number, timestamp: number): CostLedgerRow =>
+      ({ id: 'a|a|otel', agentId: 'a', source: 'otel', costUsd, timestamp });
+
+    it('copies events in several steps, skips known ones and can be repeated', async () => {
+      other.atomically(() => {
+        for (let i = 0; i < 2500; i++) other.insertEvent(makeEvent({ id: `e${i}` }));
+      });
+      db.insertEvent(makeEvent({ id: 'e7', agentId: 'kept' }));
+      db.insertEvent(makeEvent({ id: 'own' }));
+      db.save();
+
+      expect(await db.copyEventsFrom(other)).toBe(2499);
+      expect(db.isDirty()).toBe(true);
+      expect(await db.copyEventsFrom(other)).toBe(0);
+      expect(db.getEventCount()).toBe(2501);
+      expect(db.queryEvents({ agentId: 'kept' })).toHaveLength(1);
+    });
+
+    it('goes on when the target is used and saved between two steps', async () => {
+      other.atomically(() => {
+        for (let i = 0; i < 2500; i++) other.insertEvent(makeEvent({ id: `e${i}` }));
+      });
+      const copied = db.copyEventsFrom(other);
+      db.insertEvent(makeEvent({ id: 'own' }));
+      db.save();
+      expect(await copied).toBe(2500);
+      expect(db.getEventCount()).toBe(2501);
+    });
+
+    it('keeps the session with more events and the newer cost entry', () => {
+      db.upsertSession(session(3));
+      db.mergeSessions([session(2)]);
+      expect(db.getSessions()[0].eventCount).toBe(3);
+      db.mergeSessions([session(4)]);
+      expect(db.getSessions()[0].eventCount).toBe(4);
+
+      db.upsertCostEntry(costEntry(5, 10));
+      db.mergeCostEntries([costEntry(9, 9)]);
+      expect(db.getCostEntries()[0].costUsd).toBe(5);
+      db.mergeCostEntries([costEntry(4, 11)]);
+      expect(db.getCostEntries()).toHaveLength(1);
+      expect(db.getCostEntries()[0].costUsd).toBe(4);
+    });
+
+    it('takes back all changes when the work fails', () => {
+      expect(() => db.atomically(() => {
+        db.upsertCostEntry(costEntry(1, 1));
+        throw new Error('no');
+      })).toThrow('no');
+      expect(db.getCostEntries()).toEqual([]);
+    });
+
+    it('refuses a damaged database when asked to verify it', async () => {
+      other.insertEvent(makeEvent());
+      const data = other.save();
+      await expect(EventHorizonDB.create(data, { verify: true }).then((d) => d.close())).resolves.toBeUndefined();
+      data.fill(7, 4096);
+      await expect(EventHorizonDB.create(data, { verify: true })).rejects.toThrow();
+    });
+  });
+
   describe('getDbSizeBytes', () => {
     it('does not reset the dirty flag', () => {
       db.insertEvent(makeEvent());

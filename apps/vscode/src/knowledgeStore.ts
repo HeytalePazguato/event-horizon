@@ -14,12 +14,6 @@ export const LEGACY_KNOWLEDGE_KEY = 'sharedKnowledge';
 /** globalState flag set once the legacy blob has been imported into SQLite. */
 export const KNOWLEDGE_MIGRATED_FLAG = 'knowledgeMigratedToSqlite';
 
-/** Minimal slice of vscode.Memento used by the migration (keeps this module vscode-free). */
-export interface KnowledgeMemento {
-  get<T>(key: string): T | undefined;
-  update(key: string, value: unknown): PromiseLike<void> | void;
-}
-
 /** A cache entry tagged with the plan it belongs to (undefined for workspace scope). */
 export interface StoredKnowledgeEntry {
   entry: KnowledgeEntry;
@@ -86,19 +80,6 @@ export class KnowledgeStore {
     }
     return imported;
   }
-}
-
-/**
- * One-time import of the legacy globalState knowledge blob into SQLite.
- * Sets the migrated flag afterwards so it never re-runs. Returns the number of
- * entries imported, or null if the migration had already run.
- */
-export function migrateLegacyKnowledgeOnce(store: KnowledgeStore, memento: KnowledgeMemento): number | null {
-  if (memento.get<boolean>(KNOWLEDGE_MIGRATED_FLAG)) return null;
-  const legacy = memento.get<KnowledgeEntry[]>(LEGACY_KNOWLEDGE_KEY);
-  const imported = Array.isArray(legacy) ? store.importEntries(legacy) : 0;
-  void memento.update(KNOWLEDGE_MIGRATED_FLAG, true);
-  return imported;
 }
 
 function fromRow(row: PersistedKnowledgeEntry): StoredKnowledgeEntry {

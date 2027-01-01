@@ -1,0 +1,556 @@
+/**
+ * Host services with fakes and a temporary folder: no real home folder, no port.
+ */
+
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { AgentStateManager, MetricsEngine, type AgentEvent } from '@event-horizon/core';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as vscode from 'vscode';
+import { AgentProfiler } from '../agentProfiler';
+import { BudgetManager } from '../budgetManager';
+import { CostTracker } from '../costTracker';
+import { FileReadCache } from '../fileReadCache';
+import { HeartbeatManager } from '../heartbeatManager';
+import { HostMemory } from '../hostMemory';
+import { createHostServices, type HookSetup, type HostManagers, type HostServices } from '../hostServices';
+import { LockManager } from '../lockManager';
+import { FileActivityTracker } from '../mcpServer';
+import { MessageQueue } from '../messageQueue';
+import { ModelTierManager } from '../modelTierManager';
+import { EventHorizonDB } from '../persistence';
+import { PlanBoardManager } from '../planBoard';
+import type { WatchHandle } from '../planFileWatcher';
+import { RoleManager } from '../roleManager';
+import { EventJournal } from '../session/eventJournal';
+import { StateHolder } from '../session/slices';
+import { DATABASE_FILE, UNSAVED_FILE } from '../session/stateStore';
+import { readMedals, type SharedMessage } from '../session/webviewBus';
+import { SessionStore } from '../sessionStore';
+import { SharedKnowledgeStore } from '../sharedKnowledge';
+import { SpawnRegistry } from '../spawnRegistry';
+import { TokenAnalyzer } from '../tokenAnalyzer';
+import { TraceStore } from '../traceStore';
+
+const FAKE_TIMERS = { toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] as const };
+const PLAN = '# Plan\n- [ ] 1.1 First [role: implementer]\n- [ ] 1.2 Second\n';
+
+let dir: string;
+let services: HostServices | null;
+/** File watchers and editor listeners that were created and not disposed. */
+let open: Set<string>;
+let nextHandle = 0;
+
+function handle(kind: string): { dispose(): void } {
+  const id = `${kind}-${nextHandle++}`;
+  open.add(id);
+  return { dispose: () => { open.delete(id); } };
+}
+
+function planFileHandle(): WatchHandle {
+  return { onDidChange: () => {}, onDidCreate: () => {}, onDidDelete: () => {}, ...handle('plan-file') };
+}
+
+beforeEach(() => {
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'eh-host-'));
+  services = null;
+  open = new Set();
+  const event = () => ({ dispose: () => {} });
+  Object.assign(vscode.workspace, {
+    onDidChangeConfiguration: () => handle('configuration'),
+    onDidChangeWorkspaceFolders: () => handle('folders'),
+    createFileSystemWatcher: () => ({ onDidChange: event, onDidCreate: event, onDidDelete: event, ...handle('instructions') }),
+    findFiles: () => Promise.resolve([]),
+  });
+  vi.spyOn(console, 'log').mockImplementation(() => {});
+});
+
+afterEach(async () => {
+  await services?.stop();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+function createManagers(): HostManagers {
+  return {
+    agents: new AgentStateManager(),
+    metrics: new MetricsEngine(),
+    plans: new PlanBoardManager(),
+    messages: new MessageQueue(),
+    locks: new LockManager(1000),
+    roles: new RoleManager(),
+    profiles: new AgentProfiler(),
+    knowledge: new SharedKnowledgeStore(),
+    sessions: new SessionStore(),
+    heartbeats: new HeartbeatManager(),
+    budgets: new BudgetManager(),
+    modelTiers: new ModelTierManager(),
+    traces: new TraceStore(),
+    tokens: new TokenAnalyzer(),
+    costs: new CostTracker(),
+    workers: new SpawnRegistry(),
+    fileActivity: new FileActivityTracker(),
+    hostMemory: new HostMemory(),
+    medals: new StateHolder(readMedals(null)),
+    singularity: new StateHolder<Record<string, unknown> | null>(null),
+  };
+}
+
+/** A window with the state in `managers`. Without the port it may not write shared files. */
+function setup(managers = createManagers(), journal = new EventJournal()) {
+  const port = { held: true };
+  const posted: SharedMessage[] = [];
+  const events: AgentEvent[] = [];
+  const broadcast = vi.fn();
+  const setEventSearch = vi.fn();
+  const hooks = {
+    agents: [
+      { type: 'claude-code' as const, isInstalled: async () => true, install: vi.fn(async () => {}) },
+      { type: 'cursor' as const, isInstalled: async () => false, install: vi.fn(async () => {}) },
+    ],
+    writeLockScripts: vi.fn(async () => {}),
+    writeSkills: vi.fn(async () => {}),
+    findUnconfigured: vi.fn(async () => []),
+    nudgeAgents: vi.fn(async () => {}),
+  } satisfies HookSetup;
+  const watchPlanFile = vi.fn(planFileHandle);
+  const update = vi.fn((_key: string, _value: unknown) => Promise.resolve());
+  const globalState = { get: () => undefined, update } as Pick<vscode.Memento, 'get' | 'update'>;
+  const created = createHostServices({
+    managers,
+    globalState,
+    isHost: () => port.held,
+    journal,
+    folders: () => [dir],
+    bus: { isOpen: true, publish: (message) => { posted.push(message); }, sendEvent: (event) => { events.push(event); } },
+    server: { broadcast, setEventSearch, setProjectGraph: vi.fn(), setGraphBridge: vi.fn() },
+    fileReadCache: new FileReadCache(),
+    hooks,
+    watchPlanFile,
+    readTelemetryBackup: async () => null,
+  });
+  services = created;
+  return { services: created, managers, journal, port, posted, events, broadcast, setEventSearch, hooks, watchPlanFile, update };
+}
+
+let nextEvent = 0;
+function event(type: AgentEvent['type'], payload: Record<string, unknown> = {}, agentId = 'claude-1'): AgentEvent {
+  return { id: `ev-${nextEvent++}`, agentId, agentName: 'One', agentType: 'claude-code', type, timestamp: Date.now(), payload };
+}
+
+async function readDatabase<T>(read: (db: EventHorizonDB) => T): Promise<T> {
+  const db = await EventHorizonDB.create(fs.readFileSync(path.join(dir, 'event-horizon.db')));
+  try {
+    return read(db);
+  } finally {
+    db.close();
+  }
+}
+
+describe('start and stop', () => {
+  it('leaves no timer, watcher or listener behind', async () => {
+    vi.useFakeTimers(FAKE_TIMERS as never);
+    const { services, managers } = setup();
+    managers.plans.loadPlan(PLAN, path.join(dir, 'plan.md'), 'orchestrator', dir);
+    const transcriptPath = path.join(dir, 'transcript.jsonl');
+    fs.writeFileSync(transcriptPath, '');
+
+    for (let round = 0; round < 3; round++) {
+      await services.start({ dir });
+      services.onAgentEvent(event('agent.spawn', { transcriptPath }));
+      managers.plans.claimTask('1.1', `claude-${round}`, 'One');
+      managers.knowledge.write(`key-${round}`, 'value', 'workspace', 'One', 'claude-1');
+      expect(vi.getTimerCount()).toBeGreaterThan(0);
+      expect([...open].map((id) => id.replace(/-\d+$/, '')).sort())
+        .toEqual(['configuration', 'folders', 'folders', 'instructions', 'plan-file']);
+
+      await services.stop();
+      expect(vi.getTimerCount()).toBe(0);
+      expect(open.size).toBe(0);
+    }
+  });
+
+  it('processes an event once after start, stop and start', async () => {
+    const { services, managers, events, broadcast } = setup();
+    await services.start({ dir });
+    await services.stop();
+    await services.start({ dir });
+    const call = event('tool.call', { toolName: 'Read' });
+    services.onAgentEvent(call);
+
+    expect(events.map((e) => e.id)).toEqual([call.id]);
+    expect(broadcast).toHaveBeenCalledTimes(1);
+    expect(managers.metrics.getMetrics('claude-1')?.toolCalls).toBe(1);
+    await services.stop();
+    expect(await readDatabase((db) => db.queryEvents().map((e) => e.id))).toEqual([call.id]);
+  });
+
+  it('ignores events and saves nothing while stopped', async () => {
+    const { services, managers, events, update } = setup();
+    services.onAgentEvent(event('agent.spawn'));
+    managers.plans.loadPlan(PLAN, path.join(dir, 'plan.md'), 'orchestrator', dir);
+    managers.plans.claimTask('1.1', 'claude-1', 'One');
+    managers.roles.assignRole('tester', 'claude-code', 'claude-1');
+    managers.messages.claimHandle('claude-1', dir, 'one', () => false);
+    managers.knowledge.write('key', 'value', 'workspace', 'One', 'claude-1');
+
+    expect(events).toEqual([]);
+    expect(services.purgeStaleAgents()).toEqual([]);
+    expect(update).not.toHaveBeenCalled();
+    expect(fs.readdirSync(dir)).toEqual([]);
+  });
+
+  it('can be stopped during the start, and started again during the stop', async () => {
+    const { services, setEventSearch } = setup();
+    const first = services.start({ dir });
+    const stopped = services.stop();
+    const second = services.start({ dir });
+    await Promise.all([first, stopped, second]);
+    expect(services.database).not.toBeNull();
+    services.onAgentEvent(event('agent.spawn'));
+    await services.stop();
+    expect(services.database).toBeNull();
+    expect(setEventSearch).toHaveBeenLastCalledWith(undefined);
+    expect(await readDatabase((db) => db.getEventCount())).toBe(1);
+  });
+
+  it('starts after a start that failed halfway', async () => {
+    vi.useFakeTimers(FAKE_TIMERS as never);
+    const { services, managers, watchPlanFile, events } = setup();
+    managers.plans.loadPlan(PLAN, path.join(dir, 'plan.md'), 'orchestrator', dir);
+    watchPlanFile.mockImplementationOnce(() => { throw new Error('no watcher'); });
+    await expect(services.start({ dir })).rejects.toThrow('no watcher');
+    expect(vi.getTimerCount()).toBe(0);
+    expect(open.size).toBe(0);
+
+    await services.start({ dir });
+    services.onAgentEvent(event('agent.spawn'));
+    expect(events).toHaveLength(1);
+  });
+});
+
+describe('saving', () => {
+  it('saves before stop returns when nothing else runs', async () => {
+    const { services } = setup();
+    await services.start({ dir });
+    services.onAgentEvent(event('agent.spawn'));
+    const stopped = services.stop();
+    expect(await readDatabase((db) => db.getEventCount())).toBe(1);
+    await stopped;
+  });
+
+  it('replaces a save that is still running', async () => {
+    vi.useFakeTimers(FAKE_TIMERS as never);
+    const { services } = setup();
+    await services.start({ dir });
+    const opened = vi.spyOn(fs.promises, 'open');
+    services.onAgentEvent(event('agent.spawn'));
+    vi.advanceTimersByTime(60_000);
+    expect(opened).toHaveBeenCalled();
+    services.onAgentEvent(event('tool.call', { toolName: 'Read' }));
+    await services.stop();
+    vi.useRealTimers();
+    await vi.waitFor(() => expect(fs.readdirSync(dir).filter((name) => name.endsWith('.tmp'))).toEqual([]));
+    expect(await readDatabase((db) => db.getEventCount())).toBe(2);
+  });
+
+  it('writes only a small file when another window takes over, which adds the events once', async () => {
+    const first = setup();
+    await first.services.start({ dir });
+    first.services.onAgentEvent(event('agent.spawn'));
+    await first.services.stop();
+    const before = fs.statSync(path.join(dir, DATABASE_FILE)).mtimeMs;
+
+    await first.services.start({ dir });
+    first.services.onAgentEvent(event('tool.call', { toolName: 'Read' }));
+    first.services.onAgentEvent(event('task.complete', { inputTokens: 5 }));
+    await first.services.stop({ quick: true });
+    expect(fs.statSync(path.join(dir, DATABASE_FILE)).mtimeMs).toBe(before);
+    expect(JSON.parse(fs.readFileSync(path.join(dir, UNSAVED_FILE), 'utf8'))).toHaveLength(2);
+
+    // The next window has received the same events before.
+    const next = setup(createManagers(), first.journal);
+    const starting = next.services.start({ dir, takeover: true });
+    next.services.onAgentEvent(event('task.start'));
+    await starting;
+    await next.services.stop();
+    expect(await readDatabase((db) => db.queryEvents().map((e) => e.type).sort()))
+      .toEqual(['agent.spawn', 'task.complete', 'task.start', 'tool.call']);
+    await vi.waitFor(() => expect(fs.existsSync(path.join(dir, UNSAVED_FILE))).toBe(false));
+  });
+
+  it('keeps the unsaved events when it is stopped while it opens the database', async () => {
+    const { services, journal } = setup();
+    fs.writeFileSync(path.join(dir, UNSAVED_FILE), JSON.stringify([{ event: event('agent.spawn') }]));
+    const starting = services.start({ dir });
+    services.onAgentEvent(event('tool.call', { toolName: 'Read' }));
+    await services.stop();
+    await starting;
+    expect(journal.entries()).toHaveLength(2);
+    await services.start({ dir });
+    await services.stop();
+    expect(await readDatabase((db) => db.getEventCount())).toBe(2);
+  });
+
+  it('writes nothing without the port', async () => {
+    const { services, port } = setup();
+    await services.start({ dir });
+    services.onAgentEvent(event('agent.spawn'));
+    port.held = false;
+    await services.stop();
+    expect(fs.readdirSync(dir).filter((name) => !name.startsWith('.'))).toEqual([]);
+  });
+
+  it('saves to another folder after a move', async () => {
+    const { services } = setup();
+    await services.start({ dir });
+    services.onAgentEvent(event('agent.spawn'));
+    const old = dir;
+    dir = path.join(old, 'next');
+    fs.mkdirSync(dir);
+    services.moveTo(dir);
+    await services.stop();
+    expect(await readDatabase((db) => db.getEventCount())).toBe(1);
+    expect(fs.existsSync(path.join(old, DATABASE_FILE))).toBe(false);
+    dir = old;
+  });
+
+  it('neither replaces nor forgets a database that it cannot read', async () => {
+    fs.writeFileSync(path.join(dir, DATABASE_FILE), 'not a database');
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const message = vi.spyOn(vscode.window, 'showErrorMessage');
+    const { services, managers } = setup();
+    await services.start({ dir });
+    expect(services.database).toBeNull();
+    expect(services.databaseProblem).toBe('The saved history is not available.');
+    expect(message).toHaveBeenCalledTimes(1);
+    services.onAgentEvent(event('agent.spawn'));
+    managers.knowledge.write('new', 'value', 'workspace', 'One', 'claude-1');
+    await services.stop();
+    expect(fs.readFileSync(path.join(dir, DATABASE_FILE), 'utf8')).toBe('not a database');
+    expect(JSON.parse(fs.readFileSync(path.join(dir, UNSAVED_FILE), 'utf8'))).toHaveLength(1);
+    expect(managers.knowledge.serializeWorkspace()).toHaveLength(1);
+  });
+
+  it('stores costs and telemetry again after a restart', async () => {
+    const { services, managers } = setup();
+    for (const [round, costUsd] of [1, 2].entries()) {
+      await services.start({ dir });
+      services.onStatusLine({ sessionId: `s${round}`, costUsd } as Parameters<HostServices['onStatusLine']>[0]);
+      services.onOtlpMetrics([{
+        metric: 'cost', sessionId: 'otel', value: costUsd, temporality: 'delta', startTimeMs: round, timeMs: Date.now(), attributes: {},
+      }], '', '');
+      await services.stop();
+    }
+    const totals = await readDatabase((db) => new Map(db.queryCostTotals().map((t) => [t.agentId, true])));
+    expect([...totals.keys()].sort()).toEqual(['otel', 's0', 's1']);
+    expect(managers.costs.ledger.totalForAgent('otel')).toBe(3);
+
+    await services.start({ dir });
+    expect(services.telemetry!.queryRollups().reduce((sum, row) => sum + row.costUsd, 0)).toBe(3);
+  });
+
+});
+
+describe('tabs', () => {
+  it('gives a new tab all periodic updates and open tabs only what has changed', async () => {
+    const { services, managers, posted } = setup();
+    await services.start({ dir });
+    const types = ['traces-update', 'cost-insights-update', 'wormhole-update', 'heartbeat-update'];
+    expect(services.periodicUpdates().map((m) => m.type)).toEqual(types);
+    posted.length = 0;
+    managers.heartbeats.beat('claude-1');
+    expect(services.periodicUpdates().map((m) => m.type)).toEqual(types);
+    expect(posted.map((m) => m.type)).toEqual(['heartbeat-update']);
+  });
+});
+
+describe('knowledge', () => {
+  const keys = (managers: HostManagers) => managers.knowledge.serializeWorkspace().map((e) => e.key).sort();
+  const write = (managers: HostManagers, key: string) => managers.knowledge.write(key, 'value', 'workspace', 'One', 'claude-1');
+
+  it('keeps changes made while stopped', async () => {
+    const { services, managers } = setup();
+    await services.start({ dir });
+    write(managers, 'kept');
+    write(managers, 'deleted');
+    managers.knowledge.write('plan-note', 'value', 'plan', 'One', 'claude-1', 'p1');
+    await services.stop();
+
+    managers.knowledge.delete('deleted', 'workspace', 'user');
+    write(managers, 'new');
+    await services.start({ dir });
+    expect(keys(managers)).toEqual(['kept', 'new']);
+    expect(managers.knowledge.serializePlan('p1')).toHaveLength(1);
+    await services.stop();
+    expect(await readDatabase((db) => db.queryKnowledge().map((e) => e.key).sort())).toEqual(['kept', 'new', 'plan-note']);
+  });
+
+  it('follows the running session at a takeover, and the database otherwise', async () => {
+    const first = setup();
+    await first.services.start({ dir });
+    write(first.managers, 'deleted-later');
+    await first.services.stop();
+
+    const other = setup();
+    await other.services.start({ dir });
+    expect(keys(other.managers)).toEqual(['deleted-later']);
+    await other.services.stop();
+
+    // A new session without any state keeps what the database has.
+    const fresh = setup();
+    write(fresh.managers, 'of-the-session');
+    await fresh.services.start({ dir, takeover: true });
+    expect(keys(fresh.managers)).toEqual(['deleted-later', 'of-the-session']);
+    await fresh.services.stop();
+
+    const successor = setup();
+    successor.managers.hostMemory.restore(fresh.managers.hostMemory.serialize());
+    write(successor.managers, 'of-the-session');
+    await successor.services.start({ dir, takeover: true });
+    expect(keys(successor.managers)).toEqual(['of-the-session']);
+  });
+
+});
+
+describe('agents', () => {
+  it('ends an agent once and keeps the payload of its last event', async () => {
+    const { services, managers, events } = setup();
+    await services.start({ dir });
+    services.onAgentEvent(event('agent.spawn'));
+    services.onAgentEvent(event('agent.terminate', { inputTokens: 7 }));
+    services.onAgentEvent(event('agent.terminate'));
+    expect(events.filter((e) => e.type === 'agent.terminate').map((e) => e.payload))
+      .toEqual([expect.objectContaining({ inputTokens: 7, reason: 'session-end', lifecycle: true })]);
+    expect(managers.agents.getAgent('claude-1')?.state).not.toBe('thinking');
+  });
+
+  it('does not stop a worker that was started long before the services', async () => {
+    vi.useFakeTimers(FAKE_TIMERS as never);
+    const { services, managers } = setup();
+    managers.plans.loadPlan(PLAN, 'inline', 'orchestrator', dir);
+    managers.plans.claimTask('1.1', 'worker', 'Worker');
+    managers.workers.restore({
+      agents: [['worker', { type: 'claude-code', terminalName: 'Worker', role: 'implementer', taskId: '1.1', spawnedAt: Date.now() - 3_600_000 }]],
+      sessionToSpawn: [],
+    });
+    const stopWorker = vi.spyOn(managers.workers, 'stop').mockResolvedValue({} as never);
+    await services.start({ dir, takeover: true });
+    vi.advanceTimersByTime(60_000);
+    expect(stopWorker).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(10 * 60_000);
+    expect(stopWorker).toHaveBeenCalledWith('worker');
+  });
+});
+
+describe('a host that continues a session', () => {
+  /** The same state in another window, as after a takeover. */
+  function successorOf(managers: HostManagers) {
+    const next = createManagers();
+    for (const id of ['agents', 'metrics', 'costs', 'hostMemory'] as const) {
+      (next[id] as { restore(data: unknown): void }).restore(JSON.parse(JSON.stringify(managers[id].serialize())));
+    }
+    return setup(next);
+  }
+
+  it('goes on adding up telemetry costs', async () => {
+    const send = (services: HostServices, value: number, temporality: 'delta' | 'cumulative', startTimeMs: number) => services.onOtlpMetrics([{
+      metric: 'cost', sessionId: temporality, value, temporality, startTimeMs, timeMs: Date.now(), attributes: {},
+    }], '', '');
+    const first = setup();
+    await first.services.start({ dir });
+    send(first.services, 1, 'delta', 1);
+    send(first.services, 1, 'cumulative', 1);
+    await first.services.stop({ quick: true });
+
+    const next = successorOf(first.managers);
+    await next.services.start({ dir, takeover: true });
+    send(next.services, 2, 'delta', 2);
+    send(next.services, 3, 'cumulative', 1);
+    expect(next.managers.costs.ledger.totalForAgent('delta')).toBe(3);
+    expect(next.managers.costs.ledger.totalForAgent('cumulative')).toBe(3);
+  });
+
+  it('does not process a transcript again, but what was added meanwhile', async () => {
+    const transcriptPath = path.join(dir, 'transcript.jsonl');
+    const turn = JSON.stringify({ type: 'assistant', message: { model: 'claude-opus-5', stop_reason: 'end_turn', content: [{ type: 'text', text: 'a' }], usage: { input_tokens: 10 } } });
+    fs.writeFileSync(transcriptPath, `${turn}\n`);
+    const fromTranscript = (events: AgentEvent[]) => events.filter((e) => e.id.startsWith('ev-tw-'));
+    const first = setup();
+    await first.services.start({ dir });
+    first.services.onAgentEvent(event('agent.spawn', { transcriptPath }));
+    await vi.waitFor(() => expect(fromTranscript(first.events).length).toBeGreaterThan(0));
+    const perTurn = fromTranscript(first.events).length;
+    await first.services.stop({ quick: true });
+
+    fs.appendFileSync(transcriptPath, `${turn}\n`);
+    const next = successorOf(first.managers);
+    await next.services.start({ dir, takeover: true });
+    next.services.onAgentEvent(event('tool.call', { transcriptPath, toolName: 'Read' }));
+    await vi.waitFor(() => expect(fromTranscript(next.events).length).toBeGreaterThan(0));
+    expect(fromTranscript(next.events)).toHaveLength(perTurn);
+    expect(fromTranscript(next.events).at(-1)!.payload.inputTokens).toBe(20);
+  });
+
+  it('writes the checkboxes that the host before could not write', async () => {
+    const planFile = path.join(dir, 'plan.md');
+    fs.writeFileSync(planFile, PLAN);
+    const first = setup();
+    const { id } = first.managers.plans.loadPlan(PLAN, planFile, 'orchestrator', dir);
+    await first.services.start({ dir });
+    first.managers.plans.claimTask('1.1', 'claude-1', 'One');
+    first.managers.plans.updateTask('1.1', 'claude-1', 'done');
+    await first.services.stop({ quick: true });
+    expect(first.managers.hostMemory.unwrittenPlans.keys()).toEqual([id]);
+
+    await first.services.start({ dir, takeover: true });
+    await vi.waitFor(() => expect(fs.readFileSync(planFile, 'utf8')).toContain('[x] 1.1'), { timeout: 8000 });
+    await vi.waitFor(() => expect(first.managers.hostMemory.unwrittenPlans.keys()).toEqual([]));
+  }, 15_000);
+
+  it('does not bring back an agent that has ended', async () => {
+    const first = setup();
+    await first.services.start({ dir });
+    first.services.onAgentEvent(event('agent.spawn'));
+    first.services.onAgentEvent(event('agent.terminate'));
+    await first.services.stop({ quick: true });
+    const next = successorOf(first.managers);
+    await next.services.start({ dir, takeover: true });
+    next.services.onAgentEvent(event('agent.terminate'));
+    expect(next.events).toEqual([]);
+  });
+});
+
+describe('hooks', () => {
+  it('updates installed hooks at every start and looks for other agents once', async () => {
+    const { services, hooks } = setup();
+    await services.start({ dir, takeover: true });
+    await vi.waitFor(() => expect(hooks.nudgeAgents).toHaveBeenCalledTimes(1));
+    expect(hooks.findUnconfigured).not.toHaveBeenCalled();
+    for (let starts = 2; starts <= 3; starts++) {
+      await services.stop();
+      await services.start({ dir });
+      await vi.waitFor(() => expect(hooks.nudgeAgents).toHaveBeenCalledTimes(starts));
+    }
+    expect(hooks.findUnconfigured).toHaveBeenCalledTimes(1);
+    expect(hooks.agents[0].install).toHaveBeenCalledTimes(3);
+    expect(hooks.agents[1].install).not.toHaveBeenCalled();
+  });
+
+  it('finishes the running step at a stop and begins no other', async () => {
+    const { services, hooks } = setup();
+    let finish = (): void => {};
+    hooks.agents[0].install.mockImplementation(() => new Promise<void>((resolve) => { finish = resolve; }));
+    await services.start({ dir });
+    await vi.waitFor(() => expect(hooks.agents[0].install).toHaveBeenCalled());
+    let stopped = false;
+    const stop = services.stop().then(() => { stopped = true; });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(stopped).toBe(false);
+    finish();
+    await stop;
+    expect(hooks.writeSkills).not.toHaveBeenCalled();
+  });
+});

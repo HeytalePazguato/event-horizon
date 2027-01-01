@@ -6,12 +6,15 @@
  * straight after a clean checkout) the suite generates it itself.
  */
 
-import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { execFileSync } from 'child_process';
+import * as http from 'http';
+import type { AddressInfo } from 'net';
+import { execFileSync, spawn } from 'child_process';
 import { pathToFileURL } from 'url';
+import { drainOutbox } from '../hookOutbox.js';
 
 const pkgRoot = path.resolve(__dirname, '..', '..');
 const generatedFile = path.join(pkgRoot, 'src', 'generated', 'pluginSources.ts');
@@ -38,9 +41,19 @@ beforeAll(async () => {
   V1 = mod.OPENCODE_V1_SOURCE;
   V2 = mod.OPENCODE_V2_SOURCE;
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'eh-plugin-'));
+  // The plugin stores reports in the home folder.
+  process.env.HOME = tmpDir;
+  process.env.USERPROFILE = tmpDir;
+  if (os.homedir() !== tmpDir) throw new Error('The tests would use the real home folder');
 });
 
+const realHome = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+
 afterAll(() => {
+  for (const [name, value] of Object.entries(realHome)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
   if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
@@ -131,11 +144,10 @@ describe('built v2 plugin at runtime', () => {
       expect(typeof cleanup).toBe('function');
       expect(hooks).toEqual(['tool:execute.before', 'tool:execute.after', 'permission:evaluate']);
 
-      // Let the subscription loop forward its one event.
-      await new Promise((r) => setTimeout(r, 20));
       const names = () => calls.map((c) => (JSON.parse(c.init.body ?? '{}') as { event: string }).event);
+      // The subscription loop forwards its one event.
+      await vi.waitFor(() => expect(names()).toContain('session.idle'));
       expect(names()).toContain('session.created');
-      expect(names()).toContain('session.idle');
       expect(calls[0].url).toBe('http://127.0.0.1:28765/opencode');
       expect(calls[0].init.headers?.Authorization).toBe(`Bearer ${TOKEN}`);
 
@@ -148,4 +160,93 @@ describe('built v2 plugin at runtime', () => {
       vi.unstubAllGlobals();
     }
   });
+});
+
+describe('undelivered reports', () => {
+  interface Call { id: string; event: string }
+  let calls: Call[];
+  let answer: (res: http.ServerResponse) => void;
+  let server: http.Server;
+  let port: number;
+  let home: string;
+  let outbox: string;
+
+  beforeEach(async () => {
+    calls = [];
+    answer = (res) => { res.end('{}'); };
+    home = fs.mkdtempSync(path.join(tmpDir, 'home José '));
+    outbox = path.join(home, '.event-horizon', 'outbox');
+    server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      req.on('end', () => {
+        const { event } = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { event: string };
+        calls.push({ id: String(req.headers['x-eh-report-id']), event });
+        answer(res);
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    port = (server.address() as AddressInfo).port;
+  });
+  const stopServer = () => new Promise<void>((resolve) => {
+    server.closeAllConnections();
+    server.close(() => resolve());
+  });
+  afterEach(stopServer);
+
+  /** Runs the v1 plugin in its own process: one event of each kind, then the normal end of the process. */
+  function runPlugin(): Promise<void> {
+    const plugin = writeMjs('v1-outbox.mjs', withToken(V1).replace('EH_PORT = 28765', `EH_PORT = ${port}`));
+    expect(fs.readFileSync(plugin, 'utf8')).not.toContain('28765');
+    const main = writeMjs('v1-main.mjs', `
+      // The heartbeat of the plugin must not keep this process alive.
+      const every = globalThis.setInterval;
+      globalThis.setInterval = (...args) => every(...args).unref();
+      const { default: plugin } = await import(${JSON.stringify(pathToFileURL(plugin).href)});
+      const hooks = await plugin({ directory: '/work/José' });
+      await hooks.event({ event: { type: 'message.part.updated', properties: { part: { type: 'text' } } } });
+      await hooks.event({ event: { type: 'permission.asked' } });
+      await hooks.event({ event: { type: 'session.idle' } });
+    `);
+    return new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [main], { env: { ...process.env, HOME: home, USERPROFILE: home } });
+      let output = '';
+      child.stdout.on('data', (d) => { output += d; });
+      child.stderr.on('data', (d) => { output += d; });
+      child.on('error', reject);
+      child.on('close', (code) => (code === 0 && output === '' ? resolve() : reject(new Error(`${code}: ${output}`))));
+    });
+  }
+
+  async function drained(): Promise<Call[]> {
+    const got: Call[] = [];
+    await drainOutbox(outbox, async (route, id, payload) => {
+      expect(route).toBe('opencode');
+      got.push({ id, event: (payload as { event: string }).event });
+    });
+    expect(fs.existsSync(path.join(outbox, 'bad'))).toBe(false);
+    return got;
+  }
+  const KEPT = ['session.created', 'session.idle', 'session.deleted'];
+
+  it('are stored when the server is stopped', async () => {
+    await stopServer();
+    await runPlugin();
+    expect((await drained()).map((c) => c.event)).toEqual(KEPT);
+  }, 30_000);
+
+  it.each([503, 429])('are stored with the ID of the request when the server answers %i', async (status) => {
+    answer = (res) => { res.writeHead(status).end(); };
+    await runPlugin();
+    const got = await drained();
+    expect(got.map((c) => c.event)).toEqual(KEPT);
+    for (const call of got) expect(calls).toContainEqual(call);
+  }, 30_000);
+
+  it.each([200, 401])('are not stored when the server answers %i', async (status) => {
+    answer = (res) => { res.writeHead(status).end('{}'); };
+    await runPlugin();
+    expect(calls.map((c) => c.event).sort()).toEqual([...KEPT, 'message.part.updated', 'permission.asked'].sort());
+    expect(await drained()).toEqual([]);
+  }, 30_000);
 });

@@ -6,24 +6,29 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import * as os from 'os';
 import * as fsp from 'fs/promises';
-import type { AgentStateManager, MetricsEngine } from '@event-horizon/core';
+import { isDeepStrictEqual } from 'util';
 import { runSetupClaudeCodeHooks, isClaudeCodeHooksInstalled, removeClaudeCodeHooks } from './setupHooks.js';
 import { runSetupOpenCodeHooks, isOpenCodeHooksInstalled, removeOpenCodeHooks } from './setupOpenCodeHooks.js';
 import { runSetupCopilotHooks, isCopilotHooksInstalled, removeCopilotHooks } from './setupCopilotHooks.js';
 import { setupCursorHooks, isCursorHooksInstalled, removeCursorHooks, registerCursorMcpServer } from './setupCursorHooks.js';
 import type { SkillInfo } from './skillScanner.js';
-import { planBoardManager, roleManager, agentProfiler, sharedKnowledge, spawnRegistry, setWebviewSelectedPlanId, getProjectGraphStore, getProjectGraphLifecycle, onProjectGraphLifecycleReady, webviewPlanId } from './eventServer.js';
-import { getDatabase, resetBroadcastHashes } from './extension.js';
+import { getProjectGraphStore, onProjectGraphLifecycleReady } from './eventServer.js';
+import { EventSearchEngine } from './eventSearch.js';
+import type { HostManagers, HostServices } from './hostServices.js';
+import type { PlanBoard } from './planBoard.js';
+import type { RoleDefinition } from './roleManager.js';
+import type { WebviewPayload } from './session/protocol.js';
+import { combineMedals, combineSingularity, readMedals, type OpenTab, type SharedMessage, type TabMessage, type WebviewBus } from './session/webviewBus.js';
 import { GraphQueryEngine } from './projectGraph/queryEngine.js';
 import { isRecommendationAction } from '@event-horizon/core';
 import { dispatchRecommendationAction } from './recommendationActions.js';
 import { buildFileDigest } from './knowledgeDigest.js';
-import type { GraphNodeType, GraphTag } from './projectGraph/index.js';
+import type { GraphEdge, GraphNode, GraphNodeType, GraphTag, ProjectGraphStore } from './projectGraph/index.js';
 
 // ── Marketplace search ───────────────────────────────────────────────────────
 
 async function handleMarketplaceSearch(
-  webview: vscode.Webview,
+  show: (message: TabMessage) => void,
   marketplaceUrl: string,
   query: string,
 ): Promise<void> {
@@ -41,7 +46,7 @@ async function handleMarketplaceSearch(
         url: `https://www.skillhub.club/skills/${s.slug ?? s.name ?? ''}`,
         source: 'SkillHub',
       }));
-      void webview.postMessage({ type: 'marketplace-search-results', results, source: marketplaceUrl });
+      show({ type: 'marketplace-search-results', results, source: marketplaceUrl });
     } else {
       const searchUrl = `${marketplaceUrl.replace(/\/$/, '')}/api/search?q=${encodeURIComponent(query)}`;
       const response = await fetch(searchUrl, { signal: AbortSignal.timeout(SEARCH_TIMEOUT_MS) });
@@ -54,11 +59,11 @@ async function handleMarketplaceSearch(
         url: s.url ?? marketplaceUrl,
         source: new URL(marketplaceUrl).hostname,
       }));
-      void webview.postMessage({ type: 'marketplace-search-results', results, source: marketplaceUrl });
+      show({ type: 'marketplace-search-results', results, source: marketplaceUrl });
     }
   } catch (err) {
     const isTimeout = err instanceof DOMException && err.name === 'TimeoutError';
-    void webview.postMessage({ type: 'marketplace-search-error', source: marketplaceUrl, reason: isTimeout ? 'timeout' : 'error' });
+    show({ type: 'marketplace-search-error', source: marketplaceUrl, reason: isTimeout ? 'timeout' : 'error' });
   }
 }
 
@@ -185,7 +190,7 @@ async function handleDuplicateSkill(filePath: string, newName: string): Promise<
   }
 }
 
-// ── Shared webview setup ─────────────────────────────────────────────────────
+// ── Connected agents ─────────────────────────────────────────────────────
 
 async function getConnectedAgentTypes(): Promise<string[]> {
   const types: string[] = [];
@@ -282,870 +287,746 @@ async function writeVscodeConfig(msg: {
   }
 }
 
-/** Spend per agent from the cost ledger, including agents that have been evicted. */
-export type CostTotals = { totalUsd: number; byAgent: Record<string, number> };
+// ── Shared content ───────────────────────────────────────────────────────────
 
-/** Set up hydration + message handling for the full universe webview. */
-function wireUniverseWebview(
-  webview: vscode.Webview,
-  context: vscode.ExtensionContext,
-  agentStateManager: AgentStateManager,
-  metricsEngine: MetricsEngine,
-  getSkills?: () => SkillInfo[],
-  rescanSkills?: () => Promise<SkillInfo[]>,
-  getCostTotals?: () => CostTotals,
-): void {
-  // Guard to suppress config-change echoes when the webview writes back to VS Code settings
-  let suppressConfigEcho = false;
-
-  // Listen for VS Code settings changes and push to webview
-  const configListener = vscode.workspace.onDidChangeConfiguration((e) => {
-    if (suppressConfigEcho) return;
-    if (e.affectsConfiguration('eventHorizon')) {
-      const cfg = readVscodeConfig();
-      const savedGeneral = context.globalState.get<Record<string, unknown>>('generalSettings');
-      void webview.postMessage({
-        type: 'init-settings',
-        ...cfg,
-        // tourCompleted is the only non-config setting still in globalState
-        tourCompleted: (savedGeneral as Record<string, unknown> | undefined)?.tourCompleted,
-      });
-    }
-  });
-  // Clean up listener when webview is disposed (handled by caller via context.subscriptions)
-  context.subscriptions.push(configListener);
-
-  // Refresh the Knowledge → Graph stats whenever the per-project graph DB
-  // swaps (workspace folder change), closes (folder removed), or is rebuilt
-  // by `/eh:optimize-context`. Without these the stats line stays stale.
-  //
-  // workspaceOpen is sourced from `vscode.workspace.workspaceFolders` —
-  // the authoritative answer to "is a folder open" — not from the
-  // lifecycle's tracking state, which can briefly be `null` during
-  // attach races or after a corrupt-DB attach failure.
-  //
-  // The webview can open before the activation IIFE finishes wiring the
-  // lifecycle. `onProjectGraphLifecycleReady` fires immediately if the
-  // lifecycle is already set, OR later when `setProjectGraphLifecycle`
-  // is called — covering both timings.
-  const subscribeLifecycle = (lifecycle: import('./projectGraph/index.js').ProjectGraphLifecycle): void => {
-    const pushCurrent = (): void => {
-      const store = lifecycle.getActiveStore();
-      const workspaceOpen = !!vscode.workspace.workspaceFolders?.[0];
-      if (store) {
-        const stats = store.getStats();
-        void webview.postMessage({
-          type: 'graph-stats-update',
-          stats: {
-            ...stats,
-            lastBuildAt: stats.fileCount > 0 ? Date.now() : undefined,
-            workspaceOpen: true,
-          },
-        });
-      } else {
-        void webview.postMessage({
-          type: 'graph-stats-update',
-          stats: { nodeCount: 0, edgeCount: 0, fileCount: 0, workspaceOpen },
-        });
-      }
-    };
-
-    const lifecycleListener = lifecycle.onActiveStoreChange((store) => {
-      pushCurrent();
-      if (store) {
-        void webview.postMessage({ type: 'graph-data-changed' });
-      }
-    });
-    context.subscriptions.push(lifecycleListener);
-
-    const dataListener = lifecycle.onDataChange(() => {
-      pushCurrent();
-      void webview.postMessage({ type: 'graph-data-changed' });
-    });
-    context.subscriptions.push(dataListener);
-
-    // Push the current state right now — this is the catch-up for the
-    // case where the webview opened before activation finished. If the
-    // lifecycle already has a graph, this triggers the canvas to fetch
-    // it; if not, it just sets workspaceOpen so the UI shows the right
-    // empty state.
-    pushCurrent();
-    if (lifecycle.getActiveStore()) {
-      void webview.postMessage({ type: 'graph-data-changed' });
-    }
+/** A plan as the tab shows it. */
+function planView(board: PlanBoard) {
+  return {
+    loaded: true as const,
+    id: board.id,
+    name: board.name,
+    status: board.status,
+    sourceFile: board.sourceFile,
+    lastUpdatedAt: board.lastUpdatedAt,
+    strategy: board.strategy,
+    maxBudgetUsd: board.maxBudgetUsd,
+    tasks: board.tasks.map((t) => ({
+      id: t.id,
+      title: t.title,
+      status: t.status,
+      assignee: t.assigneeName ?? t.assignee,
+      assigneeId: t.assignee,
+      blockedBy: t.blockedBy,
+      notes: t.notes,
+      role: t.role,
+      retryCount: t.retryCount ?? 0,
+      failedReason: t.failedReason ?? null,
+      acceptanceCriteria: t.acceptanceCriteria ?? null,
+      verifyCommand: t.verifyCommand ?? null,
+      complexity: t.complexity ?? null,
+      modelTier: t.modelTier ?? null,
+      verificationStatus: t.verificationStatus ?? null,
+    })),
   };
-  const lifecycleReadySubscription = onProjectGraphLifecycleReady(subscribeLifecycle);
-  context.subscriptions.push(lifecycleReadySubscription);
+}
 
-  function hydrateWebview() {
-    void getConnectedAgentTypes().then((agentTypes) => {
-      void webview.postMessage({ type: 'connected-agents', agentTypes });
+function graphStats(): SharedMessage {
+  const stats = getProjectGraphStore()?.getStats();
+  return {
+    type: 'graph-stats-update',
+    stats: stats
+      ? { ...stats, lastBuildAt: stats.fileCount > 0 ? Date.now() : undefined, workspaceOpen: true }
+      // The editor knows whether a folder is open; the graph may still be opening.
+      : { nodeCount: 0, edgeCount: 0, fileCount: 0, workspaceOpen: !!vscode.workspace.workspaceFolders?.[0] },
+  };
+}
+
+function browseGraph(store: ProjectGraphStore, message: WebviewPayload, page: number, pageSize: number) {
+  const filter = (message.filter as { type?: string; tag?: string; search?: string }) ?? {};
+  let nodes: GraphNode[];
+  let total: number;
+  let matchIds: string[] | undefined;
+  if (filter.search) {
+    // Search path: return matches PLUS their 1-hop neighbours so
+    // the user sees the full local context of a query, not just
+    // isolated dots. Total budget = pageSize (200), prioritising
+    // matches first; neighbours fill the remaining budget by
+    // edge-degree so the most-connected adjacent nodes win.
+    const allMatches = store.searchNodes(filter.search, {
+      type: filter.type as GraphNodeType | undefined,
+      tag: filter.tag as GraphTag | undefined,
     });
+    total = allMatches.length;
+    const matchSlice = allMatches.slice(0, pageSize);
+    matchIds = matchSlice.map((n) => n.id);
+    const matchSet = new Set(matchIds);
 
-    const agents = agentStateManager.getAllAgents();
-    const metrics = metricsEngine.getAllMetrics();
-    if (agents.length > 0) {
-      void webview.postMessage({ type: 'init-state', agents, metrics });
-    }
-    // Ledger totals include evicted agents, which the per-agent metrics no longer carry.
-    if (getCostTotals) void webview.postMessage({ type: 'cost-totals', ...getCostTotals() });
-
-    // Push the current graph state on connect — the lifecycle may have
-    // already attached to a pre-existing `<folder>/.eh/graph.db` before
-    // this webview was created, so the onActiveStoreChange event would
-    // have fired into the void. Hydrate explicitly here.
-    const lifecycleAtHydrate = getProjectGraphLifecycle();
-    const workspaceOpenAtHydrate = !!vscode.workspace.workspaceFolders?.[0];
-    if (lifecycleAtHydrate) {
-      const store = lifecycleAtHydrate.getActiveStore();
-      if (store) {
-        const stats = store.getStats();
-        void webview.postMessage({
-          type: 'graph-stats-update',
-          stats: {
-            ...stats,
-            lastBuildAt: stats.fileCount > 0 ? Date.now() : undefined,
-            workspaceOpen: true,
-          },
-        });
-        // Trigger a fresh browse-request from the webview. The initial
-        // useEffect on mount may have fired before this hydrate ran, and
-        // the lifecycle might not have been attached yet at that moment —
-        // bumping the refresh nonce guarantees the canvas re-fetches now
-        // that we know there's a real graph to show.
-        void webview.postMessage({ type: 'graph-data-changed' });
-      } else {
-        void webview.postMessage({
-          type: 'graph-stats-update',
-          stats: { nodeCount: 0, edgeCount: 0, fileCount: 0, workspaceOpen: workspaceOpenAtHydrate },
-        });
+    // Collect 1-hop neighbours via getEdges (both directions).
+    const neighborDegree = new Map<string, number>();
+    for (const m of matchSlice) {
+      const outE = store.getEdges({ sourceId: m.id });
+      for (const e of outE) {
+        if (matchSet.has(e.targetId)) continue;
+        neighborDegree.set(e.targetId, (neighborDegree.get(e.targetId) ?? 0) + 1);
       }
-    } else {
-      // Lifecycle not wired yet (rare: webview opened mid-activation).
-      void webview.postMessage({
-        type: 'graph-stats-update',
-        stats: { nodeCount: 0, edgeCount: 0, fileCount: 0, workspaceOpen: workspaceOpenAtHydrate },
-      });
+      const inE = store.getEdges({ targetId: m.id });
+      for (const e of inE) {
+        if (matchSet.has(e.sourceId)) continue;
+        neighborDegree.set(e.sourceId, (neighborDegree.get(e.sourceId) ?? 0) + 1);
+      }
     }
 
-    // ── Send historical events from persistence for replay ──
-    // Keep this window narrow — the webview replays every session row onto the
-    // main thread, and the only sessions we actually want to resurrect are
-    // agents that might still be alive. Anything older than 10 minutes is
-    // treated as stale by the phantom filter anyway, so there is no reason
-    // to ship it across the postMessage boundary.
-    const db = getDatabase();
-    if (db) {
-      try {
-        const since = Date.now() - 10 * 60 * 1000; // last 10 minutes (was 24h)
-        const historicalEvents = db.queryEvents({ since, limit: 200 });
-        const sessions = db.getSessions(since).slice(0, 50); // hard cap
-        if (historicalEvents.length > 0 || sessions.length > 0) {
-          void webview.postMessage({
-            type: 'event-history',
-            events: historicalEvents,
-            sessions,
-          });
+    // Rank neighbours by how many matches they connect to, then
+    // fill the remaining budget.
+    const remaining = Math.max(0, pageSize - matchSlice.length);
+    const rankedNeighborIds = Array.from(neighborDegree.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, remaining)
+      .map(([id]) => id);
+    const neighborNodes: GraphNode[] = [];
+    for (const id of rankedNeighborIds) {
+      const n = store.getNodeById(id);
+      if (n) neighborNodes.push(n);
+    }
+    nodes = [...matchSlice, ...neighborNodes];
+  } else if (!filter.type) {
+    // No specific type filter: build a quota table from the
+    // ACTUAL type distribution in the DB so the sampling fits
+    // any project shape. A docs-only project gets mostly docs;
+    // a code-heavy project gets mostly code. Algorithm:
+    //   1. Count nodes per type (live SQL group-by)
+    //   2. raw quota = pageSize × (typeCount / totalCount)
+    //   3. Apply a min floor of 5 per type that has ≥5 nodes —
+    //      so even a tiny minority type still surfaces a few
+    //      representatives instead of being squeezed to zero
+    //      by the dominant type
+    //   4. Renormalise so quotas sum to pageSize
+    //   5. For each type, listNodes top-by-degree of that quota
+    //   6. Spill leftover budget to most-prevalent types
+    //      (some types may have fewer rows than their quota)
+    const counts = store.countByType({ tag: filter.tag as GraphTag | undefined });
+    const totalAcrossTypes = Array.from(counts.values()).reduce((a, b) => a + b, 0);
+
+    let quotas = new Map<GraphNodeType, number>();
+    if (totalAcrossTypes === 0) {
+      quotas = new Map();
+    } else {
+      const FLOOR = 5;
+      // Pass A: raw proportional quotas with floor applied.
+      for (const [type, count] of counts) {
+        if (count <= 0) continue;
+        const raw = pageSize * (count / totalAcrossTypes);
+        const floored = count >= FLOOR ? Math.max(FLOOR, raw) : Math.min(count, raw);
+        quotas.set(type, Math.min(count, Math.round(floored)));
+      }
+      // Pass B: renormalise to sum to pageSize. If quotas sum
+      // exceeds budget (because of floors stacking up), trim
+      // proportionally from the largest. If under, top up the
+      // dominant type.
+      let sum = Array.from(quotas.values()).reduce((a, b) => a + b, 0);
+      if (sum > pageSize) {
+        // Sort largest-quota first; trim from those until sum fits.
+        const ranked = Array.from(quotas.entries()).sort((a, b) => b[1] - a[1]);
+        let over = sum - pageSize;
+        for (const [type] of ranked) {
+          if (over <= 0) break;
+          const cur = quotas.get(type)!;
+          // Don't trim below the floor (5) unless we have to.
+          const minKeep = Math.min(cur, 5);
+          const trimmable = cur - minKeep;
+          const take = Math.min(trimmable, over);
+          quotas.set(type, cur - take);
+          over -= take;
         }
-      } catch { /* persistence not ready yet — skip history */ }
+        // If still over (every type at floor), trim flat.
+        if (over > 0) {
+          for (const [type] of ranked) {
+            if (over <= 0) break;
+            const cur = quotas.get(type)!;
+            if (cur > 1) {
+              const take = Math.min(cur - 1, over);
+              quotas.set(type, cur - take);
+              over -= take;
+            }
+          }
+        }
+      } else if (sum < pageSize) {
+        // Top up: give the surplus to the type with the most
+        // rows in the DB (most likely to have unallocated nodes).
+        const ranked = Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
+        let under = pageSize - sum;
+        for (const [type, count] of ranked) {
+          if (under <= 0) break;
+          const cur = quotas.get(type) ?? 0;
+          const room = count - cur;
+          const give = Math.min(room, under);
+          quotas.set(type, cur + give);
+          under -= give;
+        }
+      }
+      sum = Array.from(quotas.values()).reduce((a, b) => a + b, 0);
+      void sum;
     }
 
-    const savedMedals = context.globalState.get<{
-      unlockedAchievements: string[];
-      achievementTiers: Record<string, number>;
-      achievementCounts: Record<string, number>;
-    }>('medals');
-    // Always send init-medals (even empty) so the webview knows medals are hydrated and achievement
-    // triggers can fire. Otherwise users with zero medals would never see any toasts.
-    void webview.postMessage({
-      type: 'init-medals',
-      unlockedAchievements: savedMedals?.unlockedAchievements ?? [],
-      achievementTiers: savedMedals?.achievementTiers ?? {},
-      achievementCounts: savedMedals?.achievementCounts ?? {},
-    });
-
-    // Read from VS Code native settings (preferred) with globalState fallback for
-    // settings not exposed in contributes.configuration (e.g. tourCompleted).
-    const vscodeSettings = readVscodeConfig();
-    const savedGeneral = context.globalState.get<Record<string, unknown>>('generalSettings');
-    void webview.postMessage({
-      type: 'init-settings',
-      ...vscodeSettings,
-      // Preserve non-config settings from globalState (viewMode and planShowAllColumns
-      // come from VS Code config via readVscodeConfig — do NOT override from stale globalState)
-      tourCompleted: (savedGeneral as Record<string, unknown> | undefined)?.tourCompleted,
-    });
-
-    const savedSingularity = context.globalState.get<Record<string, unknown>>('singularityStats');
-    if (savedSingularity) {
-      void webview.postMessage({ type: 'init-singularity', stats: savedSingularity });
-    }
-
-    // Hydrate shared knowledge — this is the fix for the "Knowledge tab empty forever" race.
-    // sharedKnowledge.onChange() broadcasts via webviewRef.current?.postMessage, but on initial
-    // activation that ref is still null. Without this line, any entries written before the
-    // webview mounts (including auto-seeded instruction files) never reach the UI.
-    // Use the active plan ID so the correct plan's knowledge entries are shown.
-    const activePlanForKnowledge = webviewPlanId();
-    const knowledgeEntries = sharedKnowledge.getAllEntries(activePlanForKnowledge);
-    void webview.postMessage({
-      type: 'knowledge-update',
-      workspace: knowledgeEntries.workspace,
-      plan: knowledgeEntries.plan,
-    });
-
-    const cachedSkills = getSkills?.() ?? [];
-    if (cachedSkills.length > 0) {
-      void webview.postMessage({ type: 'skills-update', skills: cachedSkills });
-    } else {
-      const folders = (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath);
-      void import('./skillScanner.js').then(({ getInstalledSkills }) =>
-        getInstalledSkills(folders).then((skills) => {
-          void webview.postMessage({ type: 'skills-update', skills });
-        })
-      );
-    }
-
-    // Hydrate orchestrator + role maps so the Agents sidebar can render badges
-    const orchIds: Record<string, boolean> = {};
-    for (const p of planBoardManager.getAllPlans()) {
-      if (p.orchestratorAgentId && p.status === 'active') {
-        orchIds[p.orchestratorAgentId] = true;
+    const collected: GraphNode[] = [];
+    const idsSeen = new Set<string>();
+    for (const [type, slot] of quotas) {
+      if (slot <= 0) continue;
+      const r = store.listNodes({
+        type,
+        tag: filter.tag as GraphTag | undefined,
+        offset: 0,
+        limit: slot,
+      });
+      for (const n of r.nodes) {
+        if (idsSeen.has(n.id)) continue;
+        collected.push(n);
+        idsSeen.add(n.id);
       }
     }
-    void webview.postMessage({
-      type: 'orchestrator-update',
-      orchestratorAgentIds: orchIds,
-      orchestratorMap: planBoardManager.getOrchestratorMap(),
-    });
-    void webview.postMessage({
-      type: 'roles-update',
-      roles: roleManager.getAllRoles(),
-      assignments: roleManager.getAllAssignments(),
-      profiles: agentProfiler.getAllProfiles(),
-      agentRoleMap: { ...roleManager.getAgentIdToRoleMap(), ...spawnRegistry.getAgentRoleMap() },
-    });
-
-    // Hydrate all plans from persisted state
-    const allPlans = planBoardManager.getAllPlans();
-    if (allPlans.length > 0) {
-      const activePlan = allPlans.find((p) => p.status === 'active') ?? allPlans[0];
-      void webview.postMessage({
-        type: 'plans-update',
-        plans: allPlans.map((p) => ({
-          id: p.id, name: p.name, status: p.status,
-          totalTasks: p.tasks.length,
-          doneTasks: p.tasks.filter((t) => t.status === 'done').length,
-          lastUpdatedAt: p.lastUpdatedAt,
-        })),
-        activePlan: {
-          loaded: true,
-          id: activePlan.id,
-          name: activePlan.name,
-          status: activePlan.status,
-          sourceFile: activePlan.sourceFile,
-          lastUpdatedAt: activePlan.lastUpdatedAt,
-          tasks: activePlan.tasks.map((t) => ({
-            id: t.id, title: t.title, status: t.status,
-            assignee: t.assigneeName ?? t.assignee,
-            assigneeId: t.assignee,
-            blockedBy: t.blockedBy, notes: t.notes,
-          })),
-        },
+    // Final spill: if we got fewer than pageSize (a type had less
+    // than its quota), pull the rest from the global top-by-degree
+    // list so we always fill the budget when the graph allows.
+    if (collected.length < pageSize) {
+      const fillR = store.listNodes({
+        tag: filter.tag as GraphTag | undefined,
+        offset: 0,
+        limit: pageSize,
       });
+      for (const n of fillR.nodes) {
+        if (collected.length >= pageSize) break;
+        if (idsSeen.has(n.id)) continue;
+        collected.push(n);
+        idsSeen.add(n.id);
+      }
+    }
+    nodes = collected;
+    total = totalAcrossTypes;
+  } else {
+    const result = store.listNodes({
+      type: filter.type as GraphNodeType | undefined,
+      tag: filter.tag as GraphTag | undefined,
+      offset: page * pageSize,
+      limit: pageSize,
+    });
+    nodes = result.nodes;
+    total = result.total;
+  }
+  const nodeIds = new Set(nodes.map((n) => n.id));
+  const edges: GraphEdge[] = [];
+  for (const node of nodes) {
+    const outEdges = store.getEdges({ sourceId: node.id });
+    for (const edge of outEdges) {
+      if (nodeIds.has(edge.targetId)) edges.push(edge);
+    }
+  }
+  return { nodes, edges, total, matchIds };
+}
+
+const text = (value: unknown): string | undefined => (typeof value === 'string' ? value : undefined);
+const count = (value: unknown): number | undefined => (typeof value === 'number' ? value : undefined);
+
+function readRole(value: unknown): Omit<RoleDefinition, 'builtIn'> | null {
+  const { id, name, description, instructions, skills } = (value ?? {}) as Record<string, unknown>;
+  if (typeof id !== 'string' || typeof name !== 'string' || typeof description !== 'string' || typeof instructions !== 'string') return null;
+  if (!Array.isArray(skills) || !skills.every((s): s is string => typeof s === 'string')) return null;
+  return { id, name, description, instructions, skills };
+}
+
+/**
+ * Serves the tabs of all windows from this window's managers: publishes their
+ * changes and runs the actions on them. The bus leaves it idle in a replica.
+ */
+export function serveTabs(bus: WebviewBus, managers: HostManagers, services: Pick<HostServices, 'database' | 'databaseProblem' | 'periodicUpdates'>): void {
+  const { agents, metrics, costs, plans, roles, profiles, knowledge, workers, medals, singularity } = managers;
+
+  // ── Content ──
+
+  const knowledgeUpdate = (planId = plans.getPlan()?.id): SharedMessage => {
+    const { workspace, plan } = knowledge.getAllEntries(planId);
+    return { type: 'knowledge-update', workspace, plan };
+  };
+
+  const plansUpdate = (activePlan: ReturnType<typeof planView> | { loaded: false } | undefined): SharedMessage => ({
+    type: 'plans-update',
+    plans: plans.getAllPlans().map((p) => ({
+      id: p.id, name: p.name, status: p.status,
+      totalTasks: p.tasks.length,
+      doneTasks: p.tasks.filter((t) => t.status === 'done').length,
+      lastUpdatedAt: p.lastUpdatedAt,
+    })),
+    activePlan,
+  });
+
+  const orchestratorUpdate = (): SharedMessage => {
+    const orchestratorAgentIds: Record<string, boolean> = {};
+    for (const p of plans.getAllPlans()) {
+      if (p.orchestratorAgentId && p.status === 'active') orchestratorAgentIds[p.orchestratorAgentId] = true;
+    }
+    return { type: 'orchestrator-update', orchestratorAgentIds, orchestratorMap: plans.getOrchestratorMap() };
+  };
+
+  const rolesUpdate = (): SharedMessage => ({
+    type: 'roles-update',
+    roles: roles.getAllRoles(),
+    assignments: roles.getAllAssignments(),
+    profiles: profiles.getAllProfiles(),
+    // Agents get roles when they are spawned, or claim them through a tool.
+    agentRoleMap: { ...roles.getAgentIdToRoleMap(), ...workers.getAgentRoleMap() },
+  });
+
+  const connectedAgents = async (): Promise<SharedMessage> => ({ type: 'connected-agents', agentTypes: await getConnectedAgentTypes() });
+
+  /**
+   * Recent events for the log of a new tab, and sessions of agents that may
+   * still be alive. Few, because the tab replays them all at once.
+   */
+  function eventHistory(): SharedMessage | null {
+    try {
+      const since = Date.now() - 10 * 60 * 1000;
+      const events = services.database?.queryEvents({ since, limit: 200 }) ?? [];
+      const sessions = services.database?.getSessions(since).slice(0, 50) ?? [];
+      return events.length > 0 || sessions.length > 0 ? { type: 'event-history', events, sessions } : null;
+    } catch {
+      return null; // the tab works without it
     }
   }
 
-  webview.onDidReceiveMessage((msg: { type?: string; agentType?: string; command?: string; label?: string; [key: string]: unknown }) => {
-    if (msg?.type === 'ready') {
-      hydrateWebview();
-      return;
-    }
-    if (msg?.type === 'request-plan') {
-      const planId = msg.planId as string;
-      // Track which plan the webview is viewing so knowledge broadcasts use the right plan ID
-      setWebviewSelectedPlanId(planId);
-      const board = planBoardManager.getPlan(planId);
-      if (board) {
-        void webview.postMessage({
-          type: 'plan-update',
-          plan: {
-            loaded: true, id: board.id, name: board.name, status: board.status,
-            sourceFile: board.sourceFile, lastUpdatedAt: board.lastUpdatedAt,
-            tasks: board.tasks.map((t) => ({
-              id: t.id, title: t.title, status: t.status,
-              assignee: t.assigneeName ?? t.assignee, assigneeId: t.assignee,
-              blockedBy: t.blockedBy, notes: t.notes, role: t.role,
-              retryCount: t.retryCount ?? 0, failedReason: t.failedReason ?? null,
-              acceptanceCriteria: t.acceptanceCriteria ?? null,
-              verifyCommand: t.verifyCommand ?? null,
-              complexity: t.complexity ?? null,
-              modelTier: t.modelTier ?? null,
-              verificationStatus: t.verificationStatus ?? null,
-            })),
-          },
-        });
+  /** All shared content. With `refresh` it also clears what no longer exists, and leaves out what the tab would add again. */
+  function sendAll({ windowId, planId }: OpenTab, refresh: boolean): void {
+    const reply = (message: SharedMessage): void => bus.replyTo(windowId, message);
+    void connectedAgents().then(reply);
+
+    const known = agents.getAllAgents();
+    if (known.length > 0 || refresh) reply({ type: 'init-state', agents: known, metrics: metrics.getAllMetrics() });
+    // The ledger includes agents that are gone, which the metrics no longer contain.
+    reply({ type: 'cost-totals', totalUsd: costs.grandTotal(), byAgent: Object.fromEntries(costs.ledger.allTotals()) });
+    reply(graphStats());
+    // The tab may have asked for the graph before it was open.
+    if (getProjectGraphStore() || refresh) reply({ type: 'graph-data-changed' });
+    const history = refresh ? null : eventHistory();
+    if (history) reply(history);
+
+    // Also without any medal: the tab counts achievements only after this message.
+    reply({ type: 'init-medals', ...medals.get() });
+    const stats = singularity.get();
+    if (stats) reply({ type: 'init-singularity', stats });
+
+    reply(knowledgeUpdate(planId));
+    reply(orchestratorUpdate());
+    reply(rolesUpdate());
+    const all = plans.getAllPlans();
+    const shown = (planId && plans.getPlan(planId)) || all.find((p) => p.status === 'active') || all[0];
+    if (shown) reply(plansUpdate(planView(shown)));
+    else if (refresh) reply(plansUpdate({ loaded: false }));
+    services.periodicUpdates().forEach(reply);
+  }
+
+  // ── Changes ──
+
+  const postKnowledge = (): void => bus.publishEach((tab) => knowledgeUpdate(tab.planId));
+  knowledge.onChange(postKnowledge);
+
+  /** Last orchestrators published, to leave out repeats. */
+  let lastOrchestrators: string | null = null;
+  const prevPlanStatuses = new Map<string, string>();
+  plans.onChange((_boards, changedPlanId) => {
+    if (!bus.isOpen) return;
+    // Null for a deleted plan.
+    const changed = changedPlanId ? plans.getPlan(changedPlanId) : null;
+    bus.publish(plansUpdate(changed ? planView(changed) : undefined));
+
+    // The Knowledge tab shows entries of the selected plan, which may be another one now.
+    postKnowledge();
+
+    if (changed) {
+      const orchestrator = changed.orchestratorAgentId;
+      if (changed.status === 'completed' && prevPlanStatuses.get(changed.id) !== 'completed' && orchestrator) {
+        const assignees = changed.tasks.flatMap((t) => (t.assignee && t.assignee !== orchestrator ? [t.assignee] : []));
+        bus.publish({ type: 'plan-completed', orchestratorAgentId: orchestrator, workerAgentIds: [...new Set(assignees)] });
       }
-      // Also send knowledge for the selected plan
-      const knowledgeEntries = sharedKnowledge.getAllEntries(planId);
-      void webview.postMessage({
-        type: 'knowledge-update',
-        workspace: knowledgeEntries.workspace,
-        plan: knowledgeEntries.plan,
-      });
-      return;
+      prevPlanStatuses.set(changed.id, changed.status);
     }
-    if (msg?.type === 'persist-medals') {
-      void context.globalState.update('medals', {
-        unlockedAchievements: msg.unlockedAchievements,
-        achievementTiers: msg.achievementTiers,
-        achievementCounts: msg.achievementCounts,
-      });
-      return;
+
+    const orchestrators = orchestratorUpdate();
+    const orchestratorsText = JSON.stringify(orchestrators);
+    if (orchestratorsText !== lastOrchestrators) {
+      lastOrchestrators = orchestratorsText;
+      bus.publish(orchestrators);
     }
-    if (msg?.type === 'persist-singularity') {
-      void context.globalState.update('singularityStats', msg.stats);
-      return;
+  });
+
+  const postRoles = (): void => { if (bus.isOpen) bus.publish(rolesUpdate()); };
+  roles.onChange(postRoles);
+  workers.onChange(postRoles);
+
+  // One graph for the life of the window; only its database opens and closes.
+  onProjectGraphLifecycleReady((lifecycle) => {
+    const postGraph = (): void => {
+      if (!bus.isOpen) return;
+      bus.publish(graphStats());
+      if (lifecycle.getActiveStore()) bus.publish({ type: 'graph-data-changed' });
+    };
+    lifecycle.onActiveStoreChange(postGraph);
+    lifecycle.onDataChange(postGraph);
+    postGraph();
+  });
+
+  // ── Actions ──
+
+  function saveMedals(windowId: string, message: WebviewPayload): void {
+    const before = medals.get();
+    const sent = readMedals(message);
+    const combined = combineMedals(before, sent);
+    medals.set(combined);
+    // Every tab counts agent events itself. If counts alone were sent back, a
+    // tab that receives one before the event would count that event twice.
+    const isNews = combined.unlockedAchievements.length > before.unlockedAchievements.length
+      || !isDeepStrictEqual(combined.achievementTiers, before.achievementTiers);
+    if (!isNews) return;
+    const senderHasAll = isDeepStrictEqual(combineMedals(sent, combined), sent);
+    bus.publishEach((tab) => (tab.windowId === windowId && senderHasAll ? null : { type: 'init-medals', ...combined }));
+  }
+
+  function searchEvents(message: WebviewPayload): SharedMessage {
+    const query = text(message.query) ?? '';
+    const answer = (events: unknown[], error?: string): SharedMessage => ({ type: 'search-results', query, events, ...(error && { error }) });
+    const db = services.database;
+    if (!db) return answer([], services.databaseProblem ?? undefined);
+    try {
+      return answer(new EventSearchEngine(db).search(query, {
+        agentId: text(message.agentId),
+        type: text(message.type_filter),
+        since: count(message.since),
+        limit: count(message.limit) ?? 100,
+      }));
+    } catch (err) {
+      return answer([], String(err));
     }
-    if (msg?.type === 'persist-settings') {
-      // Write to globalState (non-config settings like tourCompleted)
-      void context.globalState.update('generalSettings', {
-        tourCompleted: msg.tourCompleted,
-      });
-      // Write to VS Code native settings — suppress echo to avoid feedback loop
-      suppressConfigEcho = true;
-      void writeVscodeConfig({
-        settings: msg.settings as Record<string, { color: string; sizeMult: number }> | undefined,
-        achievementsEnabled: msg.achievementsEnabled as boolean | undefined,
-        animationSpeed: msg.animationSpeed as number | undefined,
-        fileLockingEnabled: msg.fileLockingEnabled as boolean | undefined,
-        worktreeIsolation: msg.worktreeIsolation as boolean | undefined,
-        viewMode: msg.viewMode as 'universe' | 'operations' | undefined,
-        planShowAllColumns: msg.planShowAllColumns as boolean | undefined,
-        fontSize: msg.fontSize as 'small' | 'default' | 'large' | undefined,
-      }).finally(() => {
-        // Re-enable after a small delay to let all config change events flush
-        setTimeout(() => { suppressConfigEcho = false; }, 200);
-      });
-      return;
+  }
+
+  /**
+   * All events while a task was worked on. Not filtered by agent: the assignee
+   * of a task and the agent ID of its events can differ.
+   */
+  function taskExecution(message: WebviewPayload): SharedMessage {
+    const answer = (events: unknown[], error?: string): SharedMessage => ({ type: 'task-execution-events', taskId: message.taskId, events, ...(error && { error }) });
+    const db = services.database;
+    if (!db) return answer([], services.databaseProblem ?? undefined);
+    // Notes can be added well after the work itself.
+    const padMs = 5 * 60 * 1000;
+    const claimTime = count(message.claimTime);
+    const completeTime = count(message.completeTime);
+    try {
+      return answer(db.queryEvents({
+        since: claimTime !== undefined ? claimTime - padMs : Date.now() - 24 * 60 * 60 * 1000,
+        until: completeTime !== undefined ? completeTime + padMs : Date.now(),
+        limit: 500,
+      }));
+    } catch (err) {
+      return answer([], String(err));
     }
-    if (msg?.type === 'setup-agent' && msg.agentType === 'claude-code') {
-      void runSetupClaudeCodeHooks().then(async () => {
-        void webview.postMessage({ type: 'connected-agents', agentTypes: await getConnectedAgentTypes() });
-      });
-    } else if (msg?.type === 'setup-agent' && msg.agentType === 'opencode') {
-      void runSetupOpenCodeHooks().then(async () => {
-        void webview.postMessage({ type: 'connected-agents', agentTypes: await getConnectedAgentTypes() });
-      });
-    } else if (msg?.type === 'remove-agent' && msg.agentType === 'claude-code') {
-      void removeClaudeCodeHooks().then(async () => {
-        void vscode.window.showInformationMessage('Event Horizon: Claude Code hooks removed.');
-        void webview.postMessage({ type: 'connected-agents', agentTypes: await getConnectedAgentTypes() });
-      });
-    } else if (msg?.type === 'setup-agent' && msg.agentType === 'copilot') {
-      void runSetupCopilotHooks().then(async () => {
-        void webview.postMessage({ type: 'connected-agents', agentTypes: await getConnectedAgentTypes() });
-      });
-    } else if (msg?.type === 'remove-agent' && msg.agentType === 'opencode') {
-      void removeOpenCodeHooks().then(async () => {
-        void vscode.window.showInformationMessage('Event Horizon: OpenCode plugin removed.');
-        void webview.postMessage({ type: 'connected-agents', agentTypes: await getConnectedAgentTypes() });
-      });
-    } else if (msg?.type === 'remove-agent' && msg.agentType === 'copilot') {
-      void removeCopilotHooks().then(async () => {
-        void vscode.window.showInformationMessage('Event Horizon: Copilot hooks removed.');
-        void webview.postMessage({ type: 'connected-agents', agentTypes: await getConnectedAgentTypes() });
-      });
-    } else if (msg?.type === 'setup-agent' && msg.agentType === 'cursor') {
-      void setupCursorHooks().then(async () => {
-        await registerCursorMcpServer();
-        void vscode.window.showInformationMessage('Event Horizon: Cursor hooks installed.');
-        void webview.postMessage({ type: 'connected-agents', agentTypes: await getConnectedAgentTypes() });
-      }).catch((err: unknown) => {
-        void vscode.window.showErrorMessage(`Event Horizon: Failed to set up Cursor hooks. ${err instanceof Error ? err.message : String(err)}`);
-      });
-    } else if (msg?.type === 'remove-agent' && msg.agentType === 'cursor') {
-      void removeCursorHooks().then(async () => {
-        void vscode.window.showInformationMessage('Event Horizon: Cursor hooks removed.');
-        void webview.postMessage({ type: 'connected-agents', agentTypes: await getConnectedAgentTypes() });
-      });
-    } else if (msg?.type === 'spawn-agent' && (msg.command || msg.agentType)) {
-      // Legacy spawn (simple command) or new spawn (agentType + role + prompt)
-      if (msg.agentType && msg.prompt) {
-        // Phase 2 spawn via SpawnRegistry
-        void import('./eventServer.js').then(({ spawnRegistry: sr }) => {
-          void sr.spawn(msg.agentType as string, {
-            prompt: msg.prompt as string,
-            role: msg.role as string | undefined,
-            cwd: vscode.workspace.workspaceFolders?.[0]?.uri.fsPath,
-          }).then((result) => {
-            if (result.status === 'spawned') {
-              void vscode.window.showInformationMessage(`Spawned ${msg.agentType} agent: ${result.terminalName}`);
-            } else {
-              void vscode.window.showWarningMessage(`Spawn failed: ${result.message}`);
-            }
-          });
-        });
-      } else if (msg.command) {
-        const ALLOWED_COMMANDS = ['claude', 'opencode', 'aider'];
-        if (!ALLOWED_COMMANDS.includes(msg.command as string)) return;
-        const terminal = vscode.window.createTerminal({ name: `Event Horizon: ${msg.label ?? msg.command}` });
-        terminal.sendText(msg.command as string);
-        terminal.show();
-      }
-    } else if (msg?.type === 'open-skill-file' && typeof msg.filePath === 'string') {
-      const uri = vscode.Uri.file(msg.filePath);
-      void vscode.workspace.openTextDocument(uri).then((doc) => {
-        void vscode.window.showTextDocument(doc);
-      });
-    } else if (msg?.type === 'create-skill') {
-      void handleCreateSkill(msg).then(async () => {
-        if (rescanSkills) {
-          const skills = await rescanSkills();
-          void webview.postMessage({ type: 'skills-update', skills });
-        }
-      });
-    } else if (msg?.type === 'open-marketplace-url' && typeof msg.url === 'string') {
-      void vscode.env.openExternal(vscode.Uri.parse(msg.url));
-    } else if (msg?.type === 'marketplace-search' && typeof msg.marketplaceUrl === 'string' && typeof msg.query === 'string') {
-      void handleMarketplaceSearch(webview, msg.marketplaceUrl, msg.query);
-    } else if (msg?.type === 'install-skill-from-url' && typeof msg.url === 'string') {
-      void vscode.env.openExternal(vscode.Uri.parse(msg.url));
-      void vscode.window.showInformationMessage(`Opening skill page. Use "skillhub install" or download manually to install.`);
-    } else if (msg?.type === 'move-skill' && typeof msg.filePath === 'string' && typeof msg.newCategory === 'string') {
-      void handleMoveSkill(msg.filePath, msg.newCategory).then(async () => {
-        if (rescanSkills) {
-          const skills = await rescanSkills();
-          void webview.postMessage({ type: 'skills-update', skills });
-        }
-      });
-    } else if (msg?.type === 'duplicate-skill' && typeof msg.filePath === 'string' && typeof msg.newName === 'string') {
-      void handleDuplicateSkill(msg.filePath, msg.newName).then(async () => {
-        if (rescanSkills) {
-          const skills = await rescanSkills();
-          void webview.postMessage({ type: 'skills-update', skills });
-        }
-      });
-    } else if (msg?.type === 'request-roles') {
-      void webview.postMessage({
-        type: 'roles-update',
-        roles: roleManager.getAllRoles(),
-        assignments: roleManager.getAllAssignments(),
-        profiles: agentProfiler.getAllProfiles(),
-        agentRoleMap: { ...roleManager.getAgentIdToRoleMap(), ...spawnRegistry.getAgentRoleMap() },
-      });
-    } else if (msg?.type === 'assign-role') {
-      const { roleId, agentType } = msg as { roleId: string; agentType: string };
-      try {
-        roleManager.assignRole(roleId, agentType, null);
-      } catch { /* ignore invalid assignments */ }
-    } else if (msg?.type === 'create-role') {
-      try {
-        const role = msg.role as { id: string; name: string; description: string; skills: string[]; instructions: string };
-        roleManager.addCustomRole(role);
-      } catch { /* ignore invalid role creation */ }
-    } else if (msg?.type === 'edit-role') {
-      try {
-        const role = msg.role as { id: string; name: string; description: string; skills: string[]; instructions: string };
-        roleManager.editRole(role.id, role);
-      } catch { /* ignore invalid role edit */ }
-    } else if (msg?.type === 'delete-role') {
-      roleManager.removeCustomRole(msg.roleId as string);
-    } else if (msg?.type === 'tell-all-prompt') {
-      void vscode.window.showInputBox({ prompt: 'Broadcast message to all agents', placeHolder: 'Enter a message...' }).then((value) => {
-        if (value && value.trim()) {
-          sharedKnowledge.write(`broadcast-${Date.now()}`, value.trim(), 'workspace', 'user', 'user');
-          // Notify webview so it can refresh knowledge state
-          void webview.postMessage({ type: 'tell-all-result', success: true });
-        }
-      });
-    } else if (msg?.type === 'recommendation-action') {
-      // Cost panel button: validate across the webview boundary, run it here, report back.
-      const id = typeof msg.id === 'string' ? msg.id : '';
-      if (!isRecommendationAction(msg.action)) {
-        void webview.postMessage({ type: 'recommendation-action-result', id, ok: false, message: 'Unknown action.' });
+  }
+
+  function graphNodeDetails(message: WebviewPayload): SharedMessage {
+    const store = getProjectGraphStore();
+    const engine = store && new GraphQueryEngine(store);
+    const found = engine?.explain(text(message.nodeId) ?? '');
+    const sourceFile = found?.node?.sourceFile;
+    return {
+      type: 'graph-node-details',
+      requestId: message.requestId,
+      node: found?.node ?? null,
+      in: found?.in ?? [],
+      out: found?.out ?? [],
+      rationale: found?.rationale ?? [],
+      recentActivity: (engine && sourceFile && engine.recentActivity(sourceFile, Date.now() - 7 * 24 * 60 * 60 * 1000).activities) || [],
+    };
+  }
+
+  bus.onHostAction((message, tab) => {
+    const reply = (answer: SharedMessage): void => bus.replyTo(tab.windowId, answer);
+    const planId = tab.planId ?? plans.getPlan()?.id;
+    switch (message.type) {
+      case 'ready':
+        sendAll(tab, message.refresh === true);
+        // This tab has not seen that one, so the next change is no repeat for it.
+        lastOrchestrators = null;
+        return;
+      case 'request-plan': {
+        const board = tab.planId ? plans.getPlan(tab.planId) : null;
+        if (board) reply({ type: 'plan-update', plan: planView(board) });
+        reply(knowledgeUpdate(tab.planId));
         return;
       }
-      void dispatchRecommendationAction(msg.action, {
-        workspaceRoot: vscode.workspace.workspaceFolders?.[0]?.uri.fsPath,
-        readFile: (p) => fsp.readFile(p, 'utf8'),
-        buildDigest: (p, content) => buildFileDigest(p, content),
-        writeKnowledge: (key, value) => { sharedKnowledge.write(key, value, 'workspace', 'user', 'user', undefined, undefined, undefined, 'user'); },
-        openFile: async (p) => { await vscode.window.showTextDocument(vscode.Uri.file(p)); },
-        broadcast: (message) => { sharedKnowledge.write(`broadcast-${Date.now()}`, message, 'workspace', 'user', 'user'); },
-        postToWebview: (m) => { void webview.postMessage(m); },
-      }).then((result) => {
-        void webview.postMessage({ type: 'recommendation-action-result', id, ...result });
-      });
-    } else if (msg?.type === 'knowledge-add') {
-      const validUntil = typeof msg.validUntil === 'number' ? msg.validUntil : undefined;
-      const tier = (msg.tier === 'L0' || msg.tier === 'L1' || msg.tier === 'L2') ? msg.tier : undefined;
-      sharedKnowledge.write(msg.key as string, msg.value as string, msg.scope as 'workspace' | 'plan', 'user', 'user', webviewPlanId(), validUntil, tier);
-    } else if (msg?.type === 'knowledge-edit') {
-      const validUntil = typeof msg.validUntil === 'number' ? msg.validUntil : undefined;
-      const tier = (msg.tier === 'L0' || msg.tier === 'L1' || msg.tier === 'L2') ? msg.tier : undefined;
-      sharedKnowledge.write(msg.key as string, msg.value as string, msg.scope as 'workspace' | 'plan', 'user', 'user', webviewPlanId(), validUntil, tier);
-    } else if (msg?.type === 'knowledge-delete') {
-      sharedKnowledge.delete(msg.key as string, msg.scope as 'workspace' | 'plan', 'user', webviewPlanId());
-    } else if (msg?.type === 'search-events') {
-      // Persistence-backed event search with MemPalace-style sanitization
-      void (async () => {
-        try {
-          const ext = await import('./extension.js');
-          const db = ext.getDatabase();
-          if (!db) {
-            void webview.postMessage({ type: 'search-results', query: msg.query as string, events: [], error: 'Persistence disabled' });
-            return;
-          }
-          const { EventSearchEngine } = await import('./eventSearch.js');
-          const engine = new EventSearchEngine(db);
-          const opts: { agentId?: string; type?: string; since?: number; limit?: number } = {
-            limit: typeof msg.limit === 'number' ? msg.limit : 100,
-          };
-          if (msg.agentId) opts.agentId = msg.agentId as string;
-          if (msg.type_filter) opts.type = msg.type_filter as string;
-          if (typeof msg.since === 'number') opts.since = msg.since;
-          const events = engine.search(msg.query as string, opts);
-          void webview.postMessage({ type: 'search-results', query: msg.query as string, events });
-        } catch (err) {
-          void webview.postMessage({ type: 'search-results', query: msg.query as string, events: [], error: String(err) });
-        }
-      })();
-    } else if (msg?.type === 'request-task-execution') {
-      // Drill-down: get all events during the task's execution window.
-      // NOTE: we intentionally do NOT filter by agentId. The plan's assigneeId is the EH-assigned
-      // agent identifier (e.g. "claude-code-main") while persisted events carry the Claude Code
-      // session UUID — those IDs don't match. Filtering by time window + searching the task ID in
-      // payloads is the reliable approach.
-      void (async () => {
-        try {
-          const ext = await import('./extension.js');
-          const db = ext.getDatabase();
-          if (!db) {
-            void webview.postMessage({ type: 'task-execution-events', taskId: msg.taskId as string, events: [], error: 'Persistence disabled — enable eventHorizon.persistence.enabled to see execution replay.' });
-            return;
-          }
-          // Widen the time window a bit — notes may have been added well after the actual work
-          const padMs = 5 * 60 * 1000; // 5 minute pad on each side
-          const since = typeof msg.claimTime === 'number' ? msg.claimTime - padMs : Date.now() - 24 * 60 * 60 * 1000;
-          const until = typeof msg.completeTime === 'number' ? msg.completeTime + padMs : Date.now();
-          const events = db.queryEvents({
-            since,
-            until,
-            limit: 500,
-          });
-          void webview.postMessage({ type: 'task-execution-events', taskId: msg.taskId as string, events });
-        } catch (err) {
-          void webview.postMessage({ type: 'task-execution-events', taskId: msg.taskId as string, events: [], error: String(err) });
-        }
-      })();
-    } else if (msg?.type === 'graph-browse-request') {
-      void (async () => {
-        const store = getProjectGraphStore();
-        const requestId = msg.requestId as string;
-        const page = typeof msg.page === 'number' ? msg.page : 0;
-        // Clamp the requested page size to the user-configured canvas ceiling.
-        // Defaults to 5000 — well above what most projects need but bounded so
-        // a 50k-node monorepo can't freeze the SVG renderer.
-        const requested = typeof msg.pageSize === 'number' ? msg.pageSize : 50;
-        const cap = vscode.workspace
-          .getConfiguration('eventHorizon')
-          .get<number>('projectGraph.canvasMaxNodes', 5000);
-        const pageSize = Math.max(1, Math.min(requested, cap));
-        if (!store) {
-          const workspaceOpen = !!vscode.workspace.workspaceFolders?.[0];
-          void webview.postMessage({ type: 'graph-browse-result', requestId, nodes: [], edges: [], total: 0, page, pageSize });
-          void webview.postMessage({
-            type: 'graph-stats-update',
-            stats: { nodeCount: 0, edgeCount: 0, fileCount: 0, workspaceOpen },
-          });
-          return;
-        }
-        const filter = (msg.filter as { type?: string; tag?: string; search?: string }) ?? {};
-        let nodes: import('./projectGraph/index.js').GraphNode[];
-        let total: number;
-        let matchIds: string[] | undefined;
-        if (filter.search) {
-          // Search path: return matches PLUS their 1-hop neighbours so
-          // the user sees the full local context of a query, not just
-          // isolated dots. Total budget = pageSize (200), prioritising
-          // matches first; neighbours fill the remaining budget by
-          // edge-degree so the most-connected adjacent nodes win.
-          const allMatches = store.searchNodes(filter.search, {
-            type: filter.type as GraphNodeType | undefined,
-            tag: filter.tag as GraphTag | undefined,
-          });
-          total = allMatches.length;
-          const matchSlice = allMatches.slice(0, pageSize);
-          matchIds = matchSlice.map((n) => n.id);
-          const matchSet = new Set(matchIds);
-
-          // Collect 1-hop neighbours via getEdges (both directions).
-          const neighborDegree = new Map<string, number>();
-          for (const m of matchSlice) {
-            const outE = store.getEdges({ sourceId: m.id });
-            for (const e of outE) {
-              if (matchSet.has(e.targetId)) continue;
-              neighborDegree.set(e.targetId, (neighborDegree.get(e.targetId) ?? 0) + 1);
-            }
-            const inE = store.getEdges({ targetId: m.id });
-            for (const e of inE) {
-              if (matchSet.has(e.sourceId)) continue;
-              neighborDegree.set(e.sourceId, (neighborDegree.get(e.sourceId) ?? 0) + 1);
-            }
-          }
-
-          // Rank neighbours by how many matches they connect to, then
-          // fill the remaining budget.
-          const remaining = Math.max(0, pageSize - matchSlice.length);
-          const rankedNeighborIds = Array.from(neighborDegree.entries())
-            .sort((a, b) => b[1] - a[1])
-            .slice(0, remaining)
-            .map(([id]) => id);
-          const neighborNodes: import('./projectGraph/index.js').GraphNode[] = [];
-          for (const id of rankedNeighborIds) {
-            const n = store.getNodeById(id);
-            if (n) neighborNodes.push(n);
-          }
-          nodes = [...matchSlice, ...neighborNodes];
-        } else if (!filter.type) {
-          // No specific type filter: build a quota table from the
-          // ACTUAL type distribution in the DB so the sampling fits
-          // any project shape. A docs-only project gets mostly docs;
-          // a code-heavy project gets mostly code. Algorithm:
-          //   1. Count nodes per type (live SQL group-by)
-          //   2. raw quota = pageSize × (typeCount / totalCount)
-          //   3. Apply a min floor of 5 per type that has ≥5 nodes —
-          //      so even a tiny minority type still surfaces a few
-          //      representatives instead of being squeezed to zero
-          //      by the dominant type
-          //   4. Renormalise so quotas sum to pageSize
-          //   5. For each type, listNodes top-by-degree of that quota
-          //   6. Spill leftover budget to most-prevalent types
-          //      (some types may have fewer rows than their quota)
-          const counts = store.countByType({ tag: filter.tag as GraphTag | undefined });
-          const totalAcrossTypes = Array.from(counts.values()).reduce((a, b) => a + b, 0);
-
-          let quotas = new Map<GraphNodeType, number>();
-          if (totalAcrossTypes === 0) {
-            quotas = new Map();
+      case 'request-roles':
+        reply(rolesUpdate());
+        return;
+      case 'persist-medals':
+        saveMedals(tab.windowId, message);
+        return;
+      case 'persist-singularity':
+        singularity.set(combineSingularity(singularity.get(), message.stats));
+        return;
+      case 'agents-configured':
+        void connectedAgents().then((update) => bus.publish(update));
+        return;
+      case 'spawn-worker': {
+        const agentType = text(message.agentType);
+        const prompt = text(message.prompt);
+        if (!agentType || !prompt) return;
+        void workers.spawn(agentType, { prompt, role: text(message.role), cwd: text(message.cwd) }).then((result) => {
+          if (result.status === 'spawned') {
+            void vscode.window.showInformationMessage(`Spawned ${agentType} agent: ${result.terminalName}`);
           } else {
-            const FLOOR = 5;
-            // Pass A: raw proportional quotas with floor applied.
-            for (const [type, count] of counts) {
-              if (count <= 0) continue;
-              const raw = pageSize * (count / totalAcrossTypes);
-              const floored = count >= FLOOR ? Math.max(FLOOR, raw) : Math.min(count, raw);
-              quotas.set(type, Math.min(count, Math.round(floored)));
-            }
-            // Pass B: renormalise to sum to pageSize. If quotas sum
-            // exceeds budget (because of floors stacking up), trim
-            // proportionally from the largest. If under, top up the
-            // dominant type.
-            let sum = Array.from(quotas.values()).reduce((a, b) => a + b, 0);
-            if (sum > pageSize) {
-              // Sort largest-quota first; trim from those until sum fits.
-              const ranked = Array.from(quotas.entries()).sort((a, b) => b[1] - a[1]);
-              let over = sum - pageSize;
-              for (const [type] of ranked) {
-                if (over <= 0) break;
-                const cur = quotas.get(type)!;
-                // Don't trim below the floor (5) unless we have to.
-                const minKeep = Math.min(cur, 5);
-                const trimmable = cur - minKeep;
-                const take = Math.min(trimmable, over);
-                quotas.set(type, cur - take);
-                over -= take;
-              }
-              // If still over (every type at floor), trim flat.
-              if (over > 0) {
-                for (const [type] of ranked) {
-                  if (over <= 0) break;
-                  const cur = quotas.get(type)!;
-                  if (cur > 1) {
-                    const take = Math.min(cur - 1, over);
-                    quotas.set(type, cur - take);
-                    over -= take;
-                  }
-                }
-              }
-            } else if (sum < pageSize) {
-              // Top up: give the surplus to the type with the most
-              // rows in the DB (most likely to have unallocated nodes).
-              const ranked = Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
-              let under = pageSize - sum;
-              for (const [type, count] of ranked) {
-                if (under <= 0) break;
-                const cur = quotas.get(type) ?? 0;
-                const room = count - cur;
-                const give = Math.min(room, under);
-                quotas.set(type, cur + give);
-                under -= give;
-              }
-            }
-            sum = Array.from(quotas.values()).reduce((a, b) => a + b, 0);
-            void sum;
+            void vscode.window.showWarningMessage(`Spawn failed: ${result.message}`);
           }
-
-          const collected: import('./projectGraph/index.js').GraphNode[] = [];
-          const idsSeen = new Set<string>();
-          for (const [type, slot] of quotas) {
-            if (slot <= 0) continue;
-            const r = store.listNodes({
-              type,
-              tag: filter.tag as GraphTag | undefined,
-              offset: 0,
-              limit: slot,
-            });
-            for (const n of r.nodes) {
-              if (idsSeen.has(n.id)) continue;
-              collected.push(n);
-              idsSeen.add(n.id);
-            }
-          }
-          // Final spill: if we got fewer than pageSize (a type had less
-          // than its quota), pull the rest from the global top-by-degree
-          // list so we always fill the budget when the graph allows.
-          if (collected.length < pageSize) {
-            const fillR = store.listNodes({
-              tag: filter.tag as GraphTag | undefined,
-              offset: 0,
-              limit: pageSize,
-            });
-            for (const n of fillR.nodes) {
-              if (collected.length >= pageSize) break;
-              if (idsSeen.has(n.id)) continue;
-              collected.push(n);
-              idsSeen.add(n.id);
-            }
-          }
-          nodes = collected;
-          total = totalAcrossTypes;
-        } else {
-          const result = store.listNodes({
-            type: filter.type as GraphNodeType | undefined,
-            tag: filter.tag as GraphTag | undefined,
-            offset: page * pageSize,
-            limit: pageSize,
-          });
-          nodes = result.nodes;
-          total = result.total;
-        }
-        const nodeIds = new Set(nodes.map((n) => n.id));
-        const edges: import('./projectGraph/index.js').GraphEdge[] = [];
-        for (const node of nodes) {
-          const outEdges = store.getEdges({ sourceId: node.id });
-          for (const edge of outEdges) {
-            if (nodeIds.has(edge.targetId)) edges.push(edge);
-          }
-        }
-        void webview.postMessage({ type: 'graph-browse-result', requestId, nodes, edges, total, page, pageSize, matchIds });
-        // Also push current stats so the UI shows them without requiring a Build click —
-        // covers the case where the graph was already populated by a skill / MCP call.
-        const liveStats = store.getStats();
-        void webview.postMessage({
-          type: 'graph-stats-update',
-          stats: {
-            ...liveStats,
-            lastBuildAt: liveStats.fileCount > 0 ? Date.now() : undefined,
-            workspaceOpen: true,
-          },
         });
-      })();
-    } else if (msg?.type === 'graph-node-details-request') {
-      void (async () => {
+        return;
+      }
+      case 'assign-role':
+        if (text(message.roleId) && text(message.agentType)) roles.assignRole(message.roleId as string, message.agentType as string, null);
+        return;
+      case 'create-role':
+      case 'edit-role': {
+        const role = readRole(message.role);
+        if (!role) return;
+        if (message.type === 'create-role') roles.addCustomRole(role);
+        else roles.editRole(role.id, role);
+        return;
+      }
+      case 'delete-role':
+        roles.removeCustomRole(text(message.roleId) ?? '');
+        return;
+      case 'knowledge-add':
+      case 'knowledge-edit': {
+        const { key, value, scope, tier } = message;
+        if (typeof key !== 'string' || typeof value !== 'string' || (scope !== 'workspace' && scope !== 'plan')) return;
+        knowledge.write(
+          key, value, scope, 'user', 'user', planId, count(message.validUntil),
+          tier === 'L0' || tier === 'L1' || tier === 'L2' ? tier : undefined,
+          message.source === 'user' ? 'user' : undefined,
+        );
+        return;
+      }
+      case 'knowledge-delete': {
+        const { key, scope } = message;
+        if (typeof key === 'string' && (scope === 'workspace' || scope === 'plan')) knowledge.delete(key, scope, 'user', planId);
+        return;
+      }
+      case 'search-events':
+        reply(searchEvents(message));
+        return;
+      case 'request-task-execution':
+        reply(taskExecution(message));
+        return;
+      case 'graph-browse-request': {
+        const page = count(message.page) ?? 0;
+        // The user's limit for the canvas: many thousand nodes would freeze it.
+        const cap = vscode.workspace.getConfiguration('eventHorizon').get<number>('projectGraph.canvasMaxNodes', 5000);
+        const pageSize = Math.max(1, Math.min(count(message.pageSize) ?? 50, cap));
         const store = getProjectGraphStore();
-        const requestId = msg.requestId as string;
-        const nodeId = msg.nodeId as string;
-        if (!store) {
-          void webview.postMessage({ type: 'graph-node-details', requestId, node: null, in: [], out: [], rationale: [], recentActivity: [] });
-          return;
-        }
-        const engine = new GraphQueryEngine(store);
-        const explainResult = engine.explain(nodeId);
-        const node = explainResult?.node ?? null;
-        const recentActivityResult = node?.sourceFile
-          ? engine.recentActivity(node.sourceFile, Date.now() - 7 * 24 * 60 * 60 * 1000)
-          : { activities: [] };
-        void webview.postMessage({
-          type: 'graph-node-details',
-          requestId,
-          node,
-          in: explainResult?.in ?? [],
-          out: explainResult?.out ?? [],
-          rationale: explainResult?.rationale ?? [],
-          recentActivity: recentActivityResult.activities,
-        });
-      })();
-    } else if (msg?.type === 'graph-reveal-in-editor') {
-      const filePath = msg.filePath as string | undefined;
-      if (!filePath) return;
-      const line = typeof msg.line === 'number' ? msg.line : 0;
-      void vscode.workspace.openTextDocument(vscode.Uri.file(filePath)).then((doc) => {
-        void vscode.window.showTextDocument(doc).then((editor) => {
-          if (line > 0) {
-            const pos = new vscode.Position(Math.max(0, line - 1), 0);
-            editor.revealRange(new vscode.Range(pos, pos), vscode.TextEditorRevealType.InCenter);
-          }
-        });
-      });
+        const found = store ? browseGraph(store, message, page, pageSize) : { nodes: [], edges: [], total: 0 };
+        reply({ type: 'graph-browse-result', requestId: message.requestId, ...found, page, pageSize });
+        // The graph may have been filled by a tool since the last statistics.
+        reply(graphStats());
+        return;
+      }
+      case 'graph-node-details-request':
+        reply(graphNodeDetails(message));
     }
   });
 }
 
-// ── Full universe panel (editor area) ────────────────────────────────────────
+// ── Universe tab of this window ──────────────────────────────────────────────
 
 let universePanel: vscode.WebviewPanel | null = null;
 
-/**
- * Open or focus the full universe in the main editor area as a WebviewPanel.
- * Returns the webview reference so the extension can forward events to it.
- */
-export async function openUniversePanel(
+/** Shows a message in the tab of this window, if it is open. */
+export function postToTab(message: WebviewPayload): void {
+  void universePanel?.webview.postMessage(message);
+}
+
+/** Connected agents with the functions that set them up and remove them. */
+const AGENT_SETUP: Record<string, { setup(): Promise<unknown>; remove(): Promise<unknown>; removed: string }> = {
+  'claude-code': { setup: runSetupClaudeCodeHooks, remove: removeClaudeCodeHooks, removed: 'Claude Code hooks removed.' },
+  'opencode': { setup: runSetupOpenCodeHooks, remove: removeOpenCodeHooks, removed: 'OpenCode plugin removed.' },
+  'copilot': { setup: runSetupCopilotHooks, remove: removeCopilotHooks, removed: 'Copilot hooks removed.' },
+  'cursor': { setup: setupCursor, remove: removeCursorHooks, removed: 'Cursor hooks removed.' },
+};
+
+async function setupCursor(): Promise<void> {
+  try {
+    await setupCursorHooks();
+    await registerCursorMcpServer();
+    void vscode.window.showInformationMessage('Event Horizon: Cursor hooks installed.');
+  } catch (err) {
+    void vscode.window.showErrorMessage(`Event Horizon: Failed to set up Cursor hooks. ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+async function openFile(filePath: string, line = 0): Promise<void> {
+  const editor = await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(vscode.Uri.file(filePath)));
+  if (line <= 0) return;
+  const pos = new vscode.Position(line - 1, 0);
+  editor.revealRange(new vscode.Range(pos, pos), vscode.TextEditorRevealType.InCenter);
+}
+
+/** Runs the tab's actions that concern only this window. Returns the command that opens the tab. */
+export function createUniverseTab(
   context: vscode.ExtensionContext,
-  webviewRef: { current: vscode.Webview | null },
-  agentStateManager: AgentStateManager,
-  metricsEngine: MetricsEngine,
-  getSkills?: () => SkillInfo[],
-  rescanSkills?: () => Promise<SkillInfo[]>,
-  getCostTotals?: () => CostTotals,
-): Promise<void> {
-  // If already open, just reveal it
-  if (universePanel) {
-    universePanel.reveal(vscode.ViewColumn.One);
-    return;
+  bus: WebviewBus,
+  getSkills: () => SkillInfo[],
+  rescanSkills: () => Promise<SkillInfo[]>,
+): () => Promise<void> {
+  /** Lets the host do the shared part of an action. */
+  const sendToHost = (message: SharedMessage): void => bus.handleAction(bus.windowId, message);
+  const workspaceRoot = (): string | undefined => vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+
+  /** Set while the tab's own settings are saved, which must not be sent back to it. */
+  let suppressConfigEcho = false;
+  const showSettings = (): void => bus.show({
+    type: 'init-settings',
+    ...readVscodeConfig(),
+    // The only setting that is not in the configuration.
+    tourCompleted: context.globalState.get<{ tourCompleted?: unknown }>('generalSettings')?.tourCompleted,
+  });
+  context.subscriptions.push(vscode.workspace.onDidChangeConfiguration((e) => {
+    if (!suppressConfigEcho && e.affectsConfiguration('eventHorizon')) showSettings();
+  }));
+
+  const showSkills = (skills: SkillInfo[]): void => bus.show({ type: 'skills-update', skills });
+  const rescan = async (): Promise<void> => showSkills(await rescanSkills());
+
+  function showOwnContent(): void {
+    showSettings();
+    const skills = getSkills();
+    if (skills.length > 0) showSkills(skills);
+    else void rescan();
   }
 
-  const version = (context.extension.packageJSON as { version: string }).version;
+  function saveSettings(msg: WebviewPayload): void {
+    void context.globalState.update('generalSettings', { tourCompleted: msg.tourCompleted });
+    suppressConfigEcho = true;
+    void writeVscodeConfig(msg as Parameters<typeof writeVscodeConfig>[0]).finally(() => {
+      // The change events arrive a little later.
+      setTimeout(() => { suppressConfigEcho = false; }, 200);
+    });
+  }
 
-  const panel = vscode.window.createWebviewPanel(
-    'eventHorizon.universe',
-    'Event Horizon',
-    { viewColumn: vscode.ViewColumn.One, preserveFocus: false },
-    {
-      enableScripts: true,
-      retainContextWhenHidden: true,
-      localResourceRoots: [vscode.Uri.joinPath(context.extensionUri, 'webview-dist')],
-    },
-  );
+  function spawnAgent(msg: WebviewPayload): void {
+    if (msg.agentType && msg.prompt) {
+      sendToHost({ type: 'spawn-worker', agentType: msg.agentType, prompt: msg.prompt, role: msg.role, cwd: workspaceRoot() });
+    } else if (typeof msg.command === 'string' && ['claude', 'opencode', 'aider'].includes(msg.command)) {
+      const terminal = vscode.window.createTerminal({ name: `Event Horizon: ${msg.label ?? msg.command}` });
+      terminal.sendText(msg.command);
+      terminal.show();
+    }
+  }
 
-  universePanel = panel;
-  webviewRef.current = panel.webview;
-  resetBroadcastHashes();
+  const broadcast = (value: string): void => sendToHost({ type: 'knowledge-add', key: `broadcast-${Date.now()}`, value, scope: 'workspace' });
 
-  const scriptUri = panel.webview.asWebviewUri(
-    vscode.Uri.joinPath(context.extensionUri, 'webview-dist', 'main.js'),
-  );
+  async function askForBroadcast(): Promise<void> {
+    const value = await vscode.window.showInputBox({ prompt: 'Broadcast message to all agents', placeHolder: 'Enter a message...' });
+    if (!value?.trim()) return;
+    broadcast(value.trim());
+    bus.show({ type: 'tell-all-result', success: true });
+  }
 
-  const connectedAgents = await getConnectedAgentTypes();
-  panel.webview.html = getUniverseHtml(panel.webview, scriptUri, version, connectedAgents);
+  /** Button of the Cost panel. */
+  async function runRecommendation(msg: WebviewPayload): Promise<void> {
+    const id = text(msg.id) ?? '';
+    if (!isRecommendationAction(msg.action)) {
+      bus.show({ type: 'recommendation-action-result', id, ok: false, message: 'Unknown action.' });
+      return;
+    }
+    const result = await dispatchRecommendationAction(msg.action, {
+      workspaceRoot: workspaceRoot(),
+      readFile: (p) => fsp.readFile(p, 'utf8'),
+      buildDigest: (p, content) => buildFileDigest(p, content),
+      writeKnowledge: (key, value) => sendToHost({ type: 'knowledge-add', key, value, scope: 'workspace', source: 'user' }),
+      openFile: async (p) => { await vscode.window.showTextDocument(vscode.Uri.file(p)); },
+      broadcast,
+      postToWebview: (m) => bus.show(m as TabMessage),
+    });
+    bus.show({ type: 'recommendation-action-result', id, ...result });
+  }
 
-  wireUniverseWebview(panel.webview, context, agentStateManager, metricsEngine, getSkills, rescanSkills, getCostTotals);
-
-  panel.onDidDispose(() => {
-    universePanel = null;
-    webviewRef.current = null;
+  bus.onWindowAction((msg) => {
+    switch (msg.type) {
+      case 'persist-settings':
+        saveSettings(msg);
+        return;
+      case 'setup-agent':
+      case 'remove-agent': {
+        const agent = typeof msg.agentType === 'string' && Object.hasOwn(AGENT_SETUP, msg.agentType) ? AGENT_SETUP[msg.agentType] : null;
+        if (!agent) return;
+        void (msg.type === 'setup-agent' ? agent.setup() : agent.remove()).then(() => {
+          if (msg.type === 'remove-agent') void vscode.window.showInformationMessage(`Event Horizon: ${agent.removed}`);
+          sendToHost({ type: 'agents-configured' });
+        });
+        return;
+      }
+      case 'spawn-agent':
+        spawnAgent(msg);
+        return;
+      case 'open-skill-file':
+        if (typeof msg.filePath === 'string') void openFile(msg.filePath);
+        return;
+      case 'graph-reveal-in-editor':
+        if (typeof msg.filePath === 'string' && msg.filePath) void openFile(msg.filePath, count(msg.line));
+        return;
+      case 'create-skill':
+        void handleCreateSkill(msg).then(rescan);
+        return;
+      case 'move-skill':
+        if (typeof msg.filePath === 'string' && typeof msg.newCategory === 'string') void handleMoveSkill(msg.filePath, msg.newCategory).then(rescan);
+        return;
+      case 'duplicate-skill':
+        if (typeof msg.filePath === 'string' && typeof msg.newName === 'string') void handleDuplicateSkill(msg.filePath, msg.newName).then(rescan);
+        return;
+      case 'open-marketplace-url':
+        if (typeof msg.url === 'string') void vscode.env.openExternal(vscode.Uri.parse(msg.url));
+        return;
+      case 'install-skill-from-url':
+        if (typeof msg.url !== 'string') return;
+        void vscode.env.openExternal(vscode.Uri.parse(msg.url));
+        void vscode.window.showInformationMessage(`Opening skill page. Use "skillhub install" or download manually to install.`);
+        return;
+      case 'marketplace-search':
+        if (typeof msg.marketplaceUrl === 'string' && typeof msg.query === 'string') {
+          void handleMarketplaceSearch((m) => bus.show(m), msg.marketplaceUrl, msg.query);
+        }
+        return;
+      case 'tell-all-prompt':
+        void askForBroadcast();
+        return;
+      case 'recommendation-action':
+        void runRecommendation(msg);
+    }
   });
+
+  return async () => {
+    if (universePanel) {
+      universePanel.reveal(vscode.ViewColumn.One);
+      return;
+    }
+    const version = (context.extension.packageJSON as { version: string }).version;
+    const panel = vscode.window.createWebviewPanel(
+      'eventHorizon.universe',
+      'Event Horizon',
+      { viewColumn: vscode.ViewColumn.One, preserveFocus: false },
+      {
+        enableScripts: true,
+        retainContextWhenHidden: true,
+        localResourceRoots: [vscode.Uri.joinPath(context.extensionUri, 'webview-dist')],
+      },
+    );
+    universePanel = panel;
+    panel.onDidDispose(() => {
+      universePanel = null;
+      sendToHost({ type: 'tab-closed' });
+    });
+    panel.webview.onDidReceiveMessage((message: WebviewPayload) => {
+      if (message?.type === 'ready') showOwnContent();
+      bus.handleAction(bus.windowId, message);
+    });
+
+    const scriptUri = panel.webview.asWebviewUri(vscode.Uri.joinPath(context.extensionUri, 'webview-dist', 'main.js'));
+    const connectedAgents = await getConnectedAgentTypes();
+    // The tab may have been closed in the meantime.
+    if (universePanel === panel) panel.webview.html = getUniverseHtml(panel.webview, scriptUri, version, connectedAgents);
+  };
 }
 
 // ── Sidebar launcher (activity bar) ─────────────────────────────────────────

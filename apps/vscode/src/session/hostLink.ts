@@ -53,6 +53,8 @@ interface Replica {
   initial: Position;
   /** Last snapshot sent; changes follow from there. Null until the state is ready. */
   base: Position | null;
+  /** It has had a snapshot, so messages that belong to the state make sense to it. */
+  hasState: boolean;
   confirmed: Position | null;
   /** Runs while the last snapshot is not confirmed. */
   snapshotTimer: ReturnType<typeof setTimeout> | undefined;
@@ -135,6 +137,7 @@ export class HostLink {
             window: message.windows[0],
             initial: { epoch: hello.lastEpoch, seq: hello.lastSeq },
             base: null,
+            hasState: false,
             confirmed: null,
             snapshotTimer: undefined,
             waiters: new Set(),
@@ -217,7 +220,7 @@ export class HostLink {
   broadcast(message: LinkMessage): void {
     const text = JSON.stringify(message);
     for (const replica of [...this.replicas.values()]) {
-      if (replica.base) replica.channel.send(text);
+      if (replica.hasState) replica.channel.send(text);
     }
   }
 
@@ -327,6 +330,7 @@ export class HostLink {
     clearTimeout(replica.snapshotTimer);
     replica.snapshotTimer = setTimeout(() => replica.channel.terminate(), this.timing.snapshotMs);
     replica.base = { epoch: snapshot.epoch, seq: snapshot.seq };
+    replica.hasState = true;
     if (!replica.channel.send({ type: 'snapshot', snapshot })) replica.channel.terminate();
   }
 

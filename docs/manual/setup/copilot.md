@@ -59,7 +59,6 @@ Copilot still appears as a planet (an **icy planet**), shows state, exchanges [s
 ??? failure "No planet appears"
     - Confirm the Event Horizon panel is open.
     - Confirm `.github/hooks/` exists in the **current workspace** — Copilot hooks are per-project, so connecting in one repo doesn't connect another.
-    - If you changed [`eventHorizon.port`](../configuration.md#eventhorizonport), reconnect.
 
 ??? failure "Copilot won't pick up spawned work"
     Expected — Copilot is **not spawnable**. An orchestrator can't launch a Copilot worker. Drive Copilot yourself; it can still claim and update plan tasks.

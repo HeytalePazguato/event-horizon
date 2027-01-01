@@ -7,6 +7,7 @@ import type { AgentProfiler } from '../agentProfiler';
 import type { BudgetManager } from '../budgetManager';
 import type { CostTracker } from '../costTracker';
 import type { HeartbeatManager } from '../heartbeatManager';
+import type { HostMemory } from '../hostMemory';
 import type { LockManager } from '../lockManager';
 import type { FileActivityTracker } from '../mcpServer';
 import type { MessageQueue } from '../messageQueue';
@@ -85,6 +86,7 @@ export interface SharedManagers {
   costs: CostTracker;
   workers: SpawnRegistry;
   fileActivity: FileActivityTracker;
+  hostMemory: HostMemory;
   medals: StateHolder<MedalState>;
   /** Null until a tab has counted something. */
   singularity: StateHolder<Record<string, unknown> | null>;
@@ -155,6 +157,7 @@ const SLICES: { [K in keyof SharedManagers]: (manager: SharedManagers[K]) => Sli
   costs: standard,
   workers: standard,
   fileActivity: standard,
+  hostMemory: standard,
   medals: standard,
   singularity: standard,
   signingToken: standard,

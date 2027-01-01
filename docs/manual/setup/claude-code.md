@@ -93,7 +93,7 @@ If no planet appears, see [Troubleshooting](#troubleshooting).
 
 ??? failure "No planet appears when I start Claude Code"
     - Confirm the Event Horizon panel is open (the extension activates on panel open).
-    - Check the port — Event Horizon listens on `28765` by default. If you changed [`eventHorizon.port`](../configuration.md#eventhorizonport), the hook must match; **reconnect** to rewrite the hook.
+    - Check the port. Event Horizon always listens on `28765`. If another program uses it, see [Port already in use](../troubleshooting.md#port-already-in-use).
     - Open `~/.claude/settings.json` and confirm a hook entry pointing at `127.0.0.1:<port>/claude` exists. If not, run **Connect** again.
     - See the general [Troubleshooting & FAQ](../troubleshooting.md).
 

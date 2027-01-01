@@ -37,11 +37,12 @@ let cursor: typeof import('../setupCursorHooks.js');
 let copilot: typeof import('../setupCopilotHooks.js');
 let openCode: typeof import('../setupOpenCodeHooks.js');
 
-const OLD_PORTS = [EH_PORT + 1, EH_PORT + 2];
+const OLD_PORTS = [EH_PORT + 1, EH_PORT + 2, EH_PORT + 5];
 const file = (...parts: string[]) => path.join(state.home, ...parts);
 const claudeSettings = () => file('.claude', 'settings.json');
 const cursorHooks = () => file('.cursor', 'hooks.json');
 const copilotHooks = () => file('.event-horizon', 'copilot-hooks.json');
+const hookScript = () => file('.event-horizon', 'eh-hook.sh');
 const openCodePlugin = () => file('.config', 'opencode', 'plugins', 'event-horizon.ts');
 const openCodeConfig = () => file('.opencode', 'config.json');
 
@@ -92,9 +93,47 @@ describe.each(OLD_PORTS)('hook files written for port %i', (port) => {
     await openCode.setupOpenCodeHooks(v1);
 
     for (const target of [claudeSettings(), cursorHooks(), copilotHooks(), openCodePlugin(), openCodeConfig()]) {
-      expect(read(target)).toContain(String(EH_PORT));
       expect(read(target)).not.toContain(String(port));
     }
+    // The hooks of Claude Code, Cursor and Copilot run scripts, which contain the port.
+    for (const target of [hookScript(), openCodePlugin(), openCodeConfig()]) {
+      expect(read(target)).toContain(String(EH_PORT));
+    }
+    for (const target of [claudeSettings(), cursorHooks(), copilotHooks()]) {
+      expect(read(target)).toContain('.event-horizon/eh-hook.');
+    }
+    expect(await claude.hasStaleClaudeCodeHooks()).toBe(false);
+    expect(await cursor.hasStaleCursorHooks()).toBe(false);
+    expect(await copilot.hasStaleCopilotHooks()).toBe(false);
+  });
+
+  it('can be removed', async () => {
+    await claude.removeClaudeCodeHooks();
+    await cursor.removeCursorHooks();
+    await copilot.removeCopilotHooks();
+    expect(await claude.isClaudeCodeHooksInstalled()).toBe(false);
+    expect(await cursor.isCursorHooksInstalled()).toBe(false);
+    expect(await copilot.isCopilotHooksInstalled()).toBe(false);
+  });
+});
+
+describe('hooks that run the scripts', () => {
+  it('are installed once and can be removed', async () => {
+    writeOldFiles(OLD_PORTS[0]);
+    for (let i = 0; i < 2; i++) {
+      await claude.setupClaudeCodeHooks();
+      await cursor.setupCursorHooks();
+      await copilot.setupCopilotHooks();
+    }
+    expect(JSON.parse(read(claudeSettings())).hooks.Stop).toHaveLength(1);
+    expect(JSON.parse(read(cursorHooks())).hooks.stop).toHaveLength(1);
+
+    await claude.removeClaudeCodeHooks();
+    await cursor.removeCursorHooks();
+    await copilot.removeCopilotHooks();
+    expect(await claude.isClaudeCodeHooksInstalled()).toBe(false);
+    expect(await cursor.isCursorHooksInstalled()).toBe(false);
+    expect(await copilot.isCopilotHooksInstalled()).toBe(false);
   });
 });
 
