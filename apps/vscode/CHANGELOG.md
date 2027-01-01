@@ -32,7 +32,7 @@ All notable changes to the Event Horizon VS Code extension will be documented in
 - **Graph search understands plain words** and ranks the results, also in the Knowledge tab.
 - **`eh_curate_context` keeps its whole answer within `token_budget`** and says what was cut. Before, large answers could exceed it many times over.
 - **Graph answers say when files changed since the scan**, and the skills tell agents when the graph costs less than a text search.
-- **Tool answers use fewer tokens.** Those four describe each agent once, use relative paths, join repeated entries and return long texts in parts. All tools answer with compact JSON.
+- **Other tool answers use fewer tokens too.** Event search, traces, file activity and cached reads describe each agent once, use relative paths, join repeated entries and return long texts in parts. All tools answer with compact JSON.
 - **`eh_verify_task` runs in the plan's project folder**, not in the first folder of the window.
 - **Event Horizon starts with every editor window**, shortly after the editor is ready. Before, it started only when you ran one of its commands, such as opening its tab. Every window can now take over, and its projects are known.
 - **Cursor workers run with `--force`**, because nobody can answer questions in a worker. They run every tool that your Cursor permissions do not deny. MCP servers that a repository brings along are not approved by this.

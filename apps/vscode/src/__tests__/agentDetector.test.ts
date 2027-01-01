@@ -131,7 +131,9 @@ describe('AgentDetector', () => {
 
     it('ignores relative entries, which could lead into a repository', async () => {
       install();
-      vi.stubEnv('PATH', ['.', path.relative(process.cwd(), dir)].join(path.delimiter));
+      // There is no relative path to another drive of Windows.
+      const relative = path.relative(process.cwd(), dir);
+      vi.stubEnv('PATH', ['.', ...(path.isAbsolute(relative) ? [] : [relative])].join(path.delimiter));
       expect(await detect()).toEqual([]);
     });
   });
