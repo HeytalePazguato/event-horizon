@@ -130,7 +130,7 @@ describe('buildInboxNotice — plan knowledge of several projects', () => {
       messageQueue, roleManager, agentProfiler, sharedKnowledge,
     }));
     roots = ['a', 'b'].map((name) => {
-      const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `eh-inbox-${name}-`)));
+      const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), `eh-inbox-${name}-`)));
       const board = planBoardManager.loadPlan(PLAN, path.join(root, 'PLAN.md'), undefined, root);
       sharedKnowledge.write('finding', `found in ${name}`, 'plan', 'peer', 'peer', board.id);
       return root;

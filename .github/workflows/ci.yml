@@ -15,12 +15,15 @@ concurrency:
 
 jobs:
   lint-build-test:
-    name: Lint, Build & Test
-    runs-on: ubuntu-latest
+    name: Test (${{ matrix.os }}, Node ${{ matrix.node-version }})
+    runs-on: ${{ matrix.os }}
 
     strategy:
+      # Let every combination finish, so one failure does not hide another.
+      fail-fast: false
       matrix:
-        node-version: [20, 22]
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        node-version: [22, 24]
 
     steps:
       - name: Checkout
@@ -47,11 +50,69 @@ jobs:
       - name: Test
         run: pnpm test
 
+  # ── Load check — the built extension must still load on Node 20 ────────────
+  load-check:
+    name: Extension loads on Node 20
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Setup Node.js 22 for the build
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build
+        run: pnpm build
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v7
+        with:
+          node-version: 20
+
+      - name: Load the built extension
+        run: node apps/vscode/scripts/check-load.mjs
+
+  # ── Summary checks ─────────────────────────────────────────────────────────
+  # The branch ruleset for master and develop requires checks named exactly
+  # "Lint, Build & Test (20)" and "Lint, Build & Test (22)". These jobs keep
+  # those names and report on every test combination and the load check. They
+  # always run and fail on any result other than success, because GitHub treats
+  # a skipped required check as passed.
+  required-checks:
+    name: Lint, Build & Test (${{ matrix.node-version }})
+    runs-on: ubuntu-latest
+    needs: [lint-build-test, load-check]
+    if: always()
+
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [20, 22]
+
+    steps:
+      - name: Require every check to have passed
+        env:
+          TEST_RESULT: ${{ needs.lint-build-test.result }}
+          LOAD_RESULT: ${{ needs.load-check.result }}
+        run: |
+          echo "Test matrix: ${TEST_RESULT}, load check: ${LOAD_RESULT}"
+          [ "$TEST_RESULT" = success ] && [ "$LOAD_RESULT" = success ]
+
   # ── Dev builds (develop) — artifact only, not on Releases ──────────────────
   package-dev:
     name: Package Dev VSIX
     runs-on: ubuntu-latest
-    needs: lint-build-test
+    needs: [lint-build-test, load-check]
     if: github.ref == 'refs/heads/develop' && github.event_name == 'push'
 
     steps:
@@ -136,7 +197,7 @@ jobs:
   package-prerelease:
     name: Package Pre-release VSIX
     runs-on: ubuntu-latest
-    needs: lint-build-test
+    needs: [lint-build-test, load-check]
     if: startsWith(github.ref, 'refs/heads/release/') && github.event_name == 'push'
     permissions:
       contents: write
@@ -329,7 +390,7 @@ jobs:
   release:
     name: Create Stable Release
     runs-on: ubuntu-latest
-    needs: [lint-build-test, changelog-check]
+    needs: [lint-build-test, load-check, changelog-check]
     if: github.ref == 'refs/heads/master' && github.event_name == 'push'
     permissions:
       contents: write

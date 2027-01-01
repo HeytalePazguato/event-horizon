@@ -56,7 +56,8 @@ describe('generated plugin sources', () => {
   it.each([['v1'], ['v2']])('%s parses as valid ESM (node --check)', (which) => {
     const file = writeMjs(`${which}.mjs`, withToken(which === 'v1' ? V1 : V2));
     expect(() => execFileSync(process.execPath, ['--check', file], { stdio: 'pipe' })).not.toThrow();
-  });
+    // Starts a Node process, which can take several seconds on a loaded machine.
+  }, 30_000);
 
   it('v2 default-exports a plain { id, setup } literal', () => {
     expect(V2).toMatch(/export\s*\{\s*[\w$]+\s+as\s+default\s*\}|export\s+default/);

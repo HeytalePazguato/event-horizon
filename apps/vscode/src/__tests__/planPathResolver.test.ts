@@ -9,7 +9,7 @@ let ws: string;
 let outside: string;
 
 beforeAll(() => {
-  root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'plan-resolver-')));
+  root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'plan-resolver-')));
   ws = path.join(root, 'ws');
   outside = path.join(root, 'outside');
   fs.mkdirSync(path.join(ws, 'docs'), { recursive: true });
