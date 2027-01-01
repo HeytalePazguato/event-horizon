@@ -438,7 +438,7 @@ export function setMcpOnEvent(onEvent: (event: import('@event-horizon/core').Age
 }
 
 /** Wire the lifecycle-owned purge into eh_purge_stale_agents. */
-export function setMcpPurgeStaleAgents(purgeStaleAgents: () => string[]): void {
+export function setMcpPurgeStaleAgents(purgeStaleAgents: (among?: string[]) => string[]): void {
   if (mcpServer) mcpServer.setPurgeStaleAgents(purgeStaleAgents);
 }
 

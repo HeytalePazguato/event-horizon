@@ -4,7 +4,7 @@
  * connection ends. Nothing but the port decides, so there is never a second host.
  */
 import { isNewer, type HostLink, type Position } from './hostLink';
-import type { WindowInfo } from './protocol';
+import { PROTOCOL_VERSION, type WindowInfo } from './protocol';
 import { Listeners, type ConnectResult, type ReplicaLink } from './replicaLink';
 import type { SessionSnapshot, StateHub } from './stateHub';
 import type { SessionStateStore } from './stateStore';
@@ -24,12 +24,13 @@ export type SessionRole = 'starting' | 'host' | 'replica' | 'blocked';
 
 /**
  * - `other-program`: another program has the port.
- * - `incompatible-version`: the host speaks another version of the window link.
+ * - `outdated`: the host speaks a newer version of the window link than this window.
+ * - `incompatible-version`: the host speaks an older one.
  * - `old-version`: an Event Horizon before 3.5 has the port; its window needs a reload.
  * - `unresponsive`: whatever has the port does not answer.
  * - `error`: see `blockedDetail`.
  */
-export type BlockedReason = 'other-program' | 'incompatible-version' | 'old-version' | 'unresponsive' | 'error';
+export type BlockedReason = 'other-program' | 'outdated' | 'incompatible-version' | 'old-version' | 'unresponsive' | 'error';
 
 /** The bound port with the link whose sockets come from it. */
 export interface HostPort {
@@ -332,8 +333,11 @@ export class SessionCoordinator {
 
   private refused(outcome: Exclude<ConnectResult, 'joined'>, link: ReplicaLink, signal: AbortSignal): number {
     switch (outcome) {
-      case 'incompatible':
-        return this.block('incompatible-version', signal, null, link.incompatibleHost?.editorName);
+      case 'incompatible': {
+        const host = link.incompatibleHost;
+        const reason = host && host.protocolVersion > PROTOCOL_VERSION ? 'outdated' : 'incompatible-version';
+        return this.block(reason, signal, null, host?.editorName);
+      }
       case 'old-version':
         return this.block('old-version', signal);
       case 'not-event-horizon':

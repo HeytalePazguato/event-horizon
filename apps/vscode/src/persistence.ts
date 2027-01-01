@@ -274,6 +274,12 @@ export async function openDatabase(data?: ArrayLike<number>, verify = false): Pr
   }
 }
 
+/** Bytes of the file that an export writes, without making one. */
+export function databaseBytes(db: Database): number {
+  const pragma = (name: string): number => db.exec(`PRAGMA ${name}`)[0].values[0][0] as number;
+  return pragma('page_count') * pragma('page_size');
+}
+
 /** Rows per step of `copyEventsFrom`; a step takes well under 100 ms. */
 const COPY_BATCH_ROWS = 1000;
 
@@ -895,13 +901,9 @@ export class EventHorizonDB {
     return this.db.export();
   }
 
-  /**
-   * Get the approximate database size in bytes.
-   * Exports directly rather than via `save()` so the dirty flag is left untouched —
-   * measuring the size must not make unsaved changes look persisted.
-   */
+  /** Size of the database file that `save()` would write. */
   getDbSizeBytes(): number {
-    return this.db.export().length;
+    return databaseBytes(this.db);
   }
 
   /** Close the database connection. */

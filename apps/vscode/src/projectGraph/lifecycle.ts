@@ -169,7 +169,7 @@ export class ProjectGraphLifecycle {
   }
 
   /** Saves and closes a graph, and ends the work on it. All of that is done when it returns. */
-  close(root: string): void {
+  close(root: string, mayWrite: (file: DatabaseFile) => boolean = () => true): void {
     const key = keyOf(root);
     this.openings.delete(key);
     const graph = this.graphs.get(key);
@@ -177,7 +177,7 @@ export class ProjectGraphLifecycle {
     this.graphs.delete(key);
     graph.closed.abort(new Error('The scan was ended because the project graph was closed. Start a new scan with eh_build_graph.'));
     try {
-      graph.file.close(graph.complete);
+      graph.file.close(graph.complete && mayWrite(graph.file));
     } catch (err) {
       // Also closed then, or a project on a read-only disk would stay in memory.
       console.warn(`[Event Horizon] Could not save the project graph of ${graph.root}:`, err);
@@ -191,9 +191,10 @@ export class ProjectGraphLifecycle {
     }
   }
 
-  closeAll(): void {
+  /** Without the last save of a graph that `mayWrite` refuses. Its file then lacks the changes since the save before. */
+  closeAll(mayWrite?: (file: DatabaseFile) => boolean): void {
     this.openings.clear();
-    for (const graph of [...this.graphs.values()]) this.close(graph.root);
+    for (const graph of [...this.graphs.values()]) this.close(graph.root, mayWrite);
   }
 
   /** Saves changed graphs in the background. */
@@ -247,6 +248,7 @@ export class ProjectGraphLifecycle {
         flush: () => {},
         isDirty: () => graph.complete && db.isDirty(),
         save: () => db.save(),
+        sizeBytes: () => db.sizeBytes(),
       }, this.mayWrite),
       usedAt: this.now(),
       users: 0,

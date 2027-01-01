@@ -152,13 +152,15 @@ export class AgentLifecycleManager {
    * Terminate agents whose heartbeat is `lost` and whose process is not running.
    * Candidates are agents that reported `heartbeat-lost`; with `includeStale`
    * (explicit user purge) every tracked agent whose heartbeat is `stale` or
-   * `lost` is also a candidate. Returns the ids terminated by this call.
+   * `lost` is also a candidate. `among` leaves out all other agents. Returns
+   * the ids terminated by this call.
    */
-  purgeStale(options: { includeStale?: boolean } = {}): string[] {
+  purgeStale(options: { includeStale?: boolean; among?: string[] } = {}): string[] {
     const purged: string[] = [];
     const candidates = new Set(this.heartbeatLost);
     if (options.includeStale) for (const id of this.deps.knownAgentIds?.() ?? []) candidates.add(id);
     for (const agentId of candidates) {
+      if (options.among && !options.among.includes(agentId)) continue;
       if (this.terminated.has(agentId)) {
         this.heartbeatLost.delete(agentId);
         continue;

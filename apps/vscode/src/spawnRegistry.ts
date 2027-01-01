@@ -776,7 +776,8 @@ export class SpawnRegistry {
     return { stopped: false, message: `Agent ${spawnId} runs in another VS Code window and cannot be stopped from this one. Close its terminal "${info.terminalName}" there.` };
   }
 
-  private findSpawnId(agentId: string, hints?: SessionHints): string | null {
+  /** The worker that `stop` would end. */
+  findSpawnId(agentId: string, hints?: SessionHints): string | null {
     // The spawn-time synthetic id, or a session UUID (what eh_list_agents
     // returns), which the first heartbeat may not have linked yet.
     if (this.spawnedAgents.has(agentId) || this.local.has(agentId)) return agentId;
@@ -854,7 +855,7 @@ export class SpawnRegistry {
   }
 
   /** Spawn record for a spawn id or a linked session UUID. */
-  private findRecord(agentId: string): SpawnedAgentInfo | undefined {
+  findRecord(agentId: string): SpawnedAgentInfo | undefined {
     const spawnId = this.spawnIdOf(agentId);
     return spawnId ? this.getSpawnedAgent(spawnId) : undefined;
   }

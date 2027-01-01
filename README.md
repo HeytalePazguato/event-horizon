@@ -94,7 +94,9 @@ One-click connect for all agents. MCP server auto-registered. Hooks auto-updated
 
 **Git worktree isolation** -- Agents work in their own git worktrees with separate branches. Completed work merges back automatically.
 
-**Shared knowledge** -- A live knowledge base where humans and agents contribute context in real-time. Auto-discovers CLAUDE.md, .cursorrules, copilot-instructions.md. Workspace knowledge persists across sessions; plan knowledge lives with the plan.
+**Many windows, one session** -- All local windows of all VS Code based editors share one session, and another window takes over when the hosting one closes. Plans, knowledge and project graphs stay with their project, and agents of other workspaces can read and send messages but not change it. [Windows and projects](docs/manual/windows-and-projects.md).
+
+**Shared knowledge** -- A live knowledge base where humans and agents contribute context in real-time. Auto-discovers CLAUDE.md, .cursorrules, copilot-instructions.md. Workspace knowledge is kept per project and persists across sessions; plan knowledge lives with the plan.
 
 **Budget and cost controls** -- Per-plan limits with warning at 80% and hard stop. Tiered model selection tries the cheapest model first. Cost Insights panel shows cache efficiency, duplicate reads, and actionable recommendations.
 
@@ -102,7 +104,7 @@ One-click connect for all agents. MCP server auto-registered. Hooks auto-updated
 
 **Session resume** -- Agents resume prior conversations when picking up previously worked tasks. No lost context, no wasted tokens.
 
-**52 MCP tools** -- All agents access coordination tools via the auto-registered MCP server. Eleven bundled skills handle common workflows so agents don't need to memorize tool names.
+**54 MCP tools** -- All agents access coordination tools via the auto-registered MCP server. Eleven bundled skills handle common workflows so agents don't need to memorize tool names.
 
 **28 achievements** -- Milestones tracking your multi-agent journey. Some are secret. Some have tiers. All persist across sessions.
 
@@ -145,7 +147,7 @@ Most developers using AI coding agents are running them one at a time, manually,
 ## Privacy
 
 - **100% local** -- HTTP server on `127.0.0.1:28765`. Nothing leaves your machine.
-- **Zero agent overhead** -- hooks use `--connect-timeout 2` with silent fallback. If Event Horizon is closed, agents run identically.
+- **Agents go on without it** -- hooks give up within seconds. If Event Horizon is closed, agents run as usual and their reports are stored on your computer for later.
 - **No telemetry** -- no analytics, no tracking, no data collection.
 
 ---

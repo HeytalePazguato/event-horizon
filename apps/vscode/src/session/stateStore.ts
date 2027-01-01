@@ -15,7 +15,7 @@ const BACKUP_FILE = 'session-state.bak.json';
 /** File names within a generation. */
 export const DATABASE_FILE = 'event-horizon.db';
 export const TELEMETRY_FILE = 'telemetry.sqlite';
-/** Events that a closing host could not add to the database. */
+/** Events that a closing host left for the next start to add to the database. */
 export const UNSAVED_FILE = 'unsaved-events.json';
 const SOURCES_FILE = 'merged-sources.json';
 const CURRENT_FILE = 'current.json';
@@ -48,7 +48,7 @@ function isLocked(err: unknown): boolean {
   return code === 'EPERM' || code === 'EBUSY';
 }
 
-function removeQuietly(file: string): void {
+export function removeQuietly(file: string): void {
   try {
     fs.unlinkSync(file);
   } catch {

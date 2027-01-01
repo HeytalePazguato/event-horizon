@@ -65,7 +65,7 @@ An OpenCode agent can orchestrate or be a worker. A Claude Code orchestrator spa
     The first listing after OpenCode's background service starts can run before plugins finish loading. Run it again with `--print-logs`. A plugin OpenCode 2 rejected appears with `-` in the ID column; the Event Horizon plugin shows `event-horizon`.
 
 ??? failure "OpenCode agent shows \"/\" as its working directory"
-    OpenCode can report the filesystem root as its `cwd` when the project path resolves oddly. Event Horizon treats root-only paths as missing and injects the primary VS Code workspace folder instead — so [cooperation detection](../the-universe.md#ships-data-transfers-between-agents) still works. If you see this and ships still aren't spawning, confirm the agent is actually running inside your workspace folder.
+    OpenCode can report the filesystem root as its `cwd` when the project path resolves oddly. Event Horizon treats root-only paths as missing. If a single folder is open in all windows, it uses that folder instead, so [cooperation detection](../the-universe.md#ships-data-transfers-between-agents) still works. With several folders open it cannot know which one is meant: start OpenCode inside your project folder.
 
 ??? failure "Spawned OpenCode workers exit immediately"
     Earlier versions built the spawn command with the wrong CLI syntax. This is fixed in current releases — make sure the extension is up to date. Check the **Event Horizon — Agents** output channel for captured output.

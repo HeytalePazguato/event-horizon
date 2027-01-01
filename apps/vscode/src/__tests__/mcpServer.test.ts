@@ -998,7 +998,8 @@ describe('plan tools with two projects', () => {
       spawnRegistry: {
         spawn: async (_type: string, opts: SpawnOpts) => { spawns.push(opts); return { status: 'spawned' }; },
         stop: async () => ({ stopped: true }),
-        getSpawnIdForSession: () => undefined,
+        findSpawnId: () => null,
+        findRecord: () => undefined,
         linkSession: () => undefined,
       } as unknown as SpawnRegistry,
     });
@@ -1087,13 +1088,15 @@ describe('plan tools with two projects', () => {
 
     it('uses the folders of all windows, not only those of this editor window', async () => {
       // This editor window has A open; B is open in another one.
-      (server as unknown as { deps: McpServerDeps }).deps.folders = () => [rootA, rootB];
+      Object.assign((server as unknown as { deps: McpServerDeps }).deps, { folders: () => [rootA, rootB], sameWorkspace: () => false });
       addAgent('agent-a', rootA);
       addAgent('agent-b', rootB);
       const b = await t('eh_load_plan', { agent_id: 'agent-b', file_path: 'docs/PLAN.md' });
       expect(b).toMatchObject({ loaded: true, name: 'Plan B' });
       fs.writeFileSync(path.join(rootB, 'docs', 'OTHER.md'), plan('Other B'));
-      const r = await t('eh_load_plan', { agent_id: 'agent-a', file_path: path.join(rootB, 'docs', 'OTHER.md') });
+      const other = { file_path: path.join(rootB, 'docs', 'OTHER.md') };
+      expect((await t('eh_load_plan', { agent_id: 'agent-a', ...other })).error).toContain(rootB);
+      const r = await t('eh_load_plan', { agent_id: 'agent-b', ...other });
       expect(r).toMatchObject({ loaded: true, name: 'Other B' });
       expect(pbm.getPlan(r.plan_id)!.projectRoot).toBe(rootB);
     });
@@ -1227,10 +1230,18 @@ describe('plan tools with two projects', () => {
 
   describe('an agent without a known folder', () => {
     it('gets the only active plan', async () => {
-      const b = seed(rootB, 'Plan B', undefined, 'worker');
-      expect(await t('eh_claim_task', { agent_id: 'new-worker', task_id: '1.1' })).toMatchObject({ claimed: true, plan_id: b.id });
+      const a = seed(rootA, 'Plan A', undefined, 'worker');
+      expect(await t('eh_claim_task', { agent_id: 'new-worker', task_id: '1.1' })).toMatchObject({ claimed: true, plan_id: a.id });
       expect((await t('eh_claim_orchestrator', { agent_id: 'new-orch' })).claimed).toBe(true);
-      expect(b.orchestratorAgentId).toBe('new-orch');
+      expect(a.orchestratorAgentId).toBe('new-orch');
+    });
+
+    it('must name its folder to change the only active plan when that is not in the open project', async () => {
+      const b = seed(rootB, 'Plan B', undefined, 'worker');
+      const claim = { agent_id: 'new-worker', task_id: '1.1' };
+      expect((await t('eh_get_plan', claim)).plan_id).toBe(b.id);
+      expect((await t('eh_claim_task', claim)).error).toContain('Pass cwd');
+      expect(await t('eh_claim_task', { ...claim, cwd: rootB })).toMatchObject({ claimed: true, plan_id: b.id });
     });
 
     it('gets the list of plans when several are active, without archived ones', async () => {
@@ -1265,12 +1276,13 @@ describe('plan tools with two projects', () => {
     expect(r.plans.map((p: Json) => p.plan_id)).toEqual([b.id]);
   });
 
-  it('lets an explicit plan_id win, also for a plan of another project', async () => {
+  it('lets an explicit plan_id win, also to read a plan of another project', async () => {
     addAgent('agent-a', rootA);
     seed(rootA, 'Plan A', 'agent-a', 'worker');
     const b = seed(rootB, 'Plan B', undefined, 'worker');
     expect((await t('eh_get_plan', { agent_id: 'agent-a', plan_id: b.id })).plan_id).toBe(b.id);
-    expect((await t('eh_claim_task', { agent_id: 'agent-a', task_id: '1.1', plan_id: b.id })).plan_id).toBe(b.id);
+    expect((await t('eh_recommend_task', { agent_id: 'agent-a', agent_type: 'claude-code', plan_id: b.id })).recommendation.task_id).toBe('1.1');
+    expect((await t('eh_claim_task', { agent_id: 'agent-a', task_id: '1.1', plan_id: b.id })).error).toContain(rootB);
     expect(await t('eh_get_plan', { agent_id: 'agent-a', plan_id: 'missing' })).toEqual({ loaded: false, message: 'Plan not found: missing' });
   });
 

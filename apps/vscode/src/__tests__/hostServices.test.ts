@@ -26,7 +26,7 @@ import type { WatchHandle } from '../planFileWatcher';
 import { RoleManager } from '../roleManager';
 import { EventJournal } from '../session/eventJournal';
 import { StateHolder } from '../session/slices';
-import { DATABASE_FILE, UNSAVED_FILE } from '../session/stateStore';
+import { DATABASE_FILE, TELEMETRY_FILE, UNSAVED_FILE } from '../session/stateStore';
 import { readMedals, type SharedMessage } from '../session/webviewBus';
 import { SessionStore } from '../sessionStore';
 import { SharedKnowledgeStore } from '../sharedKnowledge';
@@ -142,6 +142,34 @@ function event(type: AgentEvent['type'], payload: Record<string, unknown> = {}, 
   return { id: `ev-${nextEvent++}`, agentId, agentName: 'One', agentType: 'claude-code', type, timestamp: Date.now(), payload };
 }
 
+/** The same state in another window, as after a takeover or a restart. */
+function successorOf(managers: HostManagers) {
+  const next = createManagers();
+  for (const id of ['agents', 'metrics', 'costs', 'knowledge', 'hostMemory'] as const) {
+    (next[id] as { restore(data: unknown): void }).restore(JSON.parse(JSON.stringify(managers[id].serialize())));
+  }
+  return setup(next);
+}
+
+/** What the database contains after the next start with the state of `managers`, and again after one more. */
+async function afterRestart<T>(managers: HostManagers, read: (db: EventHorizonDB) => T): Promise<T> {
+  const results: T[] = [];
+  for (let round = 0; round < 2; round++) {
+    const next = successorOf(managers);
+    await next.services.start({ dir });
+    results.push(read(next.services.database!));
+    await next.services.stop();
+    managers = next.managers;
+  }
+  expect(results[1]).toEqual(results[0]);
+  return results[0];
+}
+
+const unsavedEvents = (): unknown[] => JSON.parse(fs.readFileSync(path.join(dir, UNSAVED_FILE), 'utf8'));
+
+/** Like the save that runs every minute. */
+const saveDatabase = (services: HostServices): void => fs.writeFileSync(path.join(dir, DATABASE_FILE), services.database!.exportCopy());
+
 async function readDatabase<T>(read: (db: EventHorizonDB) => T): Promise<T> {
   const db = await EventHorizonDB.create(fs.readFileSync(path.join(dir, 'event-horizon.db')));
   try {
@@ -186,7 +214,7 @@ describe('start and stop', () => {
     expect(broadcast).toHaveBeenCalledTimes(1);
     expect(managers.metrics.getMetrics('claude-1')?.toolCalls).toBe(1);
     await services.stop();
-    expect(await readDatabase((db) => db.queryEvents().map((e) => e.id))).toEqual([call.id]);
+    expect(await afterRestart(managers, (db) => db.queryEvents().map((e) => e.id))).toEqual([call.id]);
   });
 
   it('ignores events and saves nothing while stopped', async () => {
@@ -205,7 +233,7 @@ describe('start and stop', () => {
   });
 
   it('can be stopped during the start, and started again during the stop', async () => {
-    const { services, setEventSearch } = setup();
+    const { services, managers, setEventSearch } = setup();
     const first = services.start({ dir });
     const stopped = services.stop();
     const second = services.start({ dir });
@@ -215,7 +243,7 @@ describe('start and stop', () => {
     await services.stop();
     expect(services.database).toBeNull();
     expect(setEventSearch).toHaveBeenLastCalledWith(undefined);
-    expect(await readDatabase((db) => db.getEventCount())).toBe(1);
+    expect(await afterRestart(managers, (db) => db.getEventCount())).toBe(1);
   });
 
   it('starts after a start that failed halfway', async () => {
@@ -235,17 +263,18 @@ describe('start and stop', () => {
 
 describe('saving', () => {
   it('saves before stop returns when nothing else runs', async () => {
-    const { services } = setup();
+    const { services, managers } = setup();
     await services.start({ dir });
     services.onAgentEvent(event('agent.spawn'));
     const stopped = services.stop();
-    expect(await readDatabase((db) => db.getEventCount())).toBe(1);
+    expect(unsavedEvents()).toHaveLength(1);
     await stopped;
+    expect(await afterRestart(managers, (db) => db.getEventCount())).toBe(1);
   });
 
   it('replaces a save that is still running', async () => {
     vi.useFakeTimers(FAKE_TIMERS as never);
-    const { services } = setup();
+    const { services, managers } = setup();
     await services.start({ dir });
     const opened = vi.spyOn(fs.promises, 'open');
     services.onAgentEvent(event('agent.spawn'));
@@ -255,22 +284,23 @@ describe('saving', () => {
     await services.stop();
     vi.useRealTimers();
     await vi.waitFor(() => expect(fs.readdirSync(dir).filter((name) => name.endsWith('.tmp'))).toEqual([]));
-    expect(await readDatabase((db) => db.getEventCount())).toBe(2);
+    expect(fs.existsSync(path.join(dir, DATABASE_FILE))).toBe(false);
+    expect(await afterRestart(managers, (db) => db.getEventCount())).toBe(2);
   });
 
-  it('writes only a small file when another window takes over, which adds the events once', async () => {
+  it('writes only a small file on close, and the next window adds the events once', async () => {
     const first = setup();
     await first.services.start({ dir });
     first.services.onAgentEvent(event('agent.spawn'));
+    saveDatabase(first.services);
     await first.services.stop();
-    const before = fs.statSync(path.join(dir, DATABASE_FILE)).mtimeMs;
-
     await first.services.start({ dir });
+    const before = fs.statSync(path.join(dir, DATABASE_FILE)).mtimeMs;
     first.services.onAgentEvent(event('tool.call', { toolName: 'Read' }));
     first.services.onAgentEvent(event('task.complete', { inputTokens: 5 }));
-    await first.services.stop({ quick: true });
+    await first.services.stop();
     expect(fs.statSync(path.join(dir, DATABASE_FILE)).mtimeMs).toBe(before);
-    expect(JSON.parse(fs.readFileSync(path.join(dir, UNSAVED_FILE), 'utf8'))).toHaveLength(2);
+    expect(unsavedEvents()).toHaveLength(3);
 
     // The next window has received the same events before.
     const next = setup(createManagers(), first.journal);
@@ -278,13 +308,91 @@ describe('saving', () => {
     next.services.onAgentEvent(event('task.start'));
     await starting;
     await next.services.stop();
-    expect(await readDatabase((db) => db.queryEvents().map((e) => e.type).sort()))
-      .toEqual(['agent.spawn', 'task.complete', 'task.start', 'tool.call']);
-    await vi.waitFor(() => expect(fs.existsSync(path.join(dir, UNSAVED_FILE))).toBe(false));
+    const all = ['agent.spawn', 'task.complete', 'task.start', 'tool.call'];
+    const types = (db: EventHorizonDB) => db.queryEvents().map((e) => e.type).sort();
+    expect(await afterRestart(next.managers, types)).toEqual(all);
+
+    vi.useFakeTimers(FAKE_TIMERS as never);
+    const last = successorOf(next.managers);
+    await last.services.start({ dir });
+    vi.advanceTimersByTime(60_000);
+    vi.useRealTimers();
+    await vi.waitFor(() => expect(fs.existsSync(path.join(dir, UNSAVED_FILE))).toBe(false), { timeout: 10_000 });
+    expect(await readDatabase(types)).toEqual(all);
+    expect(last.journal.entries()).toEqual([]);
+  });
+
+  it('writes the whole database when the small file cannot be written', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { services, managers } = setup();
+    await services.start({ dir });
+    services.onAgentEvent(event('agent.spawn'));
+    services.onStatusLine({ sessionId: 's', costUsd: 2 } as Parameters<HostServices['onStatusLine']>[0]);
+    managers.knowledge.write('key', 'value', 'workspace', 'One', 'claude-1');
+    // No file can take the place of a folder.
+    fs.mkdirSync(path.join(dir, UNSAVED_FILE));
+    const stopped = services.stop();
+    const contents = (db: EventHorizonDB) => [db.getEventCount(), db.queryCostTotals().map((t) => t.costUsd), db.queryKnowledge().map((e) => e.key)];
+    expect(await readDatabase(contents)).toEqual([1, [2], ['key']]);
+    await stopped;
+    fs.rmdirSync(path.join(dir, UNSAVED_FILE));
+    expect(await afterRestart(managers, contents)).toEqual([1, [2], ['key']]);
+  });
+
+  it('has the same sessions after a restart', async () => {
+    const { services, managers } = setup();
+    const cost = (costUsd: number) =>
+      managers.costs.record({ agentId: 'claude-1', sessionId: 'claude-1', source: 'agent-reported', costUsd, timestamp: Date.now() });
+    await services.start({ dir });
+    services.onAgentEvent(event('agent.spawn'));
+    cost(1);
+    services.onAgentEvent(event('agent.idle', { inputTokens: 5, outputTokens: 2 }));
+    services.onAgentEvent(event('agent.terminate', { inputTokens: 1 }));
+    // Too late for the session that has ended.
+    cost(3);
+    const sessions = services.database!.getSessions();
+    expect(sessions).toEqual([expect.objectContaining({ sessionEnd: expect.any(Number), totalCostUsd: 1, totalTokensIn: 6, eventCount: 3 })]);
+    await services.stop();
+    expect(await afterRestart(managers, (db) => db.getSessions())).toEqual(sessions);
+  });
+
+  it('ends a session of the last start when the agent ends before the saved events are read', async () => {
+    const first = setup();
+    await first.services.start({ dir });
+    first.services.onAgentEvent({ ...event('agent.spawn'), timestamp: Date.now() - 1000 });
+    await first.services.stop();
+    const next = successorOf(first.managers);
+    const starting = next.services.start({ dir });
+    next.services.onAgentEvent(event('agent.terminate'));
+    await starting;
+    const sessions = next.services.database!.getSessions();
+    expect(sessions).toEqual([expect.objectContaining({ sessionEnd: expect.any(Number) })]);
+    await next.services.stop();
+    expect(await afterRestart(next.managers, (db) => db.getSessions())).toEqual(sessions);
+  });
+
+  it('opens the history also when an event cannot be stored', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { services } = setup();
+    const good = event('agent.spawn');
+    fs.writeFileSync(path.join(dir, UNSAVED_FILE), JSON.stringify([{ event: { id: 'bad', agentId: 'a', type: 'tool.call' } }, { event: good }]));
+    await services.start({ dir });
+    expect(services.database!.queryEvents().map((e) => e.id)).toEqual([good.id]);
+  });
+
+  it.each([['all', 1024 * 1024, true], ['no large', 9 * 1024 * 1024, false]] as const)('writes %s telemetry on close', async (_what, bytes, written) => {
+    const { services } = setup();
+    await services.start({ dir });
+    services.onOtlpMetrics([{
+      metric: 'cost', sessionId: 's', value: 1, temporality: 'delta', startTimeMs: 1, timeMs: Date.now(), attributes: {},
+    }], '', '');
+    vi.spyOn(services.telemetry!, 'sizeBytes').mockReturnValue(bytes);
+    await services.stop();
+    expect(fs.existsSync(path.join(dir, TELEMETRY_FILE))).toBe(written);
   });
 
   it('keeps the unsaved events when it is stopped while it opens the database', async () => {
-    const { services, journal } = setup();
+    const { services, managers, journal } = setup();
     fs.writeFileSync(path.join(dir, UNSAVED_FILE), JSON.stringify([{ event: event('agent.spawn') }]));
     const starting = services.start({ dir });
     services.onAgentEvent(event('tool.call', { toolName: 'Read' }));
@@ -293,7 +401,7 @@ describe('saving', () => {
     expect(journal.entries()).toHaveLength(2);
     await services.start({ dir });
     await services.stop();
-    expect(await readDatabase((db) => db.getEventCount())).toBe(2);
+    expect(await afterRestart(managers, (db) => db.getEventCount())).toBe(2);
   });
 
   it('writes nothing without the port', async () => {
@@ -306,7 +414,7 @@ describe('saving', () => {
   });
 
   it('saves to another folder after a move', async () => {
-    const { services } = setup();
+    const { services, managers } = setup();
     await services.start({ dir });
     services.onAgentEvent(event('agent.spawn'));
     const old = dir;
@@ -314,8 +422,8 @@ describe('saving', () => {
     fs.mkdirSync(dir);
     services.moveTo(dir);
     await services.stop();
-    expect(await readDatabase((db) => db.getEventCount())).toBe(1);
-    expect(fs.existsSync(path.join(old, DATABASE_FILE))).toBe(false);
+    expect(await afterRestart(managers, (db) => db.getEventCount())).toBe(1);
+    expect(fs.readdirSync(old).filter((name) => !name.startsWith('.'))).toEqual(['next']);
     dir = old;
   });
 
@@ -346,8 +454,8 @@ describe('saving', () => {
       }], '', '');
       await services.stop();
     }
-    const totals = await readDatabase((db) => new Map(db.queryCostTotals().map((t) => [t.agentId, true])));
-    expect([...totals.keys()].sort()).toEqual(['otel', 's0', 's1']);
+    const totals = await afterRestart(managers, (db) => db.queryCostTotals().map((t) => [t.agentId, t.costUsd]).sort());
+    expect(totals).toEqual([['otel', 3], ['s0', 1], ['s1', 2]]);
     expect(managers.costs.ledger.totalForAgent('otel')).toBe(3);
 
     await services.start({ dir });
@@ -366,6 +474,19 @@ describe('tabs', () => {
     managers.heartbeats.beat('claude-1');
     expect(services.periodicUpdates().map((m) => m.type)).toEqual(types);
     expect(posted.map((m) => m.type)).toEqual(['heartbeat-update']);
+  });
+});
+
+describe('projects', () => {
+  it('lists those of the folders of all windows, each once', async () => {
+    const [a, b] = ['a', 'b'].map((name) => path.join(dir, name));
+    for (const folder of [a, b]) fs.mkdirSync(folder);
+    const windows = new WindowRegistry();
+    windows.set({ windowId: 'w1', editorName: '', extensionVersion: '', folders: [a, b] });
+    windows.set({ windowId: 'w2', editorName: '', extensionVersion: '', folders: [a, path.join(dir, 'gone')] });
+
+    const projects = await setup(undefined, undefined, windows).services.openProjects();
+    expect(projects.map((root) => path.basename(root)).sort()).toEqual(['a', 'b']);
   });
 });
 
@@ -418,20 +539,21 @@ describe('knowledge', () => {
     const windows = new WindowRegistry();
     windows.set({ windowId: 'w', editorName: '', extensionVersion: '', folders: [a] });
 
+    const state = createManagers();
     for (let round = 0; round < 2; round++) {
-      const { services, managers } = setup(undefined, undefined, windows);
+      const { services, managers } = setup(state, undefined, windows);
       await services.start({ dir });
       await vi.waitFor(() => expect(places(managers)).toEqual(expected), { timeout: 5000 });
       expect(managers.knowledge.serializePlan('p1')).toHaveLength(1);
       expect(managers.knowledge.getPlanIds()).toEqual(['p1']);
       await services.stop();
     }
-    const rows = await readDatabase((db) => db.queryKnowledge().map((row) => [row.key, row.projectRoot ?? row.assignment]));
+    const rows = await afterRestart(state, (db) => db.queryKnowledge().map((row) => [row.key, row.projectRoot ?? row.assignment]).sort());
     expect(Object.fromEntries(rows)).toEqual({ ...expected, 'plan note': undefined });
     expect(rows).toHaveLength(6);
 
     // The old data of another editor is added while the services run.
-    const { services, managers } = setup(undefined, undefined, windows);
+    const { services, managers } = setup(state, undefined, windows);
     await services.start({ dir });
     const { workspace, plans } = managers.knowledge.serialize();
     const late = { key: 'late', value: 'v', scope: 'workspace' as const, author: 'A', authorId: 'in-a', createdAt: 1, updatedAt: Date.now() };
@@ -454,13 +576,14 @@ describe('knowledge', () => {
     expect(keys(managers)).toEqual(['kept', 'new']);
     expect(managers.knowledge.serializePlan('p1')).toHaveLength(1);
     await services.stop();
-    expect(await readDatabase((db) => db.queryKnowledge().map((e) => e.key).sort())).toEqual(['kept', 'new', 'plan-note']);
+    expect(await afterRestart(managers, (db) => db.queryKnowledge().map((e) => e.key).sort())).toEqual(['kept', 'new', 'plan-note']);
   });
 
   it('follows the running session at a takeover, and the database otherwise', async () => {
     const first = setup();
     await first.services.start({ dir });
     write(first.managers, 'deleted-later');
+    saveDatabase(first.services);
     await first.services.stop();
 
     const other = setup();
@@ -473,6 +596,7 @@ describe('knowledge', () => {
     write(fresh.managers, 'of-the-session');
     await fresh.services.start({ dir, takeover: true });
     expect(keys(fresh.managers)).toEqual(['deleted-later', 'of-the-session']);
+    saveDatabase(fresh.services);
     await fresh.services.stop();
 
     const successor = setup();
@@ -515,15 +639,6 @@ describe('agents', () => {
 });
 
 describe('a host that continues a session', () => {
-  /** The same state in another window, as after a takeover. */
-  function successorOf(managers: HostManagers) {
-    const next = createManagers();
-    for (const id of ['agents', 'metrics', 'costs', 'hostMemory'] as const) {
-      (next[id] as { restore(data: unknown): void }).restore(JSON.parse(JSON.stringify(managers[id].serialize())));
-    }
-    return setup(next);
-  }
-
   it('goes on adding up telemetry costs', async () => {
     const send = (services: HostServices, value: number, temporality: 'delta' | 'cumulative', startTimeMs: number) => services.onOtlpMetrics([{
       metric: 'cost', sessionId: temporality, value, temporality, startTimeMs, timeMs: Date.now(), attributes: {},
@@ -532,7 +647,7 @@ describe('a host that continues a session', () => {
     await first.services.start({ dir });
     send(first.services, 1, 'delta', 1);
     send(first.services, 1, 'cumulative', 1);
-    await first.services.stop({ quick: true });
+    await first.services.stop();
 
     const next = successorOf(first.managers);
     await next.services.start({ dir, takeover: true });
@@ -552,7 +667,7 @@ describe('a host that continues a session', () => {
     first.services.onAgentEvent(event('agent.spawn', { transcriptPath }));
     await vi.waitFor(() => expect(fromTranscript(first.events).length).toBeGreaterThan(0));
     const perTurn = fromTranscript(first.events).length;
-    await first.services.stop({ quick: true });
+    await first.services.stop();
 
     fs.appendFileSync(transcriptPath, `${turn}\n`);
     const next = successorOf(first.managers);
@@ -571,7 +686,7 @@ describe('a host that continues a session', () => {
     await first.services.start({ dir });
     first.managers.plans.claimTask('1.1', 'claude-1', 'One');
     first.managers.plans.updateTask('1.1', 'claude-1', 'done');
-    await first.services.stop({ quick: true });
+    await first.services.stop();
     expect(first.managers.hostMemory.unwrittenPlans.keys()).toEqual([id]);
 
     await first.services.start({ dir, takeover: true });
@@ -584,7 +699,7 @@ describe('a host that continues a session', () => {
     await first.services.start({ dir });
     first.services.onAgentEvent(event('agent.spawn'));
     first.services.onAgentEvent(event('agent.terminate'));
-    await first.services.stop({ quick: true });
+    await first.services.stop();
     const next = successorOf(first.managers);
     await next.services.start({ dir, takeover: true });
     next.services.onAgentEvent(event('agent.terminate'));

@@ -19,6 +19,8 @@ export interface JournalEntry {
   workspace?: string;
   /** The event counts in the stored session of its agent. */
   session?: boolean;
+  /** What that session had cost before the event. */
+  costUsd?: number;
 }
 
 interface Position {

@@ -5,6 +5,9 @@ Every Event Horizon setting, grouped by area. Settings live under the **Event Ho
 !!! tip "Workspace vs. user settings"
     Most settings work at either the user level (all projects) or the workspace level (one project). File-locking changes need a hook reinstall, noted per setting.
 
+!!! info "Several windows"
+    All windows share [one session](windows-and-projects.md). Settings that act on the whole session count as set in the window that hosts it, so keep the same values in all your editors.
+
 ---
 
 ## File management & isolation
@@ -19,7 +22,7 @@ Hard-block conflicting writes — an agent must acquire a lock before writing a 
 
 **Type:** boolean &middot; **Default:** `false`
 
-Give each spawned agent its own git worktree — a separate working copy of the repo on its own branch. Eliminates file conflicts entirely. Works with any git host. Disable if you don't want the extra branches. See [File Locking → Worktree isolation](file-locking.md#worktree-isolation).
+Give each spawned agent its own git worktree — a separate working copy of the repo on its own branch. Eliminates file conflicts entirely. Works with any git host. For workers that an orchestrator starts, the value of the window that hosts the [shared session](windows-and-projects.md) counts. Disable if you don't want the extra branches. See [File Locking → Worktree isolation](file-locking.md#worktree-isolation).
 
 ---
 
@@ -227,7 +230,7 @@ See [Shared Knowledge & Project Graph](knowledge-graph.md#tuning-the-scan) for c
 
 **Type:** boolean &middot; **Default:** `true`
 
-Master switch for the workspace [project graph](knowledge-graph.md#the-project-graph). The graph is built only on user invocation — nothing runs in the background.
+Master switch for the [project graph](knowledge-graph.md#the-project-graph) of each project. The graph is built only on user invocation — nothing runs in the background.
 
 ### eventHorizon.projectGraph.maxFiles
 

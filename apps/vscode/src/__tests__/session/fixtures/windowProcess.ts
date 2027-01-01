@@ -62,6 +62,10 @@ export interface WindowCommands {
   start: { params: undefined; result: void };
   status: { params: undefined; result: WindowStatus };
   state: { params: undefined; result: SessionSnapshot };
+  /** Names of the tools in the stored tool calls since a time. Call it when the database is open. */
+  storedTools: { params: number; result: string[] };
+  /** IDs of all stored events that are no tool calls. */
+  storedEvents: { params: undefined; result: string[] };
   /** The editor closes the window; the process ends afterwards. */
   close: { params: undefined; result: void };
   /** Blocks the process, like a window that hangs, while the file exists. */
@@ -210,6 +214,10 @@ function main(): void {
       };
     },
     state: () => session.hub.snapshot(),
+    storedTools: (since) =>
+      session.services.database!.queryEvents({ type: 'tool.call', limit: 100_000, since }).map((event) => String(event.payload.toolName)),
+    storedEvents: () =>
+      session.services.database!.queryEvents({ limit: 100_000 }).filter((event) => event.type !== 'tool.call').map((event) => event.id),
     close: () => session.stop(),
     hang: (file) => {
       const deadline = Date.now() + MAX_HANG_MS;

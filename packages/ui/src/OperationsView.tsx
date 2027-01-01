@@ -19,7 +19,7 @@ import { PlanPanel } from './panels/PlanPanel.js';
 import type { PlanView, PlanSummary } from './panels/PlanPanel.js';
 import { RolesPanel } from './panels/RolesPanel.js';
 import { KnowledgePanel } from './panels/KnowledgePanel.js';
-import type { KnowledgeEntry } from './panels/KnowledgePanel.js';
+import type { KnowledgeEntry, KnowledgePanelProps } from './panels/KnowledgePanel.js';
 import { TracesPanel } from './panels/TracesPanel.js';
 import type { TraceSpanView } from './panels/TracesPanel.js';
 import { CostInsightsPanel } from './panels/CostInsightsPanel.js';
@@ -71,9 +71,14 @@ export interface OperationsViewProps {
   knowledgeWorkspace?: KnowledgeEntry[];
   knowledgePlan?: KnowledgeEntry[];
   knowledgePlanName?: string;
-  onKnowledgeAdd?: (key: string, value: string, scope: 'workspace' | 'plan', validUntil?: number, tier?: import('./panels/KnowledgePanel.js').KnowledgeTier) => void;
-  onKnowledgeEdit?: (key: string, value: string, scope: 'workspace' | 'plan', validUntil?: number, tier?: import('./panels/KnowledgePanel.js').KnowledgeTier) => void;
-  onKnowledgeDelete?: (key: string, scope: 'workspace' | 'plan') => void;
+  onKnowledgeAdd?: KnowledgePanelProps['onAdd'];
+  onKnowledgeEdit?: KnowledgePanelProps['onEdit'];
+  onKnowledgeDelete?: KnowledgePanelProps['onDelete'];
+  onKnowledgeAssign?: KnowledgePanelProps['onAssign'];
+  knowledgeProjects?: KnowledgePanelProps['projects'];
+  knowledgeCurrentProject?: KnowledgePanelProps['currentProject'];
+  knowledgeAssignOutcome?: KnowledgePanelProps['assignOutcome'];
+  onDismissKnowledgeAssignOutcome?: KnowledgePanelProps['onDismissAssignOutcome'];
   traceSpans?: TraceSpanView[];
   traceAggregate?: Record<string, number>;
   costInsights?: CostInsightsData | null;
@@ -117,7 +122,7 @@ const OPS_TOOLTIP_STYLE: React.CSSProperties = {
   clipPath: 'polygon(0 0, calc(100% - 10px) 0, 100% 10px, 100% 100%, 0 100%)',
 };
 
-export const OperationsView: FC<OperationsViewProps> = ({ agents, agentMap, metricsMap, agentStates, heartbeatStatuses = {}, plan, plans = [], selectedPlanId, onSelectPlan, orchestratorMap, agentRoleMap, onOpenSkill, onCreateSkill, onOpenMarketplace, onMoveSkill, onDuplicateSkill, roles, roleAssignments, agentProfiles, onAssignRole, onCreateRole, onEditRole, onDeleteRole, knowledgeWorkspace = [], knowledgePlan = [], knowledgePlanName, onKnowledgeAdd, onKnowledgeEdit, onKnowledgeDelete, traceSpans = [], traceAggregate = {}, costInsights = null, costRecommendations = [], contextLayers = null, onRecommendationAction, knowledgeKeys, recommendationStatus, requestedTab = null, onPersistedSearch, persistedSearchResults = null, onClearPersistedSearch, onViewExecution, taskExecution = null, onCloseExecution, projectGraphSection }) => {
+export const OperationsView: FC<OperationsViewProps> = ({ agents, agentMap, metricsMap, agentStates, heartbeatStatuses = {}, plan, plans = [], selectedPlanId, onSelectPlan, orchestratorMap, agentRoleMap, onOpenSkill, onCreateSkill, onOpenMarketplace, onMoveSkill, onDuplicateSkill, roles, roleAssignments, agentProfiles, onAssignRole, onCreateRole, onEditRole, onDeleteRole, knowledgeWorkspace = [], knowledgePlan = [], knowledgePlanName, onKnowledgeAdd, onKnowledgeEdit, onKnowledgeDelete, onKnowledgeAssign, knowledgeProjects, knowledgeCurrentProject, knowledgeAssignOutcome, onDismissKnowledgeAssignOutcome, traceSpans = [], traceAggregate = {}, costInsights = null, costRecommendations = [], contextLayers = null, onRecommendationAction, knowledgeKeys, recommendationStatus, requestedTab = null, onPersistedSearch, persistedSearchResults = null, onClearPersistedSearch, onViewExecution, taskExecution = null, onCloseExecution, projectGraphSection }) => {
   const [activeTab, setActiveTab] = useState<OpsTab>('overview');
   useEffect(() => {
     if (requestedTab) setActiveTab(requestedTab.tab);
@@ -331,7 +336,7 @@ export const OperationsView: FC<OperationsViewProps> = ({ agents, agentMap, metr
                 <div style={{ flex: 1, minHeight: 0, overflow: 'auto' }}>
                   {knowledgeView === 'entries' && (
                     <div style={{ padding: 16, height: '100%', boxSizing: 'border-box', display: 'flex', flexDirection: 'column' }}>
-                      <KnowledgePanel workspace={knowledgeWorkspace} plan={knowledgePlan} planName={knowledgePlanName} onAdd={onKnowledgeAdd ?? (() => {})} onEdit={onKnowledgeEdit ?? (() => {})} onDelete={onKnowledgeDelete ?? (() => {})} />
+                      <KnowledgePanel workspace={knowledgeWorkspace} plan={knowledgePlan} planName={knowledgePlanName} onAdd={onKnowledgeAdd ?? (() => {})} onEdit={onKnowledgeEdit ?? (() => {})} onDelete={onKnowledgeDelete ?? (() => {})} onAssign={onKnowledgeAssign ?? (() => {})} projects={knowledgeProjects} currentProject={knowledgeCurrentProject} assignOutcome={knowledgeAssignOutcome} onDismissAssignOutcome={onDismissKnowledgeAssignOutcome} />
                     </div>
                   )}
                   {knowledgeView === 'graph' && (

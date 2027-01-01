@@ -24,6 +24,7 @@ import { getInstalledSkills, createSkillWatcher } from './skillScanner';
 import type { SkillInfo } from './skillScanner';
 import { collectLegacySource } from './session/legacyMerge';
 import { SharedSession } from './session/session';
+import { sessionStatusText, type SessionStatus } from './session/statusText';
 import { StateHolder, type SharedManagers } from './session/slices';
 import { WebviewBus, readMedals } from './session/webviewBus';
 import { FileReadCache } from './fileReadCache';
@@ -35,6 +36,18 @@ let session: SharedSession | null = null;
 let webviewBus: WebviewBus | null = null;
 
 // ── Status bar ──────────────────────────────────────────────────────────────
+
+/** The session line of the status bar and of the notices, for the state of this window now. */
+function sessionStatus({ coordinator, registry }: SharedSession): SessionStatus {
+  return sessionStatusText({
+    role: coordinator.role,
+    windowCount: registry.all().length,
+    reason: coordinator.blockedReason ?? undefined,
+    detail: coordinator.blockedDetail ?? undefined,
+    editorName: coordinator.hostEditorName ?? undefined,
+    unresponsive: coordinator.hostUnresponsive,
+  });
+}
 
 /** Shows the number of agents, and blinks while one waits for input. */
 function createStatusBar(context: vscode.ExtensionContext, agentStateManager: AgentStateManager, shared: SharedSession): void {
@@ -50,6 +63,7 @@ function createStatusBar(context: vscode.ExtensionContext, agentStateManager: Ag
     const agents = agentStateManager.getAllAgents();
     const count = agents.length;
     const waitingAgents = agents.filter((a) => a.state === 'waiting');
+    let tooltip: string;
 
     if (waitingAgents.length > 0) {
       // Waiting state — blink amber background on/off every 500ms
@@ -59,7 +73,7 @@ function createStatusBar(context: vscode.ExtensionContext, agentStateManager: Ag
         : `${waitingAgents.length} agents need input`;
       statusBarItem.text = `$(bell) ${label}`;
       const waitingNames = waitingAgents.map((a) => a.name ?? a.id).join(', ');
-      statusBarItem.tooltip = `Event Horizon — Waiting: ${waitingNames}\nClick to focus agent terminal`;
+      tooltip = `Event Horizon — Waiting: ${waitingNames}\nClick to focus agent terminal`;
       // Start blinking background if not already
       if (!statusBarBlinkTimer) {
         const warningBg = new vscode.ThemeColor('statusBarItem.warningBackground');
@@ -79,15 +93,19 @@ function createStatusBar(context: vscode.ExtensionContext, agentStateManager: Ag
       }
       if (count === 0) {
         statusBarItem.text = '$(rocket) Event Horizon';
-        statusBarItem.tooltip = 'Event Horizon — Open Universe';
+        tooltip = 'Event Horizon — Open Universe';
       } else {
         statusBarItem.text = `$(rocket) ${count} agent${count === 1 ? '' : 's'}`;
-        statusBarItem.tooltip = `Event Horizon — ${count} active agent${count === 1 ? '' : 's'}`;
+        tooltip = `Event Horizon — ${count} active agent${count === 1 ? '' : 's'}`;
       }
     }
+    const session = sessionStatus(shared).tooltip;
+    statusBarItem.tooltip = session ? `${tooltip}\n${session}` : tooltip;
   }
   updateStatusBar();
   agentStateManager.onChange(updateStatusBar);
+  const stopRoleListener = shared.coordinator.onRoleChange(() => updateStatusBar());
+  const stopWindowListener = shared.registry.onChange(updateStatusBar);
   // State of the host arrives many times per second.
   let updateTimer: ReturnType<typeof setTimeout> | undefined;
   shared.hub.onReceive(() => {
@@ -100,6 +118,8 @@ function createStatusBar(context: vscode.ExtensionContext, agentStateManager: Ag
     dispose: () => {
       if (statusBarBlinkTimer) clearInterval(statusBarBlinkTimer);
       clearTimeout(updateTimer);
+      stopRoleListener();
+      stopWindowListener();
     },
   });
 }
@@ -388,13 +408,14 @@ function createFileReadCache(folders: () => string[]): FileReadCache {
 }
 
 /** The MCP server reads these when a tool runs, so they can be set after it was created. */
-function connectMcpServer(services: HostServices, fileReadCache: FileReadCache, folders: () => string[]): void {
+function connectMcpServer(services: HostServices, fileReadCache: FileReadCache, windows: SharedSession['registry']): void {
   setMcpOnEvent(services.onAgentEvent);
   setMcpPurgeStaleAgents(services.purgeStaleAgents);
   const mcp = _getMcpServer();
   if (!mcp) return;
   const mcpDeps = (mcp as unknown as { deps: McpServerDeps }).deps;
-  mcpDeps.folders = folders;
+  mcpDeps.folders = () => windows.allFolders();
+  mcpDeps.sameWorkspace = (a, b) => windows.sameWorkspace(a, b);
   mcpDeps.fileReadCache = fileReadCache;
   mcpDeps.onPlanLoaded = services.onPlanLoaded;
   mcpDeps.onPlanClosed = services.onPlanClosed;
@@ -407,32 +428,25 @@ function connectMcpServer(services: HostServices, fileReadCache: FileReadCache, 
   };
 }
 
-function blockedText({ blockedReason, blockedDetail, hostEditorName }: SharedSession['coordinator']): string {
-  const receivesNothing = 'This window does not receive agent events.';
-  switch (blockedReason) {
-    case 'old-version':
-      return `Event Horizon: a window with an older version uses port ${EH_PORT}. Reload all windows.`;
-    case 'incompatible-version':
-      return `Event Horizon: ${hostEditorName ?? 'another editor'} runs a different version. Update Event Horizon in all editors and reload their windows.`;
-    case 'unresponsive':
-      return `Event Horizon: the window or program on port ${EH_PORT} does not answer. ${receivesNothing}`;
-    case 'error':
-      return `Event Horizon: could not connect to the shared session on port ${EH_PORT}. ${blockedDetail ?? ''}`.trim();
-    default:
-      return `Event Horizon: port ${EH_PORT} is used by another window or program. ${receivesNothing}`;
-  }
-}
+const RELOAD_WINDOW = 'Reload Window';
 
-/** One message per problem, although the session keeps trying. */
-function reportBlocked({ coordinator }: SharedSession): void {
+/** One notice per problem, although the session keeps trying. A problem ends when this window is host or replica again. */
+function reportSessionProblems(shared: SharedSession): void {
   let shown: string | null = null;
-  coordinator.onRoleChange((role) => {
-    if (role === 'host' || role === 'replica') shown = null;
-    if (role !== 'blocked') return;
-    const message = blockedText(coordinator);
-    if (message === shown) return;
-    shown = message;
-    void vscode.window.showErrorMessage(message);
+  shared.coordinator.onRoleChange((role) => {
+    const status = sessionStatus(shared);
+    if (!status.notify) {
+      if (role === 'host' || role === 'replica') shown = null;
+      return;
+    }
+    if (status.tooltip === shown) return;
+    shown = status.tooltip;
+    const answer = status.action === 'reload'
+      ? vscode.window.showErrorMessage(status.tooltip, RELOAD_WINDOW)
+      : vscode.window.showErrorMessage(status.tooltip);
+    void answer.then((choice) => {
+      if (choice === RELOAD_WINDOW) void vscode.commands.executeCommand('workbench.action.reloadWindow');
+    });
   });
 }
 
@@ -512,12 +526,12 @@ export function activate(context: vscode.ExtensionContext): void {
   });
   session = shared;
   const { services } = shared;
-  connectMcpServer(services, fileReadCache, () => shared.registry.allFolders());
+  connectMcpServer(services, fileReadCache, shared.registry);
   serveTabs(bus, managers, services);
   followSettings(context, shared);
   createStatusBar(context, agentStateManager, shared);
   handleCommands(shared);
-  reportBlocked(shared);
+  reportSessionProblems(shared);
   shared.start();
   context.subscriptions.push(
     setupCopilotOutputChannel((event) => shared.reportEvent(event)),

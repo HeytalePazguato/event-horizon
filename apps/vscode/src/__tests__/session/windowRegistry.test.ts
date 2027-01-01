@@ -83,4 +83,39 @@ describe('WindowRegistry', () => {
     expect(listener).toHaveBeenCalledTimes(3);
     expect(r.all()).toEqual([]);
   });
+
+  it('counts the folders of a window that has left until it can no longer return', () => {
+    vi.useFakeTimers();
+    try {
+      const r = new WindowRegistry(1000);
+      r.set(info('a', p('host')));
+      r.set(info('b', reflexos, rpi));
+      r.remove('b');
+      const listener = vi.fn();
+      r.onChange(listener);
+      expect(r.all()).toEqual([info('a', p('host'))]);
+      expect(r.windowForPath(rpi)).toBeNull();
+      expect(r.allFolders()).toEqual([p('host'), reflexos, rpi]);
+      expect(r.sameWorkspace(reflexos, rpi)).toBe(true);
+
+      vi.advanceTimersByTime(1000);
+      expect(listener).toHaveBeenCalledTimes(1);
+      expect(r.allFolders()).toEqual([p('host')]);
+      expect(r.sameWorkspace(reflexos, rpi)).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('uses the new folders of a window that returns', () => {
+    const r = new WindowRegistry(60_000);
+    r.set(info('b', reflexos, rpi));
+    r.remove('b');
+    r.set(info('b', rpi));
+    expect(r.allFolders()).toEqual([rpi]);
+    expect(r.sameWorkspace(reflexos, rpi)).toBe(false);
+    r.remove('b');
+    r.close();
+    expect(r.allFolders()).toEqual([]);
+  });
 });

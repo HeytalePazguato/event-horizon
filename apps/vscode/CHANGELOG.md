@@ -4,19 +4,31 @@ All notable changes to the Event Horizon VS Code extension will be documented in
 
 ## [Unreleased]
 
+### After updating
+- **Reload every open editor window once.** All windows must run this version.
+- **Build project graphs again** if several folders shared one.
+
 ### Added
-- **Agent reports are no longer lost when Event Horizon is not reachable.** Hooks of Claude Code, Cursor, Copilot and OpenCode store them in `~/.event-horizon/outbox`, for at most 7 days and 50 MB. Event Horizon reads them when it is back.
+- **All your windows share one Event Horizon.** Every local window of every VS Code based editor shows the same agents, plans and history. When the window that hosts the session is closed or crashes, another takes over in well under a second. Windows in WSL, containers and SSH have a session of their own.
+- **The status bar tooltip shows the session.** It says how many windows share it, and a message tells you what to do about an outdated window, a window that hangs, or another program on the port.
+- **Agent reports are no longer lost when Event Horizon is not reachable.** Hooks of Claude Code, Cursor, Copilot and OpenCode store them in `~/.event-horizon/outbox`, for at most 7 days and 50 MB. Event Horizon reads them when it is back. Permission requests are not stored.
 
 ### Changed
+- **Your data is now in `~/.event-horizon`, for all editors together.** On the first start the data of each editor is added once. The old files stay untouched.
+- **Agents of other workspaces can read and message, not change.** Projects are in the same workspace when one window has both open. Workers and agents that a plan's orchestrator assigned may work in its plan. This prevents mistakes; it is not protection against a hostile program.
+- **Shared knowledge belongs to a project.** Agents get the entries of their own project and those for all projects, and can read another with the `project` parameter. Older entries with an unknown project are listed under `No project` in the Knowledge tab and reach no agent until you assign them.
+- **Each project has its own project graph.** The graph tools use the caller's project and accept `cwd`. In a window with several folders the tab shows the first.
+- **Workers open in the window of their project** and can be stopped from any window. They end when that window closes or reloads, and their unfinished tasks are free again after 10 seconds.
+- **Plans, instruction files and cooperation ships follow the folders of all windows.** Ships fly only between agents of one workspace.
 - **Tools without `plan_id` use the agent's own plan.** That is the plan where it holds a task, then one it orchestrates, then the latest of its project. If there is none, the tool returns an error that lists the available plans. Before, it used the most recently loaded plan, even one of another project.
 - **`eh_verify_task` runs in the plan's project folder**, not in the first folder of the window.
-- **Event Horizon always uses port 28765.** It no longer moves to another port when 28765 is busy, so agent hooks always find it. If another program uses the port, that window shows a message and does not receive agent events. `docs/manual/troubleshooting.md` explains how to find and close that program.
+- **Event Horizon always uses port 28765.** It no longer moves to another port when 28765 is busy, so agent hooks always find it. If another program uses the port, your windows show a message and do not receive agent events until it is free. `docs/manual/troubleshooting.md` explains how to find and close that program.
 
 ### Removed
 - **The `eventHorizon.port` setting is removed.** A value saved for it is deleted when Event Horizon starts.
 
 ### Fixed
-- **A second window no longer takes over hook files or saves over plans.** Only the window that holds port 28765 writes hook files, plans and plan data. Any other window writes nothing to them.
+- **A second window no longer saves over plans or rewrites hook files on its own.** Only the window that hosts the session saves plans and data. Another window changes hook files only when you connect or remove an agent there.
 - **Plans of other projects could not be loaded.** `eh_load_plan` refused a plan with "Plan path is outside the workspace folders" when the agent's project was open in a different window from the one running the server. It now also accepts files in the agent's own project, including git worktrees.
 - **Plans loaded from `content` replaced each other.** Each one now gets its own ID, based on its title.
 - **Plan notes added in the Knowledge tab were not saved to the plan.** They are now saved to the plan the tab shows.

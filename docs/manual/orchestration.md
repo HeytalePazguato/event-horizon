@@ -71,6 +71,8 @@ Event Horizon tracks **success rate, speed, and cost per agent type per role** o
 The orchestrator spawns workers with the [`eh_spawn_agent`](mcp-tools.md#orchestration) MCP tool. Key things to know:
 
 - Spawned agents run in **visible VS Code terminals** — full transparency. Click any planet to focus its terminal.
+- A worker opens in the window that has its project open and can be stopped from any window. For a terminal in another window, Event Horizon tells you which window that is.
+- A worker ends when its window closes or is reloaded. After 10 seconds its unfinished tasks are free again. See [Workers](windows-and-projects.md#workers).
 - Worker agent type defaults to the orchestrator's own runtime (a Claude Code orchestrator spawns Claude Code workers) unless explicitly overridden.
 - Terminal focus behaviour is controlled by [`eventHorizon.spawnTerminalFocus`](configuration.md#eventhorizonspawnterminalfocus): keep them in the background, focus immediately, or focus only when the worker needs you.
 

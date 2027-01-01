@@ -21,18 +21,18 @@ That's it. You can also run **Event Horizon: Connect Claude Code** directly from
 
 | Item | Location |
 |------|----------|
-| Hook entries that POST events to Event Horizon | `~/.claude/settings.json` (`hooks`) |
+| Hook entries that run Event Horizon's hook scripts | `~/.claude/settings.json` (`hooks`) |
 | OpenTelemetry settings, so Claude Code reports its own cost | `~/.claude/settings.json` (`env`) |
 | A statusLine bridge, only if you already have a statusLine | `~/.claude/settings.json` (`statusLine`) |
 | Hook and bridge scripts, and backups of anything replaced | `~/.event-horizon/` |
-| The ten [bundled skills](../skills.md#the-ten-bundled-skills) | `~/.claude/skills/` |
+| The eleven [bundled skills](../skills.md#the-eleven-bundled-skills) | `~/.claude/skills/` |
 | The MCP server registration | Claude Code's MCP config |
 
-The hook sends event payloads to `http://127.0.0.1:28765/claude`. The wizard writes all of this for you — you don't edit any files by hand.
+The hook scripts send event payloads to `http://127.0.0.1:28765/claude`. When nothing answers, they [store the report](../privacy.md#stored-reports) for later. The wizard writes all of this for you — you don't edit any files by hand.
 
 Hooks are **re-checked and refreshed on every activation**, so once connected you stay current across extension updates.
 
-**On Windows**, Claude Code runs hook commands through Git Bash when it is installed and through PowerShell otherwise. Event Horizon follows the same rule: with Git Bash (and on macOS and Linux) the hooks are short `curl` commands and the file-lock check runs with `sh`; without Git Bash every hook runs a PowerShell script from `~/.event-horizon/`. Bash is never required.
+**On Windows**, Claude Code runs hook commands through Git Bash when it is installed and through PowerShell otherwise. Event Horizon follows the same rule: with Git Bash (and on macOS and Linux) every hook runs an `sh` script, which uses `curl`; without Git Bash every hook runs a PowerShell script. The scripts are in `~/.event-horizon/`. Bash is never required.
 
 ### Measured cost (OpenTelemetry)
 
@@ -93,8 +93,8 @@ If no planet appears, see [Troubleshooting](#troubleshooting).
 
 ??? failure "No planet appears when I start Claude Code"
     - Confirm the Event Horizon panel is open (the extension activates on panel open).
-    - Check the port. Event Horizon always listens on `28765`. If another program uses it, see [Port already in use](../troubleshooting.md#port-already-in-use).
-    - Open `~/.claude/settings.json` and confirm a hook entry pointing at `127.0.0.1:<port>/claude` exists. If not, run **Connect** again.
+    - Hover the Event Horizon status bar item. If it reports a problem, see [Status messages](../troubleshooting.md#status-messages).
+    - Open `~/.claude/settings.json` and confirm a hook entry that runs `eh-hook` from `.event-horizon` exists. If not, run **Connect** again.
     - See the general [Troubleshooting & FAQ](../troubleshooting.md).
 
 ??? failure "Spawned Claude workers exit immediately"

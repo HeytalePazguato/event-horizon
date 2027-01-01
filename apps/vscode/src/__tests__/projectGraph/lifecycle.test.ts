@@ -151,6 +151,20 @@ describe('ProjectGraphLifecycle', () => {
     expect(lifecycle.getStore(ws)).toBeNull();
   });
 
+  it('closeAll skips the last save that the caller refuses, and keeps the file before it', async () => {
+    const [a, b] = [newWorkspace('small'), newWorkspace('large')];
+    for (const ws of [a, b]) {
+      await lifecycle.openForBuild(ws);
+      lifecycle.flush(ws);
+      lifecycle.getStore(ws)!.upsertNode(makeNode('latest'));
+    }
+    const asked: number[] = [];
+    lifecycle.closeAll((file) => asked.push(file.unsavedBytes()) === 1);
+    expect(asked.every((bytes) => bytes > 0)).toBe(true);
+    expect((await lifecycle.attachIfExists(a))!.getNodeById('latest')).toBeTruthy();
+    expect((await lifecycle.attachIfExists(b))!.getNodeById('latest')).toBeFalsy();
+  });
+
   it('opens a graph once for several requests and for every spelling of its folder', async () => {
     const ws = newWorkspace('same');
     await lifecycle.openForBuild(ws);

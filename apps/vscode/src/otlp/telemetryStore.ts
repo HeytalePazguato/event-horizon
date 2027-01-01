@@ -17,7 +17,7 @@
  */
 
 import type { Database } from 'sql.js';
-import { openDatabase, withAttached } from '../persistence.js';
+import { databaseBytes, openDatabase, withAttached } from '../persistence.js';
 import type { OtlpMetricSample, OtlpLogRecord } from './otlpReceiver.js';
 
 export const ROLLUP_BUCKET_MS = 60_000;
@@ -301,6 +301,9 @@ export class TelemetryStore {
     this.dirty = false;
     return data;
   }
+
+  /** Size of the file that `save()` would write. */
+  sizeBytes(): number { return databaseBytes(this.db); }
 
   close(): void {
     this.db.close();

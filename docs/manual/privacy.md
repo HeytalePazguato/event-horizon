@@ -10,7 +10,7 @@ Event Horizon is designed to run entirely on your machine. This page explains ex
 - **No accounts.** There is no sign-up, no login, no license key.
 - **No API keys.** Event Horizon never makes model calls. It does not need — and never asks for — an Anthropic, OpenAI, or any other API key.
 - **No telemetry.** No analytics, no crash reporting, no usage tracking, no phone-home.
-- **Zero agent overhead.** If Event Horizon is closed, your agents run identically. The hooks fail silently when nothing is listening.
+- **Agents go on without it.** If Event Horizon is closed, your agents run as usual. The hooks give up quietly and store the report for later.
 
 ---
 
@@ -18,10 +18,11 @@ Event Horizon is designed to run entirely on your machine. This page explains ex
 
 | Component | What it is | Network exposure |
 |-----------|-----------|------------------|
-| Event server | An HTTP server that receives agent hook payloads | `127.0.0.1:28765` only (loopback) |
+| Event server | An HTTP server that receives agent hook payloads, run by one of your editor windows | `127.0.0.1:28765` only (loopback) |
+| Window link | Keeps your other editor windows up to date. Each window proves itself with a key that only your user account can read | Same port, loopback only |
 | WebSocket endpoint | Optional `/ws` for external tools to subscribe to events | `127.0.0.1:<port>/ws` only, [toggleable](configuration.md#eventhorizonwebsocketenabled) |
-| MCP server | Exposes the [50 coordination tools](mcp-tools.md) to agents | Local, registered with the agent CLI |
-| SQLite database | Persists events, knowledge, achievements, profiles | A local file, never transmitted |
+| MCP server | Exposes the [54 coordination tools](mcp-tools.md) to agents | Local, registered with the agent CLI |
+| SQLite databases | Persist events, knowledge and telemetry | Local files, never transmitted |
 
 The server binds to the loopback interface, so it is not reachable from your local network or the internet — only processes on the same machine can reach it.
 
@@ -29,7 +30,22 @@ The server binds to the loopback interface, so it is not reachable from your loc
 
 ## What gets stored, and where
 
-When [persistence](configuration.md#eventhorizonpersistenceenabled) is enabled (the default), Event Horizon keeps a local SQLite database containing:
+All editors on your computer share one folder, `~/.event-horizon`, readable only by your user (on macOS and Linux):
+
+| In `~/.event-horizon` | Content |
+|------|---------|
+| `generation-<n>/session-state.json` (and `.bak`) | Current state of the session: agents, plans, messages, achievements, the access token and more |
+| `generation-<n>/event-horizon.db` | Events, knowledge, sessions and costs |
+| `generation-<n>/telemetry.sqlite` | Claude Code telemetry |
+| `generation-<n>/unsaved-events.json` | Events not yet in the database when the last window closed |
+| `current.json` | Names the `generation-<n>` folder in use |
+| `window.key` | Key with which your windows recognize each other |
+| `outbox/` | [Stored reports](#stored-reports) |
+| Hook scripts, `eh-curl.conf`, backups | What the hooks need, including the access token |
+
+Earlier versions kept data in each editor. It is added to this folder once, and the old files stay untouched.
+
+When [persistence](configuration.md#eventhorizonpersistenceenabled) is enabled (the default), the database contains:
 
 - **Events** — the agent activity stream (tool calls, prompts, task updates)
 - **Shared knowledge** — entries written by you or your agents
@@ -38,9 +54,13 @@ When [persistence](configuration.md#eventhorizonpersistenceenabled) is enabled (
 
 Events are **auto-pruned** after [`eventHorizon.persistence.retentionDays`](configuration.md#eventhorizonpersistenceretentiondays) days (30 by default), on startup.
 
-The **project knowledge graph** is stored separately, per workspace, in `<workspace>/.eh/graph.db`. It is built only when you run [`/eh:optimize-context`](skills.md#ehoptimize-context) or call `eh_build_graph` — never in the background. Add `.eh/` to your `.gitignore` so you don't commit it.
+The **project knowledge graph** is stored separately, per project, in `<project>/.eh/graph.db`. It is built only when you run [`/eh:optimize-context`](skills.md#ehoptimize-context) or call `eh_build_graph` — never in the background. Add `.eh/` to your `.gitignore` so you don't commit it.
 
-To run without any persistence, set `eventHorizon.persistence.enabled` to `false` — events then live only in memory and are lost on reload.
+To keep no event history, set `eventHorizon.persistence.enabled` to `false`. Events are then not written to a database. The session state is still saved.
+
+### Stored reports
+
+When a hook cannot deliver a report because nothing answers, it stores it in `~/.event-horizon/outbox`. A report can contain prompts and tool input. Event Horizon processes the reports when it is back and deletes them. They are kept for at most 7 days and 50 MB. Files that cannot be read are moved to `outbox/bad` (at most 5 MB). Permission requests are not stored.
 
 ---
 
@@ -60,7 +80,7 @@ The two ways data *could* leave are both things **you** initiate:
 Connecting an agent writes a hook into that agent's configuration (see [Agent Setup](setup/claude-code.md)). The hook is a small piece of config that tells the agent CLI to `POST` event payloads to `127.0.0.1:28765`.
 
 - The hook only ever talks to localhost.
-- If Event Horizon isn't running, the `POST` fails instantly and the agent continues normally — no hang, no error surfaced to you.
+- If Event Horizon isn't running, the hook gives up within seconds, [stores the report](#stored-reports), and the agent continues normally.
 - Removing the extension does not remove the hooks automatically. To fully disconnect, see the **Disconnecting** section in each [agent setup guide](setup/claude-code.md).
 
 ---

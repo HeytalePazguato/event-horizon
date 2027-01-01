@@ -91,6 +91,7 @@ function createWindow(windowId: string) {
     periodicUpdates: () => [{ type: 'traces-update', spans: [], aggregate: {} }],
     graphs: new ProjectGraphLifecycle(),
     projectOfWindow: async () => null,
+    openProjects: async () => [path.resolve('/work/alpha')],
     onProjectsChange: () => {},
   });
   const act = (message: WebviewPayload) => bus.handleAction(windowId, message);
@@ -182,6 +183,30 @@ describe('tabs of several windows', () => {
     await until(() => two.managers.knowledge.read('k').length === 1, 'the replicated entry');
   });
 
+  it('change in all of them when one assigns an entry, and only that one gets the result', async () => {
+    const { host, one, two, all } = await createSession();
+    const project = path.resolve('/work/alpha');
+    host.managers.knowledge.write('note', 'value', 'workspace', 'user', 'user');
+    for (const window of all) await until(() => window.count('knowledge-update') === 1, 'the entry');
+
+    one.act({ type: 'knowledge-assign', key: 'note', target: project, from: 'unassigned' });
+    for (const window of all) {
+      await until(() => window.count('knowledge-update') === 2, 'the assigned entry');
+      expect(window.last('knowledge-update')!.workspace).toMatchObject([{ key: 'note', assignment: 'project', projectRoot: project }]);
+    }
+    await until(() => one.count('knowledge-assign-result') === 1, 'the result');
+    expect(one.last('knowledge-assign-result')).toMatchObject({ key: 'note', target: project, result: 'assigned' });
+
+    two.act({ type: 'knowledge-assign', key: 'note', target: 'all', from: 'unassigned' });
+    await until(() => two.count('knowledge-assign-result') === 1, 'the refusal');
+    expect(two.last('knowledge-assign-result')!.result).toBe('not-found');
+    host.managers.knowledge.write('note', 'other', 'workspace', 'user', 'user');
+    two.act({ type: 'knowledge-assign', key: 'note', target: project, from: 'unassigned' });
+    await until(() => two.count('knowledge-assign-result') === 2, 'the second refusal');
+    expect(two.last('knowledge-assign-result')!.result).toBe('key-exists');
+    expect(all.map((window) => window.count('knowledge-assign-result'))).toEqual([0, 1, 2]);
+  });
+
   it('show the knowledge of the plan chosen in each of them', async () => {
     const { host, one, two } = await createSession();
     const first = host.managers.plans.loadPlan(PLAN, 'inline', 'boss', '/work');
@@ -212,6 +237,8 @@ describe('tabs of several windows', () => {
     expect(late.types()).toEqual(expect.arrayContaining([
       'cost-totals', 'graph-stats-update', 'init-medals', 'knowledge-update', 'orchestrator-update', 'roles-update', 'plans-update',
     ]));
+    await until(() => late.count('knowledge-projects') === 1, 'the open projects');
+    expect(late.last('knowledge-projects')).toMatchObject({ current: null, projects: [path.resolve('/work/alpha')] });
     expect(late.last('init-medals')!.unlockedAchievements).toEqual(['m']);
     expect(late.last('plans-update')!.plans).toHaveLength(1);
     expect(host.count('events-batch')).toBe(1);

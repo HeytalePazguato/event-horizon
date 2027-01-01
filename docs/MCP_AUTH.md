@@ -134,13 +134,12 @@ Use the returned JWT as the `Authorization: Bearer` header on `/mcp`. `client_cr
 
 Internal callers already possess the startup token (it's written into their generated config files at install time) and therefore send it directly as `Authorization: Bearer <startup-token>` without running the OAuth flow. This keeps hook-script complexity minimal — no token refresh, no client registration, just a static bearer header.
 
-- **Claude Code hooks** (`~/.claude/settings.json`) — curl with `-H "Authorization: Bearer $TOKEN"`.
+- **Claude Code hooks**: scripts in `~/.event-horizon`. They give curl the header through `eh-curl.conf`, so the token is not in the process list; the PowerShell scripts contain it.
 - **OpenCode plugin** (`~/.config/opencode/plugins/event-horizon.ts`) — `fetch` with the `Authorization` header set to `"Bearer " + AUTH_TOKEN`.
-- **Copilot hooks** (`~/.event-horizon/copilot-hooks.json`) — curl with `-H "Authorization: Bearer <token>"`.
-- **Cursor hooks** (`~/.cursor/hooks.json`) — curl with `-H "Authorization: Bearer <token>"`.
+- **Copilot and Cursor hooks**: the same scripts.
 - **Spawned agents** — inherit `EH_AUTH_TOKEN` via env var; their own hooks carry the Bearer header.
 
-Each install regenerates these files with the current startup token, so a VS Code reload (which rotates the startup token) invalidates prior configs. The stale-detection in each setup module identifies legacy `?token=` configs or mismatched tokens and triggers regeneration.
+The token stays the same across reloads and takeovers, because it is part of the shared session. The stale-detection in each setup module identifies legacy `?token=` configs or mismatched tokens and triggers regeneration.
 
 ## Migration for existing users
 
@@ -155,9 +154,9 @@ If you skip step 2, hooks from v1.x will return `401 Unauthorized` on every requ
 ## Security model
 
 - **Transport**: server binds to `127.0.0.1` only. Not reachable from the network.
-- **Startup token**: 192-bit random hex, rotated on every extension activation. Stored in globalState so reconnecting agents can stay authenticated across VS Code reloads until the extension truly restarts.
-- **JWT signing**: HS256 with the startup token as the HMAC secret. Tokens are invalidated when the extension restarts (new startup token → old JWTs fail signature check).
-- **JWT lifetimes**: access tokens 1 hour, refresh tokens 30 days. Both are invalidated on extension restart regardless of their nominal expiry.
+- **Startup token**: 192-bit random hex, created once by the first host and kept in the session state in `~/.event-horizon`. Every later host uses it.
+- **JWT signing**: HS256 with the startup token as the HMAC secret.
+- **JWT lifetimes**: access tokens 1 hour, refresh tokens 30 days. They stay valid across reloads and takeovers until they expire.
 - **PKCE**: required on the `authorization_code` flow. S256 and plain are both supported; S256 is the default for every MCP client we've seen.
 - **Auth codes**: one-time, 60-second TTL, held in-memory with a 256-entry cap. Consumed (deleted) on first use; replay returns `invalid_grant`.
 - **DCR is open** (RFC 7591 §1.5 default). The real security boundary is the `127.0.0.1` socket binding — any process capable of reaching the port can already read `~/.claude.json`, spawn commands as the user, and so on. An additional gate on DCR would have added no meaningful defense against a local attacker while breaking legit MCP clients that have no way to obtain the startup token.

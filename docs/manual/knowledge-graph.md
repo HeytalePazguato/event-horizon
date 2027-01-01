@@ -17,8 +17,20 @@ A shared knowledge base where humans and agents contribute context in real time.
 
 | Scope | Lifetime |
 |-------|----------|
-| **Workspace knowledge** | Persists across sessions — it's about the project |
+| **Workspace knowledge** | Persists across sessions. It belongs to one project, or to all projects |
 | **Plan knowledge** | Lives with the plan — archived or deleted alongside it |
+
+### Projects
+
+Workspace knowledge is kept per project:
+
+- An agent receives the entries of its own project and those for **All projects**. What it writes goes to its own project.
+- With the `project` parameter (name or path), `eh_read_shared` reads another project. With `cwd`, an agent that Event Horizon does not know states its project folder.
+- Two projects can use the same key. Each project holds up to 200 entries.
+
+The Knowledge tab shows the project of this window first. Use the filter to see another project or everything, and the **Assign to...** menu to move an entry to another project or to all projects. Moving is refused when the target already has an entry with the same key. Entries imported from instruction files stay with their project.
+
+Older entries whose project is not known are listed under **No project**. No agent receives them until you assign them.
 
 ### Source
 
@@ -32,7 +44,7 @@ Re-scans never overwrite `user`- or `agent`-authored entries.
 
 ### Auto-discovered knowledge
 
-With [`eventHorizon.knowledge.autoDiscover`](configuration.md#eventhorizonknowledgeautodiscover) on (the default), Event Horizon scans your workspace for instruction files and surfaces them in the Knowledge tab:
+With [`eventHorizon.knowledge.autoDiscover`](configuration.md#eventhorizonknowledgeautodiscover) on (the default), Event Horizon scans the folders of all open windows for instruction files and surfaces them in the Knowledge tab:
 
 - `CLAUDE.md`, `AGENTS.md`
 - `.cursorrules`
@@ -64,7 +76,7 @@ Inferred edges carry a **provenance tag** — `EXTRACTED`, `INFERRED`, or `AMBIG
 
 ### Where it lives
 
-The graph is stored **per workspace** at `<workspace>/.eh/graph.db`. The graph file's location *is* the project — if no folder is open, the graph tools tell you to open one rather than guessing.
+Each project has **its own graph** at `<project>/.eh/graph.db`. The graph tools use the project of the calling agent. Pass `cwd` when Event Horizon does not know your project; if no project can be told, the tool returns an error. In a window with several folders, the tab shows the graph of the first one. A running scan ends if the window that hosts the [session](windows-and-projects.md) closes; the previous graph stays, and you can start the scan again.
 
 Add `.eh/` to your `.gitignore`. (Event Horizon's own repo already does — never commit the graph DB.)
 

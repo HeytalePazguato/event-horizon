@@ -14,8 +14,8 @@ const SPAWN = 'workers.spawn';
 const STOP = 'workers.stop';
 const SHOW = 'workers.show';
 
-/** A window that reconnects within this time keeps its workers. */
-const RETURN_MS = 10_000;
+/** A window that reconnects within this time keeps its workers, and its folders count until then. */
+export const RETURN_MS = 10_000;
 /** How long a new host lets agents wait for the reports of the joined windows. */
 const REPORT_MS = 250;
 /** By then an answer has left, after at most two waits for the other windows. */

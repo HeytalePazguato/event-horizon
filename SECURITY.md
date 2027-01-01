@@ -12,7 +12,7 @@ If you discover a security vulnerability in Event Horizon, please report it resp
 
 Event Horizon runs a localhost-only HTTP server (port 28765) to receive agent events. The server:
 - Binds to `127.0.0.1` only — not reachable from the network
-- Requires a per-session auth token on all requests
+- Requires an access token from agents; other editor windows prove themselves with a key in `~/.event-horizon`
 - Validates and constrains all input (body size, depth, string lengths)
 - Rate-limits requests (200/s per IP)
 

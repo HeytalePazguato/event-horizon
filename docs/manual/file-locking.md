@@ -52,6 +52,7 @@ This is the stronger option. Each spawned agent gets **its own git worktree** â€
 
 - Works with **any git host** â€” GitHub, GitLab, Bitbucket, self-hosted.
 - Changes are **auto-merged** on task completion.
+- The worktree of a worker that ended stays on disk. The next worker of the same task uses it again.
 - Agents manage their worktrees with the [`eh_create_worktree`](mcp-tools.md#heartbeat-and-worktrees) and `eh_remove_worktree` MCP tools.
 
 The trade-off is extra branches and worktrees in your repo. If you don't want those, leave it off and use file locking instead.

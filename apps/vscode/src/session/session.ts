@@ -21,7 +21,7 @@ import { openGeneration, SessionStateStore, type Generation } from './stateStore
 import type { WebviewBus } from './webviewBus';
 import { loadOrCreateWindowKey } from './windowKey';
 import { WindowRegistry } from './windowRegistry';
-import { SessionWorkers } from './workers';
+import { RETURN_MS, SessionWorkers } from './workers';
 
 const IMPORT_LEGACY = 'importLegacy';
 const AGENT_EVENT = 'agent-event';
@@ -60,8 +60,8 @@ export interface SharedSessionOptions {
   /** Applies this window's settings to the shared state. */
   applySettings(): void;
   blockedRetryMs?: number;
-  /** How long a window may be away before its workers count as ended. */
-  workerReturnMs?: number;
+  /** How long a window may be away before its workers count as ended and its folders as closed. */
+  windowReturnMs?: number;
 }
 
 const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
@@ -69,7 +69,7 @@ const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
 
 export class SharedSession {
   readonly hub = new StateHub();
-  readonly registry = new WindowRegistry();
+  readonly registry: WindowRegistry;
   readonly coordinator: SessionCoordinator;
   readonly services: HostServices;
   private window: WindowInfo;
@@ -93,7 +93,8 @@ export class SharedSession {
   private unsent: AgentEvent[] = [];
 
   constructor(private readonly options: SharedSessionOptions) {
-    const { managers, bus, commonDir, window } = options;
+    const { managers, bus, commonDir, window, windowReturnMs: returnMs = RETURN_MS } = options;
+    this.registry = new WindowRegistry(returnMs);
     this.window = window;
     this.registry.set(window);
     const isHost = (): boolean => this.coordinator.holdsPort;
@@ -109,7 +110,7 @@ export class SharedSession {
       workers: managers.workers,
       windows: this.registry,
       requests: this,
-      ...(options.workerReturnMs !== undefined && { returnMs: options.workerReturnMs }),
+      returnMs,
     });
 
     this.store = new SessionStateStore(async () => {
@@ -153,6 +154,7 @@ export class SharedSession {
   async stop(): Promise<void> {
     await this.coordinator.stop();
     this.workers.endLead();
+    this.registry.close();
     await this.services.stop();
   }
 
@@ -307,13 +309,24 @@ export class SharedSession {
     this.workers.endLead();
     for (const end of this.endings.splice(0)) end();
     this.options.server.setServing(false);
-    const others = (this.coordinator.hostLink?.windows().length ?? 1) > 1;
-    // Both save before the first await: the editor may not wait for a promise.
-    const stopped = this.services.stop({ quick: others });
-    this.store.flushSync(this.hub.snapshot());
+    // All of this saves before the first await: the editor may not wait for a
+    // promise. The state goes first and again after the last changes, because
+    // the services also write other files.
+    this.saveState();
+    const stopped = this.services.stop();
+    this.saveState();
     this.journal.send();
     this.journal.endLead();
     await Promise.race([stopped, pause(TIDY_UP_MS)]);
+  }
+
+  /** A failure must not keep the services from saving the events. */
+  private saveState(): void {
+    try {
+      this.store.flushSync(this.hub.snapshot());
+    } catch (err) {
+      console.warn('[Event Horizon] Could not save the session state:', err);
+    }
   }
 
   private async waitForToken(signal: AbortSignal): Promise<void> {

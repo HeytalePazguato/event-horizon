@@ -145,7 +145,7 @@ async function createWindow(windowId: string, { editor = windowId, state = {}, o
     legacySource: () => collectLegacySource((key) => state[key], storageDir),
     applySettings: () => {},
     blockedRetryMs: 100,
-    workerReturnMs: 500,
+    windowReturnMs: 500,
   });
   /** IDs of the workers that were started in this window, without any real program. */
   const startedWorkers: string[] = [];
@@ -230,14 +230,20 @@ const agentEvent = (type: AgentEvent['type'], payload: Record<string, unknown> =
 
 const currentDir = (): string => path.join(commonDir, JSON.parse(fs.readFileSync(path.join(commonDir, 'current.json'), 'utf8')).generation);
 
-async function storedEvents(dir = currentDir()): Promise<string[]> {
-  const db = await EventHorizonDB.create(fs.readFileSync(path.join(dir, DATABASE_FILE)));
-  try {
-    return db.queryEvents({ limit: 100_000 }).map((e) => e.id).sort();
-  } finally {
-    db.close();
+/** Call it when all windows are closed: what the next window has, and again the one after it. */
+async function afterRestart<T>(read: (window: Window, db: EventHorizonDB) => T): Promise<T> {
+  const results: T[] = [];
+  for (let round = 0; round < 2; round++) {
+    const window = await (await startHost(`after-${round}`, { editor: 'a' })).opened();
+    results.push(read(window, window.session.services.database!));
+    await window.session.stop();
   }
+  expect(results[1]).toEqual(results[0]);
+  return results[0];
 }
+
+const storedEvents = (): Promise<string[]> =>
+  afterRestart((_window, db) => db.queryEvents({ limit: 100_000 }).map((e) => e.id).sort());
 
 const READ = { hook_event_name: 'PreToolUse', tool_name: 'Read', session_id: 'agent-1' };
 
@@ -462,9 +468,7 @@ describe('a session of several windows', () => {
       else await host.crash();
     }
     expect(await storedEvents()).toEqual(ids.sort());
-    const db = await EventHorizonDB.create(fs.readFileSync(path.join(currentDir(), DATABASE_FILE)));
-    expect(db.getSessions()).toHaveLength(1);
-    db.close();
+    expect(await afterRestart((_window, db) => db.getSessions())).toEqual([expect.objectContaining({ agentId: 'agent-1', cwd: expect.any(String) })]);
   });
 
   it('keeps its events when all windows close at the same time', async () => {
@@ -757,9 +761,48 @@ describe('with a large database', () => {
       }
     })()]);
     console.info(`slowest answer while the database opens: ${Math.round(slowest)} ms`);
-    const from = performance.now();
     await replica.session.stop();
-    console.info(`close without another window: ${Math.round(performance.now() - from)} ms`);
     expect((await storedEvents()).filter((id) => id === event.id)).toHaveLength(1);
+  });
+
+  it('closes the only window fast, and the next one has everything once', async () => {
+    await createLargeDatabase();
+    const cost = { agentId: 'agent-1', sessionId: 'agent-1', source: 'agent-reported' as const };
+    const ids: string[] = [];
+    const times: number[] = [];
+    for (let round = 1; round <= 3; round++) {
+      const host = await (await startHost(`a${round}`, { editor: 'a' })).opened();
+      await until(() => path.basename(currentDir()) === 'generation-2', 'the editor is merged');
+      const event = agentEvent(round === 1 ? 'agent.spawn' : 'tool.call');
+      ids.push(event.id);
+      expect((await post('/events', event, tokenOf(host))).status).toBe(200);
+      host.managers.costs.record({ ...cost, costUsd: round, timestamp: Date.now() });
+      host.managers.knowledge.write(`note-${round}`, 'v', 'workspace', 'One', 'agent-1');
+
+      const file = path.join(currentDir(), DATABASE_FILE);
+      const before = fs.statSync(file);
+      expect(before.size).toBeGreaterThan(LARGE_BYTES * 0.9);
+      const from = performance.now();
+      await host.session.stop();
+      times.push(performance.now() - from);
+      expect(fs.statSync(file).mtimeMs).toBe(before.mtimeMs);
+    }
+    const text = `close of the only window: ${times.map(Math.round).join(', ')} ms`;
+    console.info(text);
+    // One slow round on a busy computer does not count.
+    expect([...times].sort((a, b) => a - b)[1], text).toBeLessThan(1000);
+
+    const saved = await afterRestart(({ managers }, db) => ({
+      events: db.queryEvents({ limit: 100_000 }).map((e) => e.id).filter((id) => !id.startsWith('large-')).sort(),
+      sessions: db.getSessions().length,
+      costs: db.queryCostTotals().map((total) => total.costUsd),
+      shownCosts: managers.costs.grandTotal(),
+      knowledge: db.queryKnowledge().map((row) => row.key).sort(),
+      all: db.getEventCount(),
+    }));
+    expect(saved).toEqual({
+      events: [...ids].sort(), sessions: 1, costs: [3], shownCosts: 3, knowledge: ['note-1', 'note-2', 'note-3'],
+      all: ids.length + Math.ceil(LARGE_BYTES / 50_000),
+    });
   });
 });

@@ -31,6 +31,7 @@ function makeSpawnRegistry() {
       async getAvailableTypes() { return ['claude-code', 'opencode', 'cursor']; },
       getSpawnedAgents() { return new Map(); },
       getSpawnedAgent() { return undefined; },
+      findRecord() { return undefined; },
       trackAgent() { /* no-op */ },
       untrackAgent() { /* no-op */ },
       getTerminal() { return undefined; },

@@ -312,15 +312,15 @@ describe('a blocked port', () => {
     expect(window.coordinator.blockedReason).toBe('old-version');
   });
 
-  it('reports an incompatible version with its editor', async () => {
+  it.each([[2, 'outdated'], [0, 'incompatible-version']])('reports a host that speaks version %i as %s, with its editor', async (protocolVersion, reason) => {
     const server = http.createServer();
     const sockets = new WebSocketServer({ server });
     sockets.on('connection', (ws) => ws.on('message', () => ws.send(JSON.stringify({
-      type: 'reject', reason: 'incompatible-version', protocolVersion: 2, editorName: 'Cursor',
+      type: 'reject', reason: 'incompatible-version', protocolVersion, editorName: 'Cursor',
     }))));
     await occupy(server);
     const window = await new TestWindow('a').start().reaches('blocked');
-    expect(window.coordinator.blockedReason).toBe('incompatible-version');
+    expect(window.coordinator.blockedReason).toBe(reason);
     expect(window.coordinator.hostEditorName).toBe('Cursor');
   });
 

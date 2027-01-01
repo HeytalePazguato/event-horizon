@@ -1,8 +1,8 @@
 # MCP Tools Reference
 
-Event Horizon exposes **50 coordination tools** to your agents through an MCP server that is auto-registered when you [connect an agent](getting-started.md#3-connect-an-agent). Agents call these tools directly; you rarely invoke them by hand — the [bundled skills](skills.md) wrap the common workflows.
+Event Horizon exposes **54 coordination tools** to your agents through an MCP server that is auto-registered when you [connect an agent](getting-started.md#3-connect-an-agent). Agents call these tools directly; you rarely invoke them by hand — the [bundled skills](skills.md) wrap the common workflows.
 
-This page documents all 50, grouped by category. Every tool name is prefixed `eh_`.
+This page documents all 54, grouped by category. Every tool name is prefixed `eh_`.
 
 !!! info "You don't need to memorize these"
     Skills exist precisely so agents (and you) don't have to. Reach for this reference when you're writing a custom skill, debugging an agent's behaviour, or want to understand exactly what a skill is doing under the hood.
@@ -21,6 +21,15 @@ Coordinate file access between agents. See [File Locking](file-locking.md).
 | `eh_wait_for_unlock` | Block until a locked file becomes available |
 | `eh_list_agents` | List all currently connected agents |
 | `eh_file_activity` | Get file activity (who touched what) since a timestamp |
+| `eh_get_cached_read` | Get the content of a file that another agent has already read, if it is in the shared read cache |
+
+---
+
+## Projects and `cwd`
+
+All windows share one session, so tools work within the [project of the calling agent](windows-and-projects.md#projects-and-workspaces). Plan, knowledge and graph tools accept `cwd`, the absolute path of your project folder, for the case that Event Horizon does not know it.
+
+Agents of other workspaces may read a project and send messages, but not change it. A refused call returns an error that says so. See [Access between projects](windows-and-projects.md#access-between-projects).
 
 ---
 
@@ -51,7 +60,7 @@ Pass the plan's markdown file by `file_path`:
 eh_load_plan(agent_id: "...", file_path: "docs/plans/release-plan.md")
 ```
 
-- **Workspace only.** The path is relative to a workspace folder, or absolute inside one. Paths outside the workspace folders are refused, and the file must have a `.md` extension.
+- **Project files only.** A relative path is looked up in the agent's working directory, then its project, then the open folders. The file must be inside an open folder or the agent's own project (git worktrees included) and have a `.md` extension.
 - **Watched.** Event Horizon watches the file and picks up every save. You do not need to call `eh_load_plan` again after editing it.
 - **Re-loading merges.** Loading a path that is already loaded merges by task ID. Claims, assignees, and notes are kept, so reloading never wipes live work.
 - **`content` is a legacy fallback.** It is only used when no file exists. When `file_path` is given, `content` is ignored.
@@ -153,7 +162,7 @@ event-horizon-claude-104733
 event-horizon-claude-143022
 ```
 
-The project half comes from the VS Code workspace folder containing the agent's working directory, so an agent running in `event-horizon/apps/vscode` is still in project `event-horizon`, and one that changes directory doesn't change address.
+The project half comes from the open folder containing the agent's working directory, so an agent running in `event-horizon/apps/vscode` is still in project `event-horizon`, and one that changes directory doesn't change address.
 
 An alias is assigned once and then persisted — it does not expire, does not change, and an agent idling for hours or days keeps it. It survives Event Horizon restarting. What it cannot survive is the *agent* restarting: that is a new session with a new ID, and it gets a new alias.
 
@@ -206,7 +215,7 @@ Read and write the [shared knowledge base](knowledge-graph.md#shared-knowledge).
 | Tool | What it does |
 |------|--------------|
 | `eh_write_shared` | Add a knowledge entry (workspace- or plan-scoped) |
-| `eh_read_shared` | Read knowledge entries |
+| `eh_read_shared` | Read knowledge entries of your project; `project` reads another one |
 | `eh_get_shared_summary` | Get a summary of the shared knowledge base |
 | `eh_delete_shared` | Delete a knowledge entry |
 
@@ -270,7 +279,7 @@ Build and query the [project knowledge graph](knowledge-graph.md). Event Horizon
 
 | Tool | What it does |
 |------|--------------|
-| `eh_build_graph` | Start a workspace graph scan — returns a scan ID immediately (async) |
+| `eh_build_graph` | Start a scan of your project's graph — returns a scan ID immediately (async) |
 | `eh_scan_status` | Poll the progress of a running scan |
 | `eh_query_graph` | Query the graph — search, callers, callees, neighbours, shortest path, explain, recent activity |
 | `eh_curate_context` | Get a task-aware, token-budgeted slice of the graph |

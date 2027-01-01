@@ -17,6 +17,7 @@
  */
 
 import initSqlJs, { type Database } from 'sql.js';
+import { databaseBytes } from '../persistence.js';
 import * as path from 'path';
 import * as fs from 'fs';
 import { GRAPH_SCHEMA_SQL } from './schema.js';
@@ -100,6 +101,11 @@ export class ProjectGraphDB {
     const data = this.db.export();
     this._dirty = false;
     return data;
+  }
+
+  /** Size of the file that `save()` would write. */
+  sizeBytes(): number {
+    return databaseBytes(this.db);
   }
 
   /** Close the underlying sql.js handle. Idempotent. */

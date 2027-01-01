@@ -38,7 +38,7 @@ import { EventHorizonDB } from './persistence';
 import { PlanEditAuthority } from './planEditAuthority';
 import { PlanFileWatcher, type WatchFactory } from './planFileWatcher';
 import { PlanWriteBack } from './planWriteBack';
-import { resolveFormerRoot, resolveProjectRoot, sameRoot } from './projectRoot';
+import { pathKey, resolveFormerRoot, resolveProjectRoot, sameRoot } from './projectRoot';
 import { ProjectEventBridge, syncKnowledge, type GraphSink } from './projectGraph/eventBridge';
 import { ProjectGraphLifecycle } from './projectGraph/lifecycle';
 import { extractMarkdown } from './projectGraph/markdownExtractor';
@@ -48,7 +48,7 @@ import { treeSitterExtractor } from './projectGraph/treeSitterExtractor';
 import { readEntries, type EventJournal, type JournalEntry } from './session/eventJournal';
 import { agentTypeFromId } from './session/legacyState';
 import type { SharedManagers } from './session/slices';
-import { DATABASE_FILE, readIfPresent, TELEMETRY_FILE, UNSAVED_FILE, writeGuardedSync } from './session/stateStore';
+import { DATABASE_FILE, readIfPresent, removeQuietly, TELEMETRY_FILE, UNSAVED_FILE, writeGuardedSync } from './session/stateStore';
 import type { SharedMessage, WebviewBus } from './session/webviewBus';
 import { WindowRegistry } from './session/windowRegistry';
 import { setupClaudeCodeHooks, isClaudeCodeHooksInstalled, registerMcpServer, ensureLockScripts } from './setupHooks';
@@ -114,30 +114,23 @@ export interface HostStartOptions {
   takeover?: boolean;
 }
 
-export interface HostStopOptions {
-  /**
-   * Another window waits to take over. The large database is then not written:
-   * the events that it lacks go to a small file, and the next host adds them.
-   */
-  quick?: boolean;
-}
-
 export interface HostServices extends Required<Pick<EventServerCallbacks, 'onOtlpMetrics' | 'onOtlpLogs' | 'onStatusLine'>> {
   /** Resolves when the databases are open. Events are processed from the call on. */
   start(options: HostStartOptions): Promise<void>;
   /**
-   * Ends all activity, saves and closes the databases. All of that is done
-   * before this returns its promise, which waits for work that cannot be ended.
+   * Ends all activity, saves what the next start needs and closes the databases.
+   * All of that is done before this returns its promise, which waits for work
+   * that cannot be ended. The caller saves the shared state.
    */
-  stop(options?: HostStopOptions): Promise<void>;
+  stop(): Promise<void>;
   /** Saves the databases to another folder from now on. It already holds a copy of them. */
   moveTo(dir: string): void;
   /** The one entry for every event. Never throws; does nothing while stopped. */
   onAgentEvent(event: AgentEvent): void;
   onPlanLoaded(planId: string, sourceFile: string): void;
   onPlanClosed(planId: string): void;
-  /** Ends agents that no longer respond and returns their IDs. */
-  purgeStaleAgents(): string[];
+  /** Ends agents that no longer respond, all or those of `among`, and returns their IDs. */
+  purgeStaleAgents(among?: string[]): string[];
   /** The updates that are otherwise sent at intervals, for a tab that opens. Tabs that are open get what has changed. */
   periodicUpdates(): SharedMessage[];
   /** The graphs of all projects. They open only while the services run with persistence. */
@@ -253,6 +246,12 @@ type TerminateOrigin = Pick<AgentEvent, 'agentName' | 'agentType'> & Partial<Pic
 const SAVE_INTERVAL_MS = 60_000;
 /** Every window holds the unsaved events in memory, so many of them are saved earlier. */
 const MAX_UNSAVED_SIZE = 8 * 1024 * 1024;
+/**
+ * What may be written on close besides the state and the latest events: changed
+ * graphs and telemetry, together. Even a slow disk takes this well under a
+ * second. Of a larger file, only the changes since its last save are lost.
+ */
+const MAX_CLOSING_BYTES = 8 * 1024 * 1024;
 const PRUNE_DELAY_MS = 60_000;
 const TELEMETRY_DRAIN_INTERVAL_MS = 5_000;
 const TELEMETRY_SAVE_INTERVAL_MS = 120_000;
@@ -907,7 +906,9 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
   function storeEvent(event: AgentEvent, session = false): void {
     const run = current;
     if (!run?.storesEvents) return;
-    const entry: JournalEntry = { event, workspace: cwdOf(event), ...(session && { session }) };
+    const entry: JournalEntry = {
+      event, workspace: cwdOf(event), ...(session && { session, costUsd: costs.ledger.totalForSession(event.agentId) }),
+    };
     journal.add(entry);
     // Until the database is open, the journal keeps the event for it.
     if (!run.database) return;
@@ -918,13 +919,20 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
     if (journal.size > MAX_UNSAVED_SIZE) run.databaseFile?.save();
   }
 
-  /** Adds the events that the database does not have. Their IDs tell which ones. */
+  /**
+   * Adds the events that the database does not have. Their IDs tell which ones.
+   * The journal can hold those of an earlier host after newer ones, but the
+   * sessions need them in order.
+   */
   function addMissing(db: EventHorizonDB, entries: JournalEntry[]): void {
     db.flushSync();
     db.atomically(() => {
-      for (const entry of entries) {
-        const isNew = db.insertEvent(entry.event, entry.workspace, deriveEventCategory(entry.event.type));
-        if (isNew && entry.session) storeSession(db, entry);
+      for (const entry of [...entries].sort((a, b) => a.event.timestamp - b.event.timestamp)) {
+        // An event that cannot be stored must not keep the history closed at every start.
+        attempt('add an event of an earlier host', () => {
+          const isNew = db.insertEvent(entry.event, entry.workspace, deriveEventCategory(entry.event.type));
+          if (isNew && entry.session) storeSession(db, entry);
+        });
       }
     });
   }
@@ -934,7 +942,7 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
     if (db) attempt('add events of an earlier host', () => addMissing(db, entries));
   });
 
-  function storeSession(db: EventHorizonDB, { event, workspace }: JournalEntry): void {
+  function storeSession(db: EventHorizonDB, { event, workspace, costUsd = 0 }: JournalEntry): void {
     if (event.type === 'agent.spawn') {
       // An agent can report the start of one session several times.
       if (db.getOpenSession(event.agentId)) return;
@@ -955,7 +963,7 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
         totalTokensIn: session.totalTokensIn + ((event.payload?.inputTokens as number) ?? 0),
         totalTokensOut: session.totalTokensOut + ((event.payload?.outputTokens as number) ?? 0),
         // The ledger already holds the total of the session, so do not add to it.
-        totalCostUsd: Math.max(session.totalCostUsd, costs.ledger.totalForSession(event.agentId)),
+        totalCostUsd: Math.max(session.totalCostUsd, costUsd),
         eventCount: session.eventCount + 1,
       });
     }
@@ -1421,21 +1429,24 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
     }
   }
 
-  function saveUnsavedEvents(run: HostRun): void {
+  function saveUnsavedEvents(run: HostRun): boolean {
     const file = path.join(run.dir, UNSAVED_FILE);
     if (!run.hasReadUnsaved && fs.existsSync(file)) journal.adopt(parseUnsavedEvents(fs.readFileSync(file)));
-    writeGuardedSync(file, JSON.stringify(journal.entries()), isHost);
+    return writeGuardedSync(file, JSON.stringify(journal.entries()), isHost);
   }
 
   function connectDatabase(run: HostRun, db: EventHorizonDB, file: string): void {
     openKnowledge(run, db);
     costs.ledger.attach(db);
-    const handle = { flush: () => db.flushSync(), isDirty: () => db.isDirty(), save: () => db.save() };
+    const handle = {
+      flush: () => db.flushSync(), isDirty: () => db.isDirty(), save: () => db.save(), sizeBytes: () => db.getDbSizeBytes(),
+    };
     const databaseFile = new DatabaseFile(file, handle, isHost, () => {
       const { last } = journal;
       return () => {
         journal.markSaved(last);
-        fs.rm(path.join(run.dir, UNSAVED_FILE), { force: true }, () => {});
+        // At once: a later removal could hit the file that the next close writes.
+        removeQuietly(path.join(run.dir, UNSAVED_FILE));
       };
     });
     run.database = db;
@@ -1476,7 +1487,9 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
         store.close();
         return;
       }
-      const handle = { flush: () => { store.flush(); }, isDirty: () => store.isDirty(), save: () => store.save() };
+      const handle = {
+        flush: () => { store.flush(); }, isDirty: () => store.isDirty(), save: () => store.save(), sizeBytes: () => store.sizeBytes(),
+      };
       const telemetryFile = new DatabaseFile(file, handle, isHost);
       store.prune(setting('telemetry.retentionDays', 7) * DAY_MS);
       run.telemetry = store;
@@ -1491,15 +1504,18 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
   function openKnowledge(run: HostRun, db: EventHorizonDB): void {
     const store = new ClosableKnowledgeStore(db);
     // attachStore reads every row again. Once the shared state has held all
-    // entries, a row that it lacks was deleted after the last save.
+    // entries, a row that it lacks was deleted after the last save, and one of
+    // the same age can only have been assigned since.
     if (memory.facts.has('knowledgeComplete')) {
-      const held = knowledge.serialize();
-      const ids = new Set(held.workspace.map((e) => KnowledgeStore.rowId(e)));
-      for (const [planId, entries] of held.plans) {
-        for (const e of entries) ids.add(KnowledgeStore.rowId(e, planId));
+      const { workspace, plans: ofPlans } = knowledge.serialize();
+      const held = new Map(workspace.map((e) => [KnowledgeStore.rowId(e), e]));
+      for (const [planId, entries] of ofPlans) {
+        for (const e of entries) held.set(KnowledgeStore.rowId(e, planId), e);
       }
       for (const { entry, planId } of store.load({ includeExpired: true })) {
-        if (!ids.has(KnowledgeStore.rowId(entry, planId))) store.delete(entry, planId);
+        const own = held.get(KnowledgeStore.rowId(entry, planId));
+        if (!own) store.delete(entry, planId);
+        else if (own.updatedAt === entry.updatedAt && own.assignment !== entry.assignment) store.upsert(own, planId);
       }
     }
     run.knowledgeStore = store;
@@ -1633,19 +1649,19 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
 
   // ── Stop ──
 
-  function stop({ quick = false }: HostStopOptions = {}): Promise<void> {
+  function stop(): Promise<void> {
     const run = current;
     if (!run) return stopping ?? Promise.resolve();
     current = null;
     run.stopping = true;
-    const done: Promise<void> = close(run, quick).finally(() => {
+    const done: Promise<void> = close(run).finally(() => {
       if (stopping === done) stopping = null;
     });
     stopping = done;
     return done;
   }
 
-  async function close(run: HostRun, quick: boolean): Promise<void> {
+  async function close(run: HostRun): Promise<void> {
     for (const end of run.cleanups) attempt('end a service', end);
     lifecycle.dispose();
     run.watchdog.stop();
@@ -1656,10 +1672,18 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
 
     // No await before the last save: the editor may end the process without
     // waiting for a promise, and nothing may be written once the port is free.
-    closeDatabases(run, quick);
+    closeDatabase(run);
     knowledge.setEventBridge(undefined);
     server.setGraphBridge(undefined);
-    graphs.closeAll();
+    let left = MAX_CLOSING_BYTES;
+    const isSmall = (file: DatabaseFile): boolean => {
+      const bytes = file.unsavedBytes();
+      if (bytes > left) return false;
+      left -= bytes;
+      return true;
+    };
+    graphs.closeAll(isSmall);
+    closeTelemetry(run, isSmall);
 
     await run.opening.catch(() => { /* reported by start */ });
 
@@ -1667,20 +1691,28 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
     while (pending.size > 0) await Promise.all(pending);
   }
 
-  /** Nothing may use a database after this: each store that holds one lets go of it, so the next start can attach another. */
-  function closeDatabases(run: HostRun, quick: boolean): void {
-    const { database, databaseFile, telemetry, telemetryFile } = run;
-    if (database) {
-      attempt('save the database', () => databaseFile?.close(!(quick && journal.isComplete)));
-      disconnectDatabase(run);
-      attempt('close the database', () => database.close());
-    }
-    // Saving the database empties the journal.
-    if (run.storesEvents && journal.entries().length > 0) attempt('save the latest events', () => saveUnsavedEvents(run));
-    if (telemetry) {
-      attempt('save the telemetry', () => telemetryFile?.close(true));
-      attempt('close the telemetry', () => telemetry.close());
-    }
+  /**
+   * Nothing may use the database after this: each store that holds it lets go of it, so the next start can attach another.
+   *
+   * The database itself is not written, because that can take longer than the
+   * editor or the next host waits. The events that it lacks go to a small file,
+   * and the next start adds them. The shared state has the costs and the knowledge.
+   */
+  function closeDatabase(run: HostRun): void {
+    const { database, databaseFile } = run;
+    let isSaved = !run.storesEvents || journal.entries().length === 0;
+    if (!isSaved) attempt('save the latest events', () => { isSaved = saveUnsavedEvents(run); });
+    if (!database) return;
+    attempt('save the database', () => databaseFile?.close(!isSaved || !journal.isComplete));
+    disconnectDatabase(run);
+    attempt('close the database', () => database.close());
+  }
+
+  function closeTelemetry(run: HostRun, maySave: (file: DatabaseFile) => boolean): void {
+    const { telemetry, telemetryFile } = run;
+    if (!telemetry) return;
+    attempt('save the telemetry', () => telemetryFile?.close(maySave(telemetryFile)));
+    attempt('close the telemetry', () => telemetry.close());
     run.telemetry = null;
   }
 
@@ -1703,7 +1735,7 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
     onStatusLine,
     onPlanLoaded,
     onPlanClosed,
-    purgeStaleAgents: () => (current ? lifecycle.purgeStale({ includeStale: true }) : []),
+    purgeStaleAgents: (among) => (current ? lifecycle.purgeStale({ includeStale: true, among }) : []),
     periodicUpdates,
     graphs,
     projectOfWindow,

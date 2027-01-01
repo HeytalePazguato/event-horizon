@@ -39,6 +39,8 @@ let port: number;
 let accessToken: string;
 let startupToken: string;
 let planId: string;
+/** Windows that afterRestart has opened. */
+let restarts = 0;
 
 const tempFolder = (prefix: string): string => fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
 const removeFolder = (dir: string): void => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
@@ -416,6 +418,30 @@ async function measureTakeover(host: Window, end: End): Promise<number> {
   return (answeredAt - from) / 1000;
 }
 
+/**
+ * Reloads the only window several times: it closes, and another process starts
+ * the session at once. Programs take the time of a start of their own; this is
+ * the time in which no agent is served because of the session.
+ */
+async function measureReloads(host: Window, count: number): Promise<{ last: Window; closing: number[]; total: number[] }> {
+  const closing: number[] = [];
+  const total: number[] = [];
+  for (let round = 1; round <= count; round++) {
+    const next = openWindow(`reload-${round}`);
+    await next.ask('status');
+    await until(async () => (await host.ask('status')).databaseOpen, 'the database is open');
+    await simulatedHook(0);
+    const from = now();
+    await host.close();
+    closing.push((now() - from) / 1000);
+    await next.ask('start');
+    await claimUntilAnswered(newTask(), 'agent-1');
+    total.push((now() - from) / 1000);
+    host = next;
+  }
+  return { last: host, closing, total };
+}
+
 /** One slow round on a busy computer does not count. */
 function expectFast(what: string, times: number[]): void {
   console.info(`${what}: ${times.map(Math.round).join(', ')} ms`);
@@ -487,16 +513,20 @@ const currentDir = (): string =>
 const mergedEditors = (): number =>
   (JSON.parse(fs.readFileSync(path.join(currentDir(), 'merged-sources.json'), 'utf8')) as string[]).length;
 
-async function storedEvents(since = 0) {
-  const db = await EventHorizonDB.create(fs.readFileSync(path.join(currentDir(), DATABASE_FILE)));
-  try {
-    return db.queryEvents({ limit: 100_000, since });
-  } finally {
-    db.close();
+/** Call it when all windows are closed: what the next window has in its database, and again the one after it. */
+async function afterRestart<K extends 'storedTools' | 'storedEvents'>(command: K, params?: WindowCommands[K]['params']): Promise<string[]> {
+  const results: string[][] = [];
+  for (let round = 0; round < 2; round++) {
+    const [window] = await startWindows([`after-${++restarts}`]);
+    await until(async () => (await window.ask('status')).databaseOpen, 'the database is open');
+    results.push((await window.ask(command, params)).sort());
+    await window.close();
   }
+  expect(results[1]).toEqual(results[0]);
+  return results[0];
 }
 
-/** Afterwards the database file has everything. Windows that close together leave the latest events in a file of their own. */
+/** Each window has then been host with an open database. */
 async function closeOneByOne(open: Window[]): Promise<void> {
   for (let rest = open; rest.length > 0;) {
     const host = await joined(rest);
@@ -507,9 +537,8 @@ async function closeOneByOne(open: Window[]): Promise<void> {
 }
 
 /** Call it when all windows are closed. */
-async function expectStoredReports(since?: number): Promise<void> {
-  const stored = (await storedEvents(since)).filter((event) => event.type === 'tool.call').map((event) => String(event.payload.toolName));
-  expect(stored.sort()).toEqual([...tools].sort());
+async function expectStoredReports(since = 0): Promise<void> {
+  expect(await afterRestart('storedTools', since)).toEqual([...tools].sort());
 }
 
 const SIX = ['a', 'b', 'c', 'd', 'e', 'f'];
@@ -558,6 +587,21 @@ describe('six windows', () => {
     expect(owners.size).toBe(10);
     expect(hostTimes()).toHaveLength(6);
     expectFast(`takeover after a ${end}`, times);
+  });
+});
+
+describe('a reload of the only window', () => {
+  it('serves agents again within a second, with everything from before', async () => {
+    const [host] = await startWindows(['a']);
+    await logIn();
+    await loadPlan();
+    const { last, closing, total } = await measureReloads(host, 5);
+    expectFast('close of the only window', closing);
+    expectFast('reload of the only window', total);
+    expectClaims(await last.ask('state'));
+    expect(await countToolCalls(last)).toBe(tools.length);
+    await last.close();
+    await expectStoredReports();
   });
 });
 
@@ -697,7 +741,7 @@ describe('two editors with old data', () => {
     expect(planNames(await sameState(first))).toEqual(['Plan of one', 'Plan of two']);
     expect(Object.values(editors).map((editor) => editor.savedState!.eventServerToken)).toContain(startupToken);
     await closeOneByOne(first);
-    const ids = async () => (await storedEvents()).map((stored) => stored.id).sort();
+    const ids = () => afterRestart('storedEvents');
     expect(await ids()).toEqual(['old-both', 'old-one', 'old-two']);
 
     const generation = currentDir();
@@ -749,7 +793,10 @@ describe('with a large database', () => {
       open = open.filter((window) => window !== host);
     }
     for (const end of ENDS) expectFast(`takeover with a large database after a ${end}`, times[end]);
-    await closeOneByOne(open);
+    const { last, closing, total } = await measureReloads(open[0], 3);
+    expectFast('close of the only window with a large database', closing);
+    expectFast('reload of the only window with a large database', total);
+    await last.close();
     await expectStoredReports(startedAt);
   });
 });

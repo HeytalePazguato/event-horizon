@@ -6,6 +6,7 @@ export interface SavedDatabase {
   flush(): void;
   isDirty(): boolean;
   save(): Uint8Array;
+  sizeBytes(): number;
 }
 
 /** The file of one sql.js database, which every save writes as a whole. */
@@ -59,6 +60,12 @@ export class DatabaseFile {
     if (!writeGuardedSync(this.file, this.db.save(), this.isHost)) return;
     this.failed = false;
     saved();
+  }
+
+  /** What a save would write now; 0 when everything is saved. */
+  unsavedBytes(): number {
+    this.db.flush();
+    return this.needsSave() || this.running ? this.db.sizeBytes() : 0;
   }
 
   /** With `save`, the last save. */

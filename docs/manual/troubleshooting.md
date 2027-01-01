@@ -13,24 +13,53 @@ Work through these in order:
 1. **Is the panel open?** The extension activates when you open the Event Horizon panel. Open it (++ctrl+shift+e++ ++h++) and start the agent again.
 2. **Is the agent connected?** Open the [connection wizard](getting-started.md#3-connect-an-agent) (Command Center → Connect) and re-install for your agent type.
 3. **Is the agent running inside your workspace?** Agents are matched to the universe by their working directory.
-4. **Is port 28765 free?** Another program or VS Code window may hold it. See [Port already in use](#port-already-in-use).
+4. **What does the status bar say?** Hover the Event Horizon item. If it reports a problem, see [Status messages](#status-messages).
 5. **Check the hook exists.** See the per-agent setup guide for where the hook lives ([Claude Code](setup/claude-code.md), [OpenCode](setup/opencode.md), [Copilot](setup/copilot.md), [Cursor](setup/cursor.md)).
+
+### Status messages
+
+The tooltip of the Event Horizon status bar item shows the state of the [shared session](windows-and-projects.md). Problems are also shown once as a notification. Event Horizon keeps trying on its own, every few seconds.
+
+| Message | Meaning | What to do |
+|---------|---------|------------|
+| `Connecting to the shared session.` | The window is starting. | Wait a moment. |
+| `Reconnecting to the shared session.` | The host window has gone and another one is taking over. | Wait a moment. |
+| `Shared with N other windows. This window hosts the session.` | Normal. | Nothing. |
+| `Shared with N other windows. Another window hosts the session.` | Normal. | Nothing. |
+| `Event Horizon: a window with an older version uses port 28765. Reload all windows.` | A window still runs a version before 3.5. | Run **Developer: Reload Window** in every editor window. |
+| `Event Horizon: this window runs an older version than the others. Update Event Horizon here and reload this window.` | This editor has an older version installed than the host. | Update the extension in this editor, then choose **Reload Window**. |
+| `Event Horizon: <editor> runs an older version. Update Event Horizon there and reload its windows.` | Another editor, which hosts the session, is older. | Update the extension in that editor and reload its windows. |
+| `Event Horizon: the host window in <editor> does not answer. Reload it or close it.` | The host window hangs. Nothing can take over while it holds the port. | Reload or close that window. If it does not react, end its process (see below). |
+| `Event Horizon: the window in <editor> on port 28765 does not answer. This window does not receive agent events.` (or `window or program`) | Whatever has the port does not answer. | Reload or close that window, or end the program (see below). |
+| `Event Horizon: port 28765 is used by another window or program. This window does not receive agent events.` | Another program has the port. | Close that program (see below). |
+| `Event Horizon: could not connect to the shared session on port 28765.` followed by a reason | The window cannot join or start the session. | Follow the reason. Then run **Developer: Reload Window**. |
+
+Two reasons that can follow the last message:
+
+- `Damaged window key: <file>. Delete the file and reload all windows.` Do what it says.
+- `The shared data could not be opened.` Check that your user can read and write `~/.event-horizon`.
+
+A separate message, `the saved history could not be read and is not updated`, names a database file that is damaged. Event Horizon leaves that file as it is. Move it away to start a new history.
 
 ### Port already in use
 
-Event Horizon always uses port `28765`. It does not pick another port, so agent hooks always find it. If another program uses `28765`, the VS Code window shows this message:
-
-> Event Horizon: port 28765 is used by another window or program. This window does not receive agent events.
-
-The program can be another VS Code window that has Event Horizon open, or any other program on your machine. Find it and close it:
+Event Horizon always uses port `28765`. It does not pick another port, so agent hooks always find it. Your editor windows share that port; only **another program** can take it away.
 
 1. Find the process ID (PID) that uses the port.
-    - **Windows:** open a terminal and run `netstat -ano | findstr 28765`. The last number on the line is the PID. Open **Task Manager**, go to the **Details** tab, find that PID in the list, and choose **End task**. Close the program yourself if it is one you want to keep running.
+    - **Windows:** open a terminal and run `netstat -ano | findstr 28765`. The number at the end of the `LISTENING` line is the PID. Open **Task Manager**, go to the **Details** tab and find that PID.
     - **macOS and Linux:** run `lsof -i :28765`. The `PID` column holds the process ID, and `COMMAND` shows the program name.
-2. Close that program, or stop the process. Check its name first, so you do not stop the wrong one.
-3. Reload the VS Code window (**Developer: Reload Window**). Event Horizon tries the port again when the window starts.
+2. Check the name first, so you do not stop the wrong program. Then close it, or end the process.
+3. Wait a few seconds. One of your windows takes the port by itself.
 
 You do not need to reconnect your agents. Their hooks already point at `28765`.
+
+### A call failed once when I closed a window
+
+That can happen at the moment another window takes over. Run the call again. See [What to expect at a switch](windows-and-projects.md#what-to-expect-at-a-switch).
+
+### Agents in WSL, a container or over SSH are missing
+
+Those systems have a session of their own. Open the Event Horizon panel in the window that is connected to that system.
 
 ### My agent connected, then went gray
 
@@ -42,6 +71,18 @@ A gray status dot means **lost** — no heartbeat for over five minutes. Usually
 ---
 
 ## Agent spawning problems
+
+### A worker disappeared after I reloaded a window
+
+Workers end with the window that holds their terminal, also on a reload. Their unfinished tasks become free after 10 seconds, and the worktree stays on disk.
+
+### An agent says it may not change a project
+
+Agents of other workspaces may only read a project and send messages. Open both folders in one window, or let the plan's orchestrator give the agent a task. See [Access between projects](windows-and-projects.md#access-between-projects).
+
+### Knowledge entries show `No project`
+
+These are older entries whose project is not known. No agent receives them until you assign them in the [Knowledge tab](knowledge-graph.md#shared-knowledge).
 
 ### Spawned workers exit immediately
 
@@ -72,7 +113,7 @@ Lightning arcs only draw when two agents touch the **same file**. If you expect 
 
 ### Ships never appear between agents
 
-Ships mean two agents are [cooperating](the-universe.md#ships-data-transfers-between-agents) — they must share a working directory. If two agents are in the same project but no ships fly, confirm both report a real `cwd` (not the filesystem root). OpenCode occasionally reports `/`; Event Horizon corrects this by injecting the workspace folder, but the agent still needs to be running inside the workspace.
+Ships mean two agents are [cooperating](the-universe.md#ships-data-transfers-between-agents): they work in the same workspace, which is the same project or two folders open in one window. If no ships fly, confirm both report a real `cwd` (not the filesystem root). OpenCode occasionally reports `/`. Event Horizon uses the open folder instead only when a single folder is open in all windows.
 
 ---
 
@@ -88,14 +129,18 @@ The graph is **never built automatically**. Run [`/eh:optimize-context`](skills.
 
 ### "Open a folder in VS Code" message
 
-The project graph is stored per workspace at `<workspace>/.eh/graph.db`. With no folder open, there's nowhere to put it — open your project folder first.
+Each project has its own graph at `<project>/.eh/graph.db`. Event Horizon needs to know which project is meant: open the folder, or pass `cwd` in the tool call.
+
+### The graph shows files of another folder
+
+An older graph was shared by several folders. Build it again with `/eh:optimize-context`.
 
 ---
 
 ## FAQ
 
 ??? question "Does Event Horizon slow my agents down?"
-    No. The hooks fire-and-forget a POST to localhost. If Event Horizon is closed, the POST fails instantly and the agent continues — zero overhead, no hang.
+    Hardly. The hooks send a short request to localhost and give up within seconds. If Event Horizon is closed, the agent continues, and the report is stored for later. See [Stored reports](privacy.md#stored-reports).
 
 ??? question "Does it need an API key or account?"
     No. Event Horizon never makes model calls and has no accounts. See [Privacy & Data](privacy.md).
@@ -110,7 +155,7 @@ The project graph is stored per workspace at `<workspace>/.eh/graph.db`. With no
     Yes — it's a first-class workflow. A Claude Code orchestrator can spawn OpenCode workers, agents of different types exchange [ships](the-universe.md#ships-data-transfers-between-agents) and [messages](mcp-tools.md#messaging), and they all share one plan and knowledge base.
 
 ??? question "Where is my data stored?"
-    Events, knowledge, achievements, and profiles go in a local SQLite database in the extension's storage path. The project graph goes in `<workspace>/.eh/graph.db`. Nothing is transmitted. See [Privacy & Data](privacy.md#what-gets-stored-and-where).
+    Events, knowledge, plans, achievements and profiles go in `~/.event-horizon`, shared by all editors. Each project graph goes in `<project>/.eh/graph.db`. Nothing is transmitted. See [Privacy & Data](privacy.md#what-gets-stored-and-where).
 
 ??? question "How do I fully remove it?"
     Uninstall the extension, then remove the hooks from each connected agent (the per-agent [setup guides](setup/claude-code.md#disconnecting) cover this) and optionally delete the `.eh/` folder from your workspaces.
