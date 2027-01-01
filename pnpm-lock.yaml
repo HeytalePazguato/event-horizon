@@ -76,8 +76,8 @@ importers:
         specifier: ^1.17.0
         version: 1.17.0
       tree-sitter-c-sharp:
-        specifier: ^0.23.0
-        version: 0.23.5
+        specifier: ^0.25.2
+        version: 0.25.2
       tree-sitter-javascript:
         specifier: ^0.25.0
         version: 0.25.0
@@ -1940,8 +1940,8 @@ packages:
     resolution: {integrity: sha512-wXR/dYpcqKmfWpEdZjiKJOwCNFndD0DMnrW/cYjVGttEkBfVgcLFHoNrlj47mjOVic9yyNu65alsgF4NQyTa2g==}
     engines: {node: '>=12.0.0'}
 
-  tree-sitter-c-sharp@0.23.5:
-    resolution: {integrity: sha512-xJGOeXPMmld0nES5+080N/06yY6LQi+KWGWV4LfZaZe6srJPtUtfhIbRSN7EZN6IaauzW28v6W4QHFwmeUW6HQ==}
+  tree-sitter-c-sharp@0.25.2:
+    resolution: {integrity: sha512-LewK66FbbEeu55x9v8MHOwTf0UWZh/NrRMWemxMfjZ7np7itAcokPf+jey7KbConoAySS/BWkiSgX+ja+fOQQQ==}
     peerDependencies:
       tree-sitter: ^0.25.0
     peerDependenciesMeta:
@@ -3818,7 +3818,7 @@ snapshots:
       fdir: 6.5.0(picomatch@4.0.7)
       picomatch: 4.0.7
 
-  tree-sitter-c-sharp@0.23.5:
+  tree-sitter-c-sharp@0.25.2:
     dependencies:
       node-addon-api: 8.7.0
       node-gyp-build: 4.8.4
