@@ -32,6 +32,8 @@ interface StatsEntry extends ModelStats {
 
 interface SerializedState {
   stats: Array<{ key: StatsKey; entry: StatsEntry }>;
+  tiers?: string[];
+  successThreshold?: number;
 }
 
 // ── Default config ─────────────────────────────────────────────────────────
@@ -54,6 +56,7 @@ const UNTESTED_SUCCESS_RATE = 1;
 export class ModelTierManager {
   private config: ModelTierConfig;
   private stats = new Map<string, StatsEntry>();
+  private listeners: Array<() => void> = [];
 
   constructor(config?: Partial<ModelTierConfig>) {
     this.config = {
@@ -183,6 +186,7 @@ export class ModelTierManager {
     }
     entry.totalCostUsd += costUsd;
     entry.avgCostUsd = entry.totalCostUsd / entry.attempts;
+    this.emitChange();
   }
 
   /** Get stats organized as model → role → ModelStats. */
@@ -219,24 +223,47 @@ export class ModelTierManager {
 
   /** Update the tier list (e.g. from plan metadata <!-- tiers: sonnet, opus -->). */
   setTiers(tiers: string[]): void {
-    this.config.tiers = tiers;
+    const current = this.config.tiers;
+    if (tiers.length === current.length && tiers.every((t, i) => t === current[i])) return;
+    this.config.tiers = [...tiers];
+    this.emitChange();
   }
 
   /** Serialize state for persistence. */
   serialize(): SerializedState {
     const stats: SerializedState['stats'] = [];
     for (const [k, entry] of this.stats) {
-      const [model, role, complexity] = k.split(':');
-      stats.push({ key: { model, role, complexity }, entry });
+      // A colon inside a model or role name must not drop a part of the key.
+      const first = k.indexOf(':');
+      const last = k.lastIndexOf(':');
+      const key = { model: k.slice(0, first), role: k.slice(first + 1, last), complexity: k.slice(last + 1) };
+      stats.push({ key, entry: { ...entry } });
     }
-    return { stats };
+    return { stats, tiers: [...this.config.tiers], successThreshold: this.config.successThreshold };
   }
 
   /** Restore from persisted state. */
-  restore(state: SerializedState): void {
+  /** Replace all state. Does not fire onChange. */
+  restore(state: Partial<SerializedState> | null | undefined): void {
     this.stats.clear();
-    for (const { key: k, entry } of state.stats) {
-      this.stats.set(this.key(k.model, k.role, k.complexity), entry);
+    for (const { key: k, entry } of state?.stats ?? []) {
+      this.stats.set(this.key(k.model, k.role, k.complexity), {
+        ...entry,
+        // JSON turns NaN and Infinity into null.
+        totalCostUsd: entry.totalCostUsd || 0,
+        avgCostUsd: entry.avgCostUsd || 0,
+      });
     }
+    // Older data has neither setting; keep the configured values then.
+    if (state?.tiers) this.config.tiers = [...state.tiers];
+    this.config.successThreshold = state?.successThreshold ?? this.config.successThreshold;
+  }
+
+  onChange(listener: () => void): void {
+    this.listeners.push(listener);
+  }
+
+  private emitChange(): void {
+    for (const fn of this.listeners) fn();
   }
 }

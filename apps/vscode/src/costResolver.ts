@@ -8,6 +8,8 @@
  * per-message cost via the session backfill). It is measured, not estimated.
  */
 
+import { copyJson, TrackedMap, type MapPatch } from './changeLog.js';
+
 export type CostSource = 'otel' | 'statusline' | 'agent-reported' | 'transcript-estimated';
 
 /** Highest precedence first. */
@@ -24,22 +26,54 @@ export interface ResolvedCost {
   estimated: boolean;
 }
 
-interface CostEntry {
+export interface LiveCost {
   costUsd: number;
   meta?: CostMeta;
 }
 
+/** Per agent, the latest sample of each source. */
+export type CostResolverState = Array<[string, Array<[CostSource, LiveCost]>]>;
+
+export type CostResolverPatch = MapPatch<Array<[CostSource, LiveCost]>>;
+
 export class CostResolver {
-  private readonly entries = new Map<string, Map<CostSource, CostEntry>>();
+  /** A change replaces the agent's inner map, so that the outer one sees it. */
+  private readonly entries = new TrackedMap<Map<CostSource, LiveCost>>();
 
   submit(agentId: string, source: CostSource, costUsd: number, meta?: CostMeta): void {
     if (!Number.isFinite(costUsd) || costUsd < 0) return;
-    let perSource = this.entries.get(agentId);
-    if (!perSource) {
-      perSource = new Map();
-      this.entries.set(agentId, perSource);
-    }
-    perSource.set(source, { costUsd, meta });
+    const perSource = this.entries.get(agentId);
+    const next = { costUsd, meta };
+    if (JSON.stringify(perSource?.get(source)) === JSON.stringify(next)) return;
+    this.entries.set(agentId, new Map(perSource).set(source, next));
+  }
+
+  /** The latest sample one source reported for an agent. */
+  get(agentId: string, source: CostSource): LiveCost | undefined {
+    return this.entries.get(agentId)?.get(source);
+  }
+
+  serialize(): CostResolverState {
+    return copyJson([...this.entries].map(([agentId, perSource]): CostResolverState[number] => [agentId, [...perSource]]));
+  }
+
+  /** Replace all figures and leave nothing for drainPatch. */
+  restore(data: CostResolverState | null | undefined): void {
+    this.entries.load(copyJson(data ?? []).map(([agentId, perSource]) => [agentId, new Map(perSource)]));
+  }
+
+  drainPatch(): CostResolverPatch | null {
+    if (!this.entries.hasChanges()) return null;
+    const { remove, set } = this.entries.drain();
+    return copyJson({
+      remove,
+      set: set.map(([agentId, perSource]): CostResolverPatch['set'][number] => [agentId, [...perSource]]),
+    });
+  }
+
+  applyPatch(data: CostResolverPatch): void {
+    const { remove, set } = copyJson(data);
+    this.entries.applyPatch({ remove, set: set.map(([agentId, perSource]) => [agentId, new Map(perSource)]) });
   }
 
   resolve(agentId: string): ResolvedCost | null {

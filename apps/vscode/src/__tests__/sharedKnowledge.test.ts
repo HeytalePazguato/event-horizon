@@ -95,3 +95,29 @@ describe('SharedKnowledgeStore.getAllEntries', () => {
     expect(plan).toEqual([]);
   });
 });
+
+describe('SharedKnowledgeStore.serialize', () => {
+  it('round-trips the workspace and every plan without sharing entries', () => {
+    const source = new SharedKnowledgeStore();
+    source.write('w', '1', 'workspace', 'One', 'a1');
+    source.write('p', '2', 'plan', 'One', 'a1', 'plan-1', 5, 'L0', 'agent');
+    source.write('q', '3', 'plan', 'One', 'a1');
+    expect(source.getPlanIds()).toEqual(['plan-1', '_default']);
+
+    const target = new SharedKnowledgeStore();
+    target.write('old', 'x', 'plan', 'One', 'a1', 'plan-9');
+    let changes = 0;
+    target.onChange(() => { changes++; });
+    const data = source.serialize();
+    target.restore(data);
+    data.workspace[0].value = 'changed';
+    expect(target.serialize()).toEqual(source.serialize());
+    expect(target.readAll('plan-1')).toEqual(source.readAll('plan-1'));
+    source.serializePlan('plan-1')[0].value = 'changed';
+    expect(source.readAll('plan-1')[1].value).toBe('2');
+
+    target.restore(undefined);
+    expect(target.serialize()).toEqual({ workspace: [], plans: [] });
+    expect(changes).toBe(0);
+  });
+});

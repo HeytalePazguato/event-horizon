@@ -21,6 +21,15 @@ export interface RoleAssignment {
   agentId: string | null;
 }
 
+type RoleFields = Omit<RoleDefinition, 'id' | 'builtIn'>;
+
+export interface RoleManagerState {
+  customRoles: RoleDefinition[];
+  assignments: RoleAssignment[];
+  /** Only the fields that differ from the built-in role, so the others still follow new versions. */
+  builtInEdits?: Array<{ id: string } & Partial<RoleFields>>;
+}
+
 // ── Built-in roles ─────────────────────────────────────────────────────────
 
 const BUILT_IN_ROLES: RoleDefinition[] = [
@@ -141,6 +150,31 @@ You become orchestrator automatically when you load a plan with eh_load_plan.`,
   },
 ];
 
+function copyRole(role: RoleDefinition): RoleDefinition {
+  return { ...role, skills: [...(role.skills ?? [])] };
+}
+
+function edited(role: RoleDefinition, updates: Partial<RoleFields>): RoleDefinition {
+  return copyRole({
+    ...role,
+    name: updates.name ?? role.name,
+    description: updates.description ?? role.description,
+    skills: updates.skills ?? role.skills,
+    instructions: updates.instructions ?? role.instructions,
+  });
+}
+
+function editsOf(role: RoleDefinition): Partial<RoleFields> {
+  const original = BUILT_IN_ROLES.find((r) => r.id === role.id);
+  const edits: Partial<RoleFields> = {};
+  if (!original) return edits;
+  if (role.name !== original.name) edits.name = role.name;
+  if (role.description !== original.description) edits.description = role.description;
+  if (role.instructions !== original.instructions) edits.instructions = role.instructions;
+  if (JSON.stringify(role.skills) !== JSON.stringify(original.skills)) edits.skills = [...role.skills];
+  return edits;
+}
+
 // ── RoleManager ────────────────────────────────────────────────────────────
 
 export class RoleManager {
@@ -149,9 +183,12 @@ export class RoleManager {
   private listeners: Array<() => void> = [];
 
   constructor() {
-    for (const role of BUILT_IN_ROLES) {
-      this.roles.set(role.id, role);
-    }
+    this.reset();
+  }
+
+  private reset(): void {
+    this.roles = new Map(BUILT_IN_ROLES.map((r) => [r.id, copyRole(r)]));
+    this.assignments.clear();
   }
 
   getRole(roleId: string): RoleDefinition | null {
@@ -167,20 +204,14 @@ export class RoleManager {
     if (existing?.builtIn) {
       throw new Error(`Cannot overwrite built-in role "${role.id}"`);
     }
-    this.roles.set(role.id, { ...role, builtIn: false });
+    this.roles.set(role.id, copyRole({ ...role, builtIn: false }));
     this.notifyListeners();
   }
 
   editRole(roleId: string, updates: Partial<Omit<RoleDefinition, 'id' | 'builtIn'>>): void {
     const existing = this.roles.get(roleId);
     if (!existing) throw new Error(`Role "${roleId}" does not exist`);
-    this.roles.set(roleId, {
-      ...existing,
-      name: updates.name ?? existing.name,
-      description: updates.description ?? existing.description,
-      skills: updates.skills ?? existing.skills,
-      instructions: updates.instructions ?? existing.instructions,
-    });
+    this.roles.set(roleId, edited(existing, updates));
     this.notifyListeners();
   }
 
@@ -244,20 +275,31 @@ export class RoleManager {
     this.listeners.push(fn);
   }
 
-  serialize(): { customRoles: RoleDefinition[]; assignments: RoleAssignment[] } {
-    const customRoles = [...this.roles.values()].filter((r) => !r.builtIn);
-    const assignments = [...this.assignments.values()];
-    return { customRoles, assignments };
+  serialize(): RoleManagerState {
+    const all = [...this.roles.values()];
+    return {
+      customRoles: all.filter((r) => !r.builtIn).map(copyRole),
+      assignments: [...this.assignments.values()].map((a) => ({ ...a })),
+      builtInEdits: all
+        .filter((r) => r.builtIn)
+        .map((r) => ({ id: r.id, ...editsOf(r) }))
+        .filter((edit) => Object.keys(edit).length > 1),
+    };
   }
 
-  restore(data: { customRoles: RoleDefinition[]; assignments: RoleAssignment[] }): void {
-    for (const role of data.customRoles) {
-      this.roles.set(role.id, { ...role, builtIn: false });
+  /** Replace all state on top of the original built-in roles. Does not fire onChange. */
+  restore(data: Partial<RoleManagerState> | null | undefined): void {
+    this.reset();
+    for (const { id, ...updates } of data?.builtInEdits ?? []) {
+      const role = this.roles.get(id);
+      if (role) this.roles.set(id, edited(role, updates));
     }
-    for (const assignment of data.assignments) {
-      if (this.roles.has(assignment.roleId)) {
-        this.assignments.set(assignment.roleId, assignment);
-      }
+    for (const role of data?.customRoles ?? []) {
+      this.roles.set(role.id, copyRole({ ...role, builtIn: false }));
+    }
+    for (const a of data?.assignments ?? []) {
+      if (!this.roles.has(a.roleId)) continue;
+      this.assignments.set(a.roleId, { ...a, agentType: a.agentType ?? null, agentId: a.agentId ?? null });
     }
   }
 

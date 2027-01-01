@@ -845,16 +845,70 @@ export interface FileActivityEntry {
 export class FileActivityTracker {
   private entries: FileActivityEntry[] = [];
   private readonly maxEntries: number;
+  /** Entries at the end of the list that no patch has carried yet. */
+  private undrained = 0;
+  /** Entries that left the list after a patch or a restore carried them. */
+  private dropped = 0;
+  private changeListeners: Array<() => void> = [];
 
   constructor(maxEntries = 500) {
     this.maxEntries = maxEntries;
   }
 
   record(entry: FileActivityEntry): void {
-    this.entries.push(entry);
-    if (this.entries.length > this.maxEntries) {
-      this.entries = this.entries.slice(-this.maxEntries);
+    this.entries.push({ ...entry });
+    this.undrained++;
+    const excess = this.entries.length - this.maxEntries;
+    if (excess > 0) {
+      const drained = Math.min(excess, this.entries.length - this.undrained);
+      this.dropped += drained;
+      this.undrained -= excess - drained;
+      this.entries = this.entries.slice(excess);
     }
+    this.notifyChange();
+  }
+
+  /** Register a callback fired after every change to the entries. */
+  onChange(listener: () => void): void {
+    this.changeListeners.push(listener);
+  }
+
+  private notifyChange(): void {
+    for (const fn of this.changeListeners) {
+      try { fn(); } catch { /* ignore listener errors */ }
+    }
+  }
+
+  /** All entries as JSON-safe data, oldest first. */
+  serialize(): { entries: FileActivityEntry[] } {
+    return { entries: this.entries.map((e) => ({ ...e })) };
+  }
+
+  /** Replace all entries. Does not fire onChange and leaves nothing for drainPatch. */
+  restore(data: { entries?: FileActivityEntry[] } | null | undefined): void {
+    this.entries = (data?.entries ?? []).map((e) => ({ ...e }));
+    this.undrained = 0;
+    this.dropped = 0;
+  }
+
+  /** What changed since the last call or restore, or null: entries gone from the front, and new ones. */
+  drainPatch(): { dropped: number; added: FileActivityEntry[] } | null {
+    if (this.undrained === 0 && this.dropped === 0) return null;
+    const added = this.entries.slice(this.entries.length - this.undrained).map((e) => ({ ...e }));
+    const patch = { dropped: this.dropped, added };
+    this.undrained = 0;
+    this.dropped = 0;
+    return patch;
+  }
+
+  /** Apply a patch from another window. Does not fire onChange and is not drained again. */
+  applyPatch(patch: { dropped: number; added: FileActivityEntry[] }): void {
+    const ownFrom = this.entries.length - this.undrained;
+    this.entries = [
+      ...this.entries.slice(Math.min(patch.dropped, ownFrom), ownFrom),
+      ...patch.added.map((e) => ({ ...e })),
+      ...this.entries.slice(ownFrom),
+    ];
   }
 
   query(filePath?: string, limit = 20): FileActivityEntry[] {
@@ -1786,8 +1840,7 @@ export class McpServer {
         }
         if (!task.verifyCommand) {
           // No verify command — mark as passed by default
-          task.verificationStatus = 'passed';
-          plan.lastUpdatedAt = Date.now();
+          planBoardManager.setVerification(plan.id, taskId, 'passed');
           return { verified: true, exitCode: 0, output: 'No verify command defined — auto-passed.', verificationStatus: 'passed' };
         }
 
@@ -1808,30 +1861,25 @@ export class McpServer {
 
           const mtm = this.deps.modelTierManager;
           if (result.exitCode === 0) {
-            task.verificationStatus = 'passed';
-            plan.lastUpdatedAt = Date.now();
+            planBoardManager.setVerification(plan.id, taskId, 'passed');
             if (mtm && task.modelTier && task.role && task.complexity) {
               mtm.recordAttempt(task.modelTier, task.role, task.complexity, true, 0);
             }
             return { verified: true, exitCode: 0, output: result.output, verificationStatus: 'passed' };
           } else {
-            task.verificationStatus = 'failed';
             const agentId = args.agent_id as string;
-            task.notes.push({
+            planBoardManager.setVerification(plan.id, taskId, 'failed', {
               agentId,
               agentName: agentId,
               text: `Verification failed (exit ${result.exitCode}): ${result.output.slice(0, 500)}`,
-              ts: Date.now(),
             });
-            plan.lastUpdatedAt = Date.now();
             if (mtm && task.modelTier && task.role && task.complexity) {
               mtm.recordAttempt(task.modelTier, task.role, task.complexity, false, 0);
             }
             return { verified: false, exitCode: result.exitCode, output: result.output, verificationStatus: 'failed' };
           }
         } catch (err) {
-          task.verificationStatus = 'failed';
-          plan.lastUpdatedAt = Date.now();
+          planBoardManager.setVerification(plan.id, taskId, 'failed');
           return { verified: false, exitCode: -1, output: `Execution error: ${String(err)}`.slice(0, 2000), verificationStatus: 'failed' };
         }
       }
@@ -1843,24 +1891,15 @@ export class McpServer {
         const planId = planIdArg(args);
         const plan = await this.planFor(args.agent_id as string, planId);
         if (!plan) return { retried: false, ...this.noPlan(planId) };
-        const result = planBoardManager.retryTask(taskId, plan.id);
+        let escalatedModel: string | null = null;
+        const result = planBoardManager.retryTask(taskId, plan.id, (modelTier) => {
+          escalatedModel = this.deps.modelTierManager?.getNextTier(modelTier) ?? null;
+          return escalatedModel;
+        });
         if (!result.success) {
           return { retried: false, error: result.error };
         }
-
-        // Escalate model tier if ModelTierManager is available
         const task = result.task!;
-        let escalatedModel: string | null = null;
-        const mtm = this.deps.modelTierManager;
-        if (mtm && task.modelTier) {
-          const nextTier = mtm.getNextTier(task.modelTier);
-          if (nextTier) {
-            task.modelTier = nextTier;
-            escalatedModel = nextTier;
-          }
-        }
-        // Reset verification status for the retried task
-        task.verificationStatus = null;
 
         return {
           retried: true,

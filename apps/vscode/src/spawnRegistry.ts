@@ -54,7 +54,8 @@ export type SpawnExitReason = 'process-exit' | 'terminal-closed';
 export interface SpawnedAgentInfo {
   type: string;
   terminalName: string;
-  terminal: vscode.Terminal;
+  /** Missing, like `process`, when the worker runs in another window. */
+  terminal?: vscode.Terminal;
   role: string;
   taskId: string;
   spawnedAt: number;
@@ -63,6 +64,22 @@ export interface SpawnedAgentInfo {
   pid?: number;
   /** True when spawned in interactive REPL mode — excluded from the silence watchdog. */
   interactive?: boolean;
+}
+
+/** The part of a spawn record that other windows can use. */
+type SharedSpawnInfo = Omit<SpawnedAgentInfo, 'terminal' | 'process'>;
+
+export interface SpawnRegistryState {
+  agents: Array<[string, SharedSpawnInfo]>;
+  /** Session UUID → spawn ID. */
+  sessionToSpawn: Array<[string, string]>;
+}
+
+function withoutHandles(info: SpawnedAgentInfo): SharedSpawnInfo {
+  const shared = { ...info };
+  delete shared.terminal;
+  delete shared.process;
+  return shared;
 }
 
 // ── Cross-platform command resolution ───────────────────────────────────────
@@ -445,6 +462,35 @@ export class SpawnRegistry {
     }
   }
 
+  /**
+   * All workers and session links as JSON-safe data. Backends and the default
+   * isolation are left out: every window sets them from its own settings.
+   */
+  serialize(): SpawnRegistryState {
+    return {
+      agents: [...this.spawnedAgents].map(([agentId, info]) => [agentId, withoutHandles(info)]),
+      sessionToSpawn: [...this.sessionToSpawn],
+    };
+  }
+
+  /**
+   * Replace all workers and session links. Does not fire onChange. A worker
+   * that runs in this window keeps its terminal and process, which the data
+   * cannot carry; otherwise it could no longer be stopped.
+   */
+  restore(data: Partial<SpawnRegistryState> | null | undefined): void {
+    const before = this.spawnedAgents;
+    this.spawnedAgents = new Map((data?.agents ?? []).map(([agentId, info]) => {
+      const own = before.get(agentId);
+      return [agentId, {
+        ...withoutHandles(info),
+        ...(own?.terminal ? { terminal: own.terminal } : {}),
+        ...(own?.process ? { process: own.process } : {}),
+      }];
+    }));
+    this.sessionToSpawn = new Map(data?.sessionToSpawn ?? []);
+  }
+
   /** Map of agentId → role for every currently spawned agent. */
   getAgentRoleMap(): Record<string, string> {
     const result: Record<string, string> = {};
@@ -528,6 +574,7 @@ export class SpawnRegistry {
     if (Date.now() - best.spawnedAt > 5 * 60 * 1000) return null;
 
     this.sessionToSpawn.set(sessionId, best.spawnId);
+    this.notifyChange();
     return best.spawnId;
   }
 
@@ -587,6 +634,10 @@ export class SpawnRegistry {
     // Reassign agentId to the resolved spawn id for downstream code.
     agentId = resolvedId;
 
+    if (!info.terminal && !info.process) {
+      return { stopped: false, message: `Agent ${agentId} runs in another VS Code window and cannot be stopped from this one. Close its terminal "${info.terminalName}" there.` };
+    }
+
     // Kill the real child process if we have one — terminal.dispose() alone
     // does NOT terminate the underlying CLI in non-pty mode, so `claude -p`
     // kept running and burned tokens.
@@ -601,14 +652,15 @@ export class SpawnRegistry {
     if (backend) {
       try { await backend.stop(agentId); } catch { /* ignore */ }
     }
-    try { info.terminal.dispose(); } catch { /* ignore */ }
+    try { info.terminal?.dispose(); } catch { /* ignore */ }
 
-    this.spawnedAgents.delete(agentId);
+    // False when the exit handler already removed the record and notified.
+    let changed = this.spawnedAgents.delete(agentId);
     // Clean up any session mappings pointing at this spawn.
     for (const [sessionId, spawnId] of this.sessionToSpawn) {
-      if (spawnId === agentId) this.sessionToSpawn.delete(sessionId);
+      if (spawnId === agentId) changed = this.sessionToSpawn.delete(sessionId) || changed;
     }
-    this.notifyChange();
+    if (changed) this.notifyChange();
     const msg = processKilled
       ? `Agent ${agentId} stopped`
       : `Agent ${agentId} stopped (process may still be running — check tasklist/ps)`;
@@ -683,7 +735,12 @@ export class SpawnRegistry {
   }
 
   trackAgent(agentId: string, info: SpawnedAgentInfo): void {
-    this.spawnedAgents.set(agentId, info);
+    const before = this.spawnedAgents.get(agentId);
+    this.spawnedAgents.set(agentId, { ...info });
+    if (before
+      && before.terminal === info.terminal
+      && before.process === info.process
+      && JSON.stringify(withoutHandles(before)) === JSON.stringify(withoutHandles(info))) return;
     this.notifyChange();
   }
 
@@ -705,7 +762,7 @@ export class SpawnRegistry {
   findTerminalForAgent(agentId: string): vscode.Terminal | undefined {
     // Check spawned agents first
     const spawned = this.spawnedAgents.get(agentId);
-    if (spawned) return spawned.terminal;
+    if (spawned?.terminal) return spawned.terminal;
     // Scan open terminals for name match
     for (const terminal of vscode.window.terminals) {
       if (terminal.name.includes(agentId)) {

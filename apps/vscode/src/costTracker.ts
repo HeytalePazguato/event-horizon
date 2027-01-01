@@ -10,8 +10,14 @@
  */
 
 import type { AgentEvent } from '@event-horizon/core';
-import { CostResolver, COST_SOURCE_PRECEDENCE, type CostSource } from './costResolver.js';
-import { CostLedger, type CostEntry } from './costLedger.js';
+import {
+  CostResolver,
+  COST_SOURCE_PRECEDENCE,
+  type CostResolverPatch,
+  type CostResolverState,
+  type CostSource,
+} from './costResolver.js';
+import { CostLedger, type CostEntry, type CostLedgerPatch, type CostLedgerState } from './costLedger.js';
 
 export interface CostUpdate {
   agentId: string;
@@ -27,16 +33,75 @@ export interface CostUpdate {
 /** A cost sample as producers report it: cumulative for its (agent, session, source). */
 export type CostSample = CostEntry & { unpriced?: boolean };
 
+export interface CostTrackerState {
+  live: CostResolverState;
+  ledgerRows: CostLedgerState['rows'];
+  agentTotals: CostLedgerState['agentTotals'];
+  sessionTotals: CostLedgerState['sessionTotals'];
+}
+
+export interface CostTrackerPatch {
+  live: CostResolverPatch | null;
+  ledger: CostLedgerPatch | null;
+}
+
 export class CostTracker {
   readonly resolver = new CostResolver();
+  private changeListeners: Array<() => void> = [];
 
-  constructor(readonly ledger: CostLedger = new CostLedger(null)) {}
+  constructor(readonly ledger: CostLedger = new CostLedger(null)) {
+    ledger.onBulkChange(() => this.notifyChange());
+  }
+
+  /**
+   * Register a callback fired after every change made through the tracker, and
+   * after `ledger.attach()` or `ledger.prune()` changed the rows.
+   */
+  onChange(listener: () => void): void {
+    this.changeListeners.push(listener);
+  }
+
+  private notifyChange(): void {
+    for (const fn of this.changeListeners) {
+      try { fn(); } catch { /* ignore listener errors */ }
+    }
+  }
+
+  /** Live figures and the whole ledger as JSON-safe data. */
+  serialize(): CostTrackerState {
+    const { rows, agentTotals, sessionTotals } = this.ledger.serialize();
+    return { live: this.resolver.serialize(), ledgerRows: rows, agentTotals, sessionTotals };
+  }
+
+  /**
+   * Replace all figures. Does not fire onChange and does not write to the
+   * database; `ledger.attach()` writes restored rows when it opens later.
+   */
+  restore(data: Partial<CostTrackerState> | null | undefined): void {
+    this.resolver.restore(data?.live);
+    this.ledger.restore({ rows: data?.ledgerRows, agentTotals: data?.agentTotals, sessionTotals: data?.sessionTotals });
+  }
+
+  /** What changed since the last call or restore, or null. */
+  drainPatch(): CostTrackerPatch | null {
+    const live = this.resolver.drainPatch();
+    const ledger = this.ledger.drainPatch();
+    return live || ledger ? { live, ledger } : null;
+  }
+
+  /** Apply a patch from another window. Does not fire onChange and is not drained again. */
+  applyPatch(patch: CostTrackerPatch): void {
+    if (patch.live) this.resolver.applyPatch(patch.live);
+    if (patch.ledger) this.ledger.applyPatch(patch.ledger);
+  }
 
   record(entry: CostSample): CostUpdate | null {
     if (!Number.isFinite(entry.costUsd) || entry.costUsd < 0) return null;
     const before = this.ledger.totalForAgent(entry.agentId);
+    const stored = this.storedSample(entry);
     this.resolver.submit(entry.agentId, entry.source, entry.costUsd, { model: entry.model, unpriced: entry.unpriced });
     this.ledger.record(entry);
+    if (this.storedSample(entry) !== stored) this.notifyChange();
     const resolved = this.resolver.resolve(entry.agentId);
     if (!resolved) return null;
     const totalUsd = this.ledger.totalForAgent(entry.agentId);
@@ -45,7 +110,14 @@ export class CostTracker {
 
   /** Called when an agent is evicted: the live figure goes, the ledger keeps the spend. */
   evict(agentId: string): void {
+    const known = this.resolver.resolve(agentId) !== null;
     this.resolver.clear(agentId);
+    if (known) this.notifyChange();
+  }
+
+  /** What resolver and ledger hold for a sample's agent, session and source, in comparable form. */
+  private storedSample({ agentId, sessionId, source }: CostSample): string {
+    return JSON.stringify([this.resolver.get(agentId, source), this.ledger.row(agentId, sessionId, source)]);
   }
 
   /** Grand total across every agent the ledger knows, live or evicted. */

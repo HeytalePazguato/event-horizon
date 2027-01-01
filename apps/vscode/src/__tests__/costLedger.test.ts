@@ -3,9 +3,10 @@
  * durability across terminate/reload, prune, and db-null mode.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { EventHorizonDB } from '../persistence.js';
 import { CostLedger, type CostEntry } from '../costLedger.js';
+import { CostTracker } from '../costTracker.js';
 
 function entry(overrides?: Partial<CostEntry>): CostEntry {
   return {
@@ -138,5 +139,73 @@ describe('CostLedger', () => {
     expect(mem.totalForAgent('a1')).toBeCloseTo(1.5);
     expect(mem.prune(5_000)).toBe(2); // statusline + otel rows
     expect(mem.allTotals().size).toBe(0);
+  });
+});
+
+describe('CostLedger detach and attach', () => {
+  it('keeps the rows without writing, and writes them into the next database', async () => {
+    const first = await EventHorizonDB.create();
+    const second = await EventHorizonDB.create();
+    try {
+      const tracker = new CostTracker();
+      let changes = 0;
+      tracker.onChange(() => { changes++; });
+      tracker.ledger.attach(first);
+      expect(changes).toBe(0); // nothing to load
+      tracker.record(entry({ agentId: 'a1', costUsd: 1, timestamp: 100 }));
+
+      tracker.ledger.detach();
+      tracker.record(entry({ agentId: 'a2', sessionId: 's2', costUsd: 2, timestamp: 100 }));
+      expect(tracker.grandTotal()).toBe(3);
+      expect(first.queryCostByAgent('a2')).toEqual([]);
+
+      new CostLedger(second).record(entry({ agentId: 'a1', costUsd: 5, timestamp: 200 }));
+      new CostLedger(second).record(entry({ agentId: 'a3', sessionId: 's3', costUsd: 4, timestamp: 50 }));
+      tracker.drainPatch();
+      changes = 0;
+      tracker.ledger.attach(second);
+      expect(changes).toBe(1);
+      expect(tracker.grandTotal()).toBe(11);
+      expect(tracker.ledger.totalForSession('s3')).toBe(4);
+      expect(new CostLedger(second).allTotals()).toEqual(tracker.ledger.allTotals());
+      // Only what the database added or replaced goes to the other windows.
+      expect(tracker.drainPatch()!.ledger!.rows.set.map(([id]) => id).sort())
+        .toEqual(['a1|s1|statusline', 'a3|s3|statusline']);
+    } finally {
+      first.close();
+      second.close();
+    }
+  });
+
+  it('has nothing pending after loading a database on construction', async () => {
+    const db = await EventHorizonDB.create();
+    try {
+      new CostLedger(db).record(entry());
+      expect(new CostLedger(db).drainPatch()).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('restores and applies 10,000 rows without recomputing totals', () => {
+    const source = new CostTracker();
+    const rows = Array.from({ length: 10_000 }, (_, i) =>
+      [`a${i % 50}|s${i}|otel`, entry({ agentId: `a${i % 50}`, sessionId: `s${i}`, source: 'otel' })] as [string, CostEntry]);
+    const recompute = vi.spyOn(CostLedger.prototype as unknown as { recomputeAll(): void }, 'recomputeAll');
+    try {
+      source.restore({ ledgerRows: rows, agentTotals: [['a0', 200]] });
+      const replica = new CostTracker();
+      replica.restore(source.serialize());
+      source.ledger.applyPatch({
+        rows: { remove: [], set: [rows[0]] },
+        agentTotals: { remove: [], set: [['a0', 201]] },
+        sessionTotals: { remove: [], set: [] },
+      });
+      expect(source.ledger.totalForAgent('a0')).toBe(201);
+      expect(replica.ledger.totalForAgent('a0')).toBe(200);
+      expect(recompute).not.toHaveBeenCalled();
+    } finally {
+      recompute.mockRestore();
+    }
   });
 });

@@ -35,9 +35,23 @@ export interface KnowledgeEntry {
   source?: KnowledgeSource;
 }
 
+export interface SharedKnowledgeState {
+  workspace: KnowledgeEntry[];
+  /** Plan ID → entries. */
+  plans: Array<[string, KnowledgeEntry[]]>;
+}
+
 const MAX_WORKSPACE_ENTRIES = 200;
 const MAX_PLAN_ENTRIES = 300;
 const SUMMARY_TRUNCATE = 200;
+
+function copyEntries(entries: Iterable<KnowledgeEntry>): KnowledgeEntry[] {
+  return Array.from(entries, (e) => ({ ...e }));
+}
+
+function entryMap(entries: KnowledgeEntry[] | null | undefined): Map<string, KnowledgeEntry> {
+  return new Map(copyEntries(entries ?? []).map((e) => [e.key, e]));
+}
 
 export class SharedKnowledgeStore {
   private workspace = new Map<string, KnowledgeEntry>();
@@ -327,11 +341,34 @@ export class SharedKnowledgeStore {
     this.notifyChange();
   }
 
+  /** IDs of all plans that have a bucket of entries, `_default` included. */
+  getPlanIds(): string[] {
+    return [...this.planEntries.keys()];
+  }
+
+  /** All entries of the workspace and of every plan as JSON-safe data. */
+  serialize(): SharedKnowledgeState {
+    return {
+      workspace: this.serializeWorkspace(),
+      plans: this.getPlanIds().map((planId) => [planId, this.serializePlan(planId)]),
+    };
+  }
+
+  /**
+   * Replace all entries. Does not fire onChange and does not write to SQLite,
+   * because a window that only follows another one writes no files; `attachStore`
+   * writes restored entries when a database opens later.
+   */
+  restore(data: Partial<SharedKnowledgeState> | null | undefined): void {
+    this.workspace = entryMap(data?.workspace);
+    this.planEntries = new Map((data?.plans ?? []).map(([planId, entries]) => [planId, entryMap(entries)]));
+  }
+
   /**
    * Serialize for persistence (workspace only — plan entries live with the plan).
    */
   serializeWorkspace(): KnowledgeEntry[] {
-    return Array.from(this.workspace.values());
+    return copyEntries(this.workspace.values());
   }
 
   /**
@@ -339,28 +376,21 @@ export class SharedKnowledgeStore {
    */
   serializePlan(planId: string): KnowledgeEntry[] {
     const planMap = this.planEntries.get(planId);
-    return planMap ? Array.from(planMap.values()) : [];
+    return planMap ? copyEntries(planMap.values()) : [];
   }
 
   /**
    * Restore workspace entries from persistence.
    */
   restoreWorkspace(entries: KnowledgeEntry[]): void {
-    this.workspace.clear();
-    for (const entry of entries) {
-      this.workspace.set(entry.key, entry);
-    }
+    this.workspace = entryMap(entries);
   }
 
   /**
    * Restore plan entries from persistence.
    */
   restorePlan(planId: string, entries: KnowledgeEntry[]): void {
-    const map = new Map<string, KnowledgeEntry>();
-    for (const entry of entries) {
-      map.set(entry.key, entry);
-    }
-    this.planEntries.set(planId, map);
+    this.planEntries.set(planId, entryMap(entries));
   }
 
   /** Get all entries (for broadcasting to webview). */

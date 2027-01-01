@@ -4,6 +4,7 @@
  */
 
 import type { AgentEvent, Recommendation } from '@event-horizon/core';
+import { copyJson, FifoLog, TrackedMap, type LogPatch, type MapPatch } from './changeLog.js';
 import type { FileReadCache } from './fileReadCache.js';
 
 // ── Types ──────────────────────────────────────────────────────────────────
@@ -102,70 +103,181 @@ interface ContextLayerTracking {
   totalInputSeen: number;          // latest cumulative input token count
 }
 
+type StoredFileRead = { readers: string[]; count: number };
+
+const storeFileRead = ([file, { readers, count }]: [string, FileReadRecord]): [string, StoredFileRead] =>
+  [file, { readers: [...readers], count }];
+
+const loadFileRead = ([file, { readers, count }]: [string, StoredFileRead]): [string, FileReadRecord] =>
+  [file, { readers: new Set(readers), count }];
+
+export interface TokenAnalyzerState {
+  agentTokens: Array<[string, AgentTokens]>;
+  compactions: Array<[string, CompactionRecord]>;
+  fileReads: Array<[string, StoredFileRead]>;
+  taskCosts: TaskCostRecord[];
+  contextTracking: Array<[string, ContextLayerTracking]>;
+  contextWindowSize: number;
+  measured: Array<[string, MeasuredCacheStats]>;
+}
+
+export interface TokenAnalyzerPatch {
+  agentTokens: MapPatch<AgentTokens>;
+  compactions: MapPatch<CompactionRecord>;
+  fileReads: MapPatch<StoredFileRead>;
+  taskCosts: LogPatch<TaskCostRecord>;
+  contextTracking: MapPatch<ContextLayerTracking>;
+  contextWindowSize: number;
+  measured: MapPatch<MeasuredCacheStats>;
+}
+
 // ── Analyzer ───────────────────────────────────────────────────────────────
 
 export class TokenAnalyzer {
-  private agentTokens = new Map<string, AgentTokens>();
-  private compactions = new Map<string, CompactionRecord>();
-  private fileReads = new Map<string, FileReadRecord>();
-  private taskCosts: TaskCostRecord[] = [];
-  private contextTracking = new Map<string, ContextLayerTracking>();
+  private agentTokens = new TrackedMap<AgentTokens>();
+  private compactions = new TrackedMap<CompactionRecord>();
+  private fileReads = new TrackedMap<FileReadRecord>();
+  private taskCosts = new FifoLog<TaskCostRecord>(Number.MAX_SAFE_INTEGER);
+  private contextTracking = new TrackedMap<ContextLayerTracking>();
   private contextWindowSize = DEFAULT_CONTEXT_WINDOW;
+  private drainedContextWindowSize = DEFAULT_CONTEXT_WINDOW;
   private fileReadCache?: FileReadCache;
-  private measured = new Map<string, MeasuredCacheStats>();
+  private measured = new TrackedMap<MeasuredCacheStats>();
+  /** Set by every write while an event is processed, so that onChange fires once per event. */
+  private changed = false;
+  private changeListeners: Array<() => void> = [];
+
+  /** Register a callback fired after every change to the collected figures. */
+  onChange(listener: () => void): void {
+    this.changeListeners.push(listener);
+  }
+
+  private notifyChange(): void {
+    for (const fn of this.changeListeners) {
+      try { fn(); } catch { /* ignore listener errors */ }
+    }
+  }
+
+  /** Everything collected so far as JSON-safe data. The file-read cache is not part of it. */
+  serialize(): TokenAnalyzerState {
+    return copyJson({
+      agentTokens: [...this.agentTokens],
+      compactions: [...this.compactions],
+      fileReads: [...this.fileReads].map(storeFileRead),
+      taskCosts: [...this.taskCosts.items],
+      contextTracking: [...this.contextTracking],
+      contextWindowSize: this.contextWindowSize,
+      measured: [...this.measured],
+    });
+  }
+
+  /** Replace everything collected so far. Does not fire onChange and leaves nothing for drainPatch. */
+  restore(data: Partial<TokenAnalyzerState> | null | undefined): void {
+    const state = copyJson(data ?? {});
+    this.agentTokens.load(state.agentTokens ?? []);
+    this.compactions.load(state.compactions ?? []);
+    this.fileReads.load((state.fileReads ?? []).map(loadFileRead));
+    this.taskCosts.load(state.taskCosts ?? []);
+    this.contextTracking.load(state.contextTracking ?? []);
+    this.contextWindowSize = state.contextWindowSize ?? DEFAULT_CONTEXT_WINDOW;
+    this.drainedContextWindowSize = this.contextWindowSize;
+    this.measured.load(state.measured ?? []);
+  }
+
+  /** What changed since the last call or restore, or null. */
+  drainPatch(): TokenAnalyzerPatch | null {
+    const tracked = [this.agentTokens, this.compactions, this.fileReads, this.taskCosts, this.contextTracking, this.measured];
+    if (!tracked.some((t) => t.hasChanges()) && this.contextWindowSize === this.drainedContextWindowSize) return null;
+    this.drainedContextWindowSize = this.contextWindowSize;
+    const fileReads = this.fileReads.drain();
+    return copyJson({
+      agentTokens: this.agentTokens.drain(),
+      compactions: this.compactions.drain(),
+      fileReads: { remove: fileReads.remove, set: fileReads.set.map(storeFileRead) },
+      taskCosts: this.taskCosts.drain(),
+      contextTracking: this.contextTracking.drain(),
+      contextWindowSize: this.contextWindowSize,
+      measured: this.measured.drain(),
+    });
+  }
+
+  /** Apply a patch from another window. Does not fire onChange and is not drained again. */
+  applyPatch(data: TokenAnalyzerPatch): void {
+    const patch = copyJson(data);
+    this.agentTokens.applyPatch(patch.agentTokens);
+    this.compactions.applyPatch(patch.compactions);
+    this.fileReads.applyPatch({ remove: patch.fileReads.remove, set: patch.fileReads.set.map(loadFileRead) });
+    this.taskCosts.applyPatch(patch.taskCosts);
+    this.contextTracking.applyPatch(patch.contextTracking);
+    if (this.contextWindowSize === this.drainedContextWindowSize) this.drainedContextWindowSize = patch.contextWindowSize;
+    this.contextWindowSize = patch.contextWindowSize;
+    this.measured.applyPatch(patch.measured);
+  }
 
   /** Attach a shared file-read cache so duplicate-read waste reflects real token sizes. */
   setFileReadCache(cache: FileReadCache): void {
     this.fileReadCache = cache;
   }
 
-  /** Process an incoming agent event. */
   /** Record cache/context figures Claude Code measured for an agent (latest wins). */
   recordMeasuredCache(agentId: string, stats: MeasuredCacheStats): void {
-    this.measured.set(agentId, { ...this.measured.get(agentId), ...stats });
+    const before = this.measured.get(agentId);
+    const after = { ...before, ...stats };
+    if (stats.missCauses) after.missCauses = { ...stats.missCauses };
+    if (before && JSON.stringify(before) === JSON.stringify(after)) return;
+    this.measured.set(agentId, after);
+    this.notifyChange();
   }
 
+  /** Process an incoming agent event. */
   onEvent(event: AgentEvent): void {
+    this.changed = false;
+    this.processEvent(event);
+    if (this.changed) this.notifyChange();
+  }
+
+  private processEvent(event: AgentEvent): void {
     const { agentId, type, payload, timestamp } = event;
 
     // Track token usage from any event with token data
     if (payload) {
       const tokens = this.getOrCreateAgentTokens(agentId);
+      const setTokens = (key: keyof AgentTokens, value: number) => this.assign(this.agentTokens, agentId, key, value);
       // Prefer cumulative fields when present (attached on task.complete / agent.idle).
       // Otherwise accumulate the per-turn delta from the transcript watcher.
       if (typeof payload.inputTokens === 'number') {
-        tokens.input = payload.inputTokens as number;
+        setTokens('input', payload.inputTokens as number);
       } else if (typeof payload.inputTokensDelta === 'number') {
-        tokens.input += payload.inputTokensDelta as number;
+        setTokens('input', tokens.input + (payload.inputTokensDelta as number));
       }
       if (typeof payload.outputTokens === 'number') {
-        tokens.output = payload.outputTokens as number;
+        setTokens('output', payload.outputTokens as number);
       } else if (typeof payload.outputTokensDelta === 'number') {
-        tokens.output += payload.outputTokensDelta as number;
+        setTokens('output', tokens.output + (payload.outputTokensDelta as number));
       }
-      if (typeof payload.cacheReadTokensDelta === 'number') tokens.cacheRead += payload.cacheReadTokensDelta as number;
-      if (typeof payload.cacheCreationTokensDelta === 'number') tokens.cacheCreation += payload.cacheCreationTokensDelta as number;
-      if (typeof payload.costUsd === 'number') tokens.costUsd = payload.costUsd as number;
+      if (typeof payload.cacheReadTokensDelta === 'number') setTokens('cacheRead', tokens.cacheRead + (payload.cacheReadTokensDelta as number));
+      if (typeof payload.cacheCreationTokensDelta === 'number') setTokens('cacheCreation', tokens.cacheCreation + (payload.cacheCreationTokensDelta as number));
+      if (typeof payload.costUsd === 'number') setTokens('costUsd', payload.costUsd as number);
 
       // ── Context layer tracking ──
       const ctx = this.getOrCreateContextTracking(agentId);
       // Estimate system prompt from first cache creation (system prompt gets cached on first request)
       if (typeof payload.cacheCreationTokensDelta === 'number' && !ctx.hasSeenFirstCacheCreation) {
-        ctx.systemPromptEstimate = payload.cacheCreationTokensDelta as number;
-        ctx.hasSeenFirstCacheCreation = true;
+        this.assign(this.contextTracking, agentId, 'systemPromptEstimate', payload.cacheCreationTokensDelta as number);
+        this.assign(this.contextTracking, agentId, 'hasSeenFirstCacheCreation', true);
       }
       // Track cumulative input tokens (prefer absolute; fall back to accumulating delta)
       if (typeof payload.inputTokens === 'number') {
-        ctx.totalInputSeen = payload.inputTokens as number;
+        this.assign(this.contextTracking, agentId, 'totalInputSeen', payload.inputTokens as number);
       } else if (typeof payload.inputTokensDelta === 'number') {
-        ctx.totalInputSeen += payload.inputTokensDelta as number;
+        this.assign(this.contextTracking, agentId, 'totalInputSeen', ctx.totalInputSeen + (payload.inputTokensDelta as number));
       }
     }
 
     // Track tool result tokens for context layer breakdown
     if (type === 'tool.result' && payload && typeof payload.outputTokens === 'number') {
       const ctx = this.getOrCreateContextTracking(agentId);
-      ctx.toolResultTokens += payload.outputTokens as number;
+      this.assign(this.contextTracking, agentId, 'toolResultTokens', ctx.toolResultTokens + (payload.outputTokens as number));
     }
 
     // Track file reads from tool.call / tool.result events across every agent.
@@ -196,14 +308,14 @@ export class TokenAnalyzer {
     if (type === 'task.progress' && payload?.compaction === true) {
       this.recordCompaction(agentId, timestamp);
       // Compaction resets conversation history (context was truncated)
-      const ctx = this.getOrCreateContextTracking(agentId);
-      ctx.toolResultTokens = 0;
+      this.getOrCreateContextTracking(agentId);
+      this.assign(this.contextTracking, agentId, 'toolResultTokens', 0);
     }
     // Also catch PostCompact-style events
     if (payload?.hook === 'PostCompact' || payload?.event === 'post_compact') {
       this.recordCompaction(agentId, timestamp);
-      const ctx = this.getOrCreateContextTracking(agentId);
-      ctx.toolResultTokens = 0;
+      this.getOrCreateContextTracking(agentId);
+      this.assign(this.contextTracking, agentId, 'toolResultTokens', 0);
     }
 
     // Track task completion costs
@@ -213,6 +325,7 @@ export class TokenAnalyzer {
         taskId: String(payload.taskId),
         costUsd: payload.costUsd as number,
       });
+      this.changed = true;
     }
   }
 
@@ -302,7 +415,9 @@ export class TokenAnalyzer {
 
   /** Set the estimated context window size (tokens). */
   setContextWindowSize(size: number): void {
+    if (size === this.contextWindowSize) return;
     this.contextWindowSize = size;
+    this.notifyChange();
   }
 
   /** Get per-agent context layer breakdown (inspired by MemPalace's L0-L3 stack). */
@@ -335,11 +450,21 @@ export class TokenAnalyzer {
 
   // ── Private helpers ────────────────────────────────────────────────────
 
+  /** Set one field of an existing record. */
+  private assign<T extends object, K extends keyof T>(map: TrackedMap<T>, id: string, key: K, value: T[K]): void {
+    const record = map.get(id)!;
+    if (record[key] === value) return;
+    record[key] = value;
+    map.touch(id);
+    this.changed = true;
+  }
+
   private getOrCreateContextTracking(agentId: string): ContextLayerTracking {
     let ctx = this.contextTracking.get(agentId);
     if (!ctx) {
       ctx = { systemPromptEstimate: 0, toolResultTokens: 0, hasSeenFirstCacheCreation: false, totalInputSeen: 0 };
       this.contextTracking.set(agentId, ctx);
+      this.changed = true;
     }
     return ctx;
   }
@@ -349,6 +474,7 @@ export class TokenAnalyzer {
     if (!tokens) {
       tokens = { input: 0, output: 0, cacheRead: 0, cacheCreation: 0, costUsd: 0 };
       this.agentTokens.set(agentId, tokens);
+      this.changed = true;
     }
     return tokens;
   }
@@ -368,6 +494,8 @@ export class TokenAnalyzer {
     }
     record.readers.add(agentId);
     record.count++;
+    this.fileReads.touch(normalized);
+    this.changed = true;
   }
 
   private recordCompaction(agentId: string, timestamp: number): void {
@@ -377,6 +505,8 @@ export class TokenAnalyzer {
       this.compactions.set(agentId, record);
     }
     record.timestamps.push(timestamp);
+    this.compactions.touch(agentId);
+    this.changed = true;
   }
 
   private computeGlobalCacheRatio(): number {
@@ -469,12 +599,13 @@ export class TokenAnalyzer {
   }
 
   private computeAnomalies(): Array<{ agentId: string; taskId: string; costUsd: number; avgCostUsd: number; ratio: number }> {
-    if (this.taskCosts.length < 2) return [];
-    const totalCost = this.taskCosts.reduce((sum, t) => sum + t.costUsd, 0);
-    const avgCost = totalCost / this.taskCosts.length;
+    const taskCosts = this.taskCosts.items;
+    if (taskCosts.length < 2) return [];
+    const totalCost = taskCosts.reduce((sum, t) => sum + t.costUsd, 0);
+    const avgCost = totalCost / taskCosts.length;
     if (avgCost <= 0) return [];
 
-    return this.taskCosts
+    return taskCosts
       .filter((t) => t.costUsd > avgCost * ANOMALY_RATIO_THRESHOLD)
       .map((t) => ({
         agentId: t.agentId,

@@ -12,10 +12,16 @@ export interface HeartbeatInfo {
   status: HeartbeatStatus;
 }
 
+export interface HeartbeatManagerState {
+  intervalMs: number;
+  beats: Array<{ agentId: string; lastBeat: number }>;
+}
+
 export class HeartbeatManager {
   private beats = new Map<string, number>();
   /** Interval in ms — default 60s. Stale = 2x, lost = 5x. */
   private intervalMs: number;
+  private listeners: Array<() => void> = [];
 
   constructor(intervalMs = 60_000) {
     this.intervalMs = intervalMs;
@@ -23,7 +29,10 @@ export class HeartbeatManager {
 
   /** Record a heartbeat from an agent. */
   beat(agentId: string): void {
-    this.beats.set(agentId, Date.now());
+    const now = Date.now();
+    if (this.beats.get(agentId) === now) return;
+    this.beats.set(agentId, now);
+    this.emitChange();
   }
 
   /** Get heartbeat status for a single agent. */
@@ -51,11 +60,33 @@ export class HeartbeatManager {
 
   /** Remove tracking for an agent (e.g. on terminate). */
   remove(agentId: string): void {
-    this.beats.delete(agentId);
+    if (this.beats.delete(agentId)) this.emitChange();
   }
 
   /** Get the configured interval in ms. */
   getIntervalMs(): number {
     return this.intervalMs;
+  }
+
+  serialize(): HeartbeatManagerState {
+    return {
+      intervalMs: this.intervalMs,
+      beats: Array.from(this.beats, ([agentId, lastBeat]) => ({ agentId, lastBeat })),
+    };
+  }
+
+  /** Replace all state. Does not fire onChange. */
+  restore(data: Partial<HeartbeatManagerState> | null | undefined): void {
+    if (Number.isFinite(data?.intervalMs)) this.intervalMs = data!.intervalMs!;
+    this.beats.clear();
+    for (const { agentId, lastBeat } of data?.beats ?? []) this.beats.set(agentId, lastBeat);
+  }
+
+  onChange(listener: () => void): void {
+    this.listeners.push(listener);
+  }
+
+  private emitChange(): void {
+    for (const fn of this.listeners) fn();
   }
 }

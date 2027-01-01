@@ -17,6 +17,7 @@ export interface WorktreeInfo {
 
 export class WorktreeManager {
   private worktrees = new Map<string, WorktreeInfo>();
+  private listeners: Array<() => void> = [];
 
   private key(agentId: string, taskId: string): string {
     return `${agentId}::${taskId}`;
@@ -44,6 +45,7 @@ export class WorktreeManager {
       createdAt: Date.now(),
     };
     this.worktrees.set(this.key(agentId, taskId), info);
+    this.emitChange();
 
     return { path: absolutePath, branch };
   }
@@ -76,7 +78,7 @@ export class WorktreeManager {
       // Branch not found or not merged
     }
 
-    this.worktrees.delete(k);
+    if (this.worktrees.delete(k)) this.emitChange();
   }
 
   /** List all tracked worktrees. */
@@ -87,6 +89,24 @@ export class WorktreeManager {
   /** Get worktree info for a specific agent+task pair. */
   getForTask(agentId: string, taskId: string): WorktreeInfo | undefined {
     return this.worktrees.get(this.key(agentId, taskId));
+  }
+
+  serialize(): WorktreeInfo[] {
+    return Array.from(this.worktrees.values(), (w) => ({ ...w }));
+  }
+
+  /** Replace all state. Does not fire onChange and does not touch git. */
+  restore(data: WorktreeInfo[] | null | undefined): void {
+    this.worktrees.clear();
+    for (const w of data ?? []) this.worktrees.set(this.key(w.agentId, w.taskId), { ...w });
+  }
+
+  onChange(listener: () => void): void {
+    this.listeners.push(listener);
+  }
+
+  private emitChange(): void {
+    for (const fn of this.listeners) fn();
   }
 
   /** Execute a git command safely using execFile (no shell interpolation). */
