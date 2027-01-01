@@ -374,13 +374,13 @@ function extractCsParams(paramsNode: TSNode | null): string[] {
 }
 
 function extractCsDocstring(node: TSNode): string | undefined {
-  // C# XML doc comments are sequences of `///` line comments preceding the
-  // declaration. Tree-sitter exposes them as `comment` nodes whose text
-  // starts with `///`. Walk previous siblings until we hit a non-comment.
+  // C# XML doc comments are `///` lines preceding the declaration. The grammar
+  // exposes a run of them as one `documentation_comment` node (blank lines split
+  // the run into several), so walk back over all adjacent ones.
   const lines: string[] = [];
   let prev = node.previousSibling;
-  while (prev && prev.type === 'comment' && prev.text.startsWith('///')) {
-    lines.unshift(prev.text);
+  while (prev && prev.type === 'documentation_comment') {
+    lines.unshift(...prev.text.trimEnd().split(/\r?\n/).map((line) => line.trim()));
     prev = prev.previousSibling;
   }
   return lines.length > 0 ? lines.join('\n') : undefined;
