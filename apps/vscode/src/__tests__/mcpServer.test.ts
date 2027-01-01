@@ -725,8 +725,8 @@ describe('plan tool surface (file-backed)', () => {
   }
 
   beforeEach(() => {
-    tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'eh-mcp-ws-')));
-    outside = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'eh-mcp-out-')));
+    tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'eh-mcp-ws-')));
+    outside = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'eh-mcp-out-')));
     fs.mkdirSync(path.join(tmp, 'docs'));
     fs.writeFileSync(path.join(tmp, 'docs', 'plan.md'), PLAN);
     fs.writeFileSync(path.join(outside, 'plan.md'), PLAN);
@@ -942,7 +942,7 @@ describe('plan tools with two projects', () => {
   }
 
   function makeProject(prefix: string, name: string): string {
-    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+    const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
     fs.mkdirSync(path.join(root, '.git'));
     fs.mkdirSync(path.join(root, 'docs'));
     fs.mkdirSync(path.join(root, 'src'));
