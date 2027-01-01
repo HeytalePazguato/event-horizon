@@ -8,6 +8,7 @@ import * as path from 'path';
 import { EventBus, MetricsEngine, AgentStateManager } from '@event-horizon/core';
 import type { AgentEvent } from '@event-horizon/core';
 import { openUniversePanel } from './webviewProvider';
+import { EH_PORT } from './port';
 import { startEventServer, stopEventServer, setFileLockingEnabled, setReadInterception, releaseAgentLocks, initMcpServer, fileActivityTracker, lockManager, planBoardManager, messageQueue, roleManager, agentProfiler, sharedKnowledge, spawnRegistry, sessionStore, heartbeatManager, budgetManager, traceStore, modelTierManager, tokenAnalyzer, setAuthToken, getAuthToken, setExtensionRoot, wsBroadcast, setEventSearchEngine, setMcpOnEvent, setMcpPurgeStaleAgents, setProjectGraphLifecycle, setProjectGraphScanner, setProjectGraphQueryEngine, setEventBridgeOnSharedKnowledge, setActiveBridge, webviewPlanId, _getMcpServer } from './eventServer';
 import { EventSearchEngine } from './eventSearch';
 import { notifyOrchestratorsOfFailure } from './orchestratorNotifier';
@@ -226,6 +227,10 @@ export function activate(context: vscode.ExtensionContext): void {
   // Initialize MCP server with runtime dependencies
   initMcpServer({ agentStateManager, metricsEngine });
 
+  // Set once the event server holds the port. A window without it must not write
+  // planBoards, plan files or hook files: they belong to the window that has it.
+  let ownsPort = false;
+
   // ── Plan file sync: watcher (file → board), write-back (board → file), edit authority ──
   const planEditAuthority = new PlanEditAuthority((p) => lockManager.normalizePath(p));
   const sendFromEH = (toAgentId: string, text: string): void => {
@@ -268,7 +273,7 @@ export function activate(context: vscode.ExtensionContext): void {
     if (mcp) {
       const mcpDeps = (mcp as unknown as { deps: Record<string, unknown> }).deps;
       mcpDeps.onPlanLoaded = (planId: string, absPath: string) => {
-        if (absPath && absPath !== 'inline') planFileWatcher.watch(planId, absPath);
+        if (ownsPort && absPath && absPath !== 'inline') planFileWatcher.watch(planId, absPath);
       };
       mcpDeps.onPlanClosed = (planId: string) => {
         planFileWatcher.unwatch(planId);
@@ -288,6 +293,7 @@ export function activate(context: vscode.ExtensionContext): void {
   // Migration: old single-plan 'planBoard' → new multi-plan 'planBoards'
   const savedPlans = context.globalState.get<PlanBoard[]>('planBoards');
   const legacyPlan = context.globalState.get<PlanBoard>('planBoard');
+  let migratedLegacyPlan = false;
   if (savedPlans && savedPlans.length > 0) {
     planBoardManager.restore(savedPlans);
   } else if (legacyPlan && legacyPlan.tasks?.length > 0) {
@@ -297,12 +303,7 @@ export function activate(context: vscode.ExtensionContext): void {
       (legacyPlan as PlanBoard).status = 'active';
     }
     planBoardManager.restore([legacyPlan]);
-    void context.globalState.update('planBoard', undefined); // clean up old key
-  }
-  // Resume watching the source files of every restored, still-open plan
-  for (const board of planBoardManager.getAllPlans()) {
-    if (board.status === 'archived' || !board.sourceFile || board.sourceFile === 'inline') continue;
-    planFileWatcher.watch(board.id, board.sourceFile);
+    migratedLegacyPlan = true;
   }
 
   // Restore roles and agent profiles from globalState
@@ -699,6 +700,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const prevPlanStatuses = new Map<string, string>();
 
   function schedulePlanBoardsPersist(): void {
+    if (!ownsPort) return;
     if (planBoardsPersistTimer) clearTimeout(planBoardsPersistTimer);
     planBoardsPersistTimer = setTimeout(() => {
       void context.globalState.update('planBoards', planBoardManager.serialize());
@@ -724,7 +726,7 @@ export function activate(context: vscode.ExtensionContext): void {
     if (changedPlanId) {
       const changedBoard = planBoardManager.getPlan(changedPlanId);
       const sync = planBoardManager.getSourceFileSync(changedPlanId);
-      if (changedBoard && sync && !changedBoard.sourceMissing && sync.sourceFile && sync.sourceFile !== 'inline') {
+      if (ownsPort && changedBoard && sync && !changedBoard.sourceMissing && sync.sourceFile && sync.sourceFile !== 'inline') {
         planWriteBack.schedule(changedPlanId, sync.sourceFile, sync.taskStatuses);
       }
     }
@@ -1869,7 +1871,12 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push({ dispose: () => clearInterval(wormholeInterval) });
 
   const ehConfig = vscode.workspace.getConfiguration('eventHorizon');
-  const configuredPort = ehConfig.get<number>('port', 28765);
+  // The port setting no longer exists. Remove a saved value without reading it.
+  // VS Code allows removing an unregistered key; a rejection (for example unsaved
+  // settings) is not worth an error.
+  if (ehConfig.inspect('port')?.globalValue !== undefined) {
+    ehConfig.update('port', undefined, vscode.ConfigurationTarget.Global).then(undefined, () => {});
+  }
   setFileLockingEnabled(ehConfig.get<boolean>('fileLockingEnabled', false));
   setReadInterception(ehConfig.get<boolean>('knowledge.interceptReads', true));
 
@@ -1976,14 +1983,19 @@ export function activate(context: vscode.ExtensionContext): void {
     onOtlpMetrics: (samples, rawBody, contentType) => { forwardOtlp('metrics', rawBody, contentType); onOtlpMetrics(samples); },
     onOtlpLogs: (records, rawBody, contentType) => { forwardOtlp('logs', rawBody, contentType); onOtlpLogs(records); },
     onStatusLine: (snapshot) => onStatusLine(snapshot),
-  }, configuredPort)
-    .then(async (actualPort) => {
+  })
+    .then(async () => {
+      ownsPort = true;
       // Persist the auth token (may be restored or newly generated)
       void context.globalState.update('eventServerToken', getAuthToken());
-      // If the port changed (fallback), update the port reference for hooks
-      if (actualPort !== configuredPort) {
-        // Update the in-memory port so hooks point to the right port
-        void vscode.workspace.getConfiguration('eventHorizon').update('port', actualPort, vscode.ConfigurationTarget.Global);
+      if (migratedLegacyPlan) {
+        await context.globalState.update('planBoards', planBoardManager.serialize());
+        await context.globalState.update('planBoard', undefined); // clean up old key
+      }
+      // Resume watching the source files of every restored, still-open plan
+      for (const board of planBoardManager.getAllPlans()) {
+        if (board.status === 'archived' || !board.sourceFile || board.sourceFile === 'inline') continue;
+        planFileWatcher.watch(board.id, board.sourceFile);
       }
       // Always regenerate lock scripts with the current session token
       await ensureLockScripts();
@@ -2053,9 +2065,13 @@ export function activate(context: vscode.ExtensionContext): void {
       // the first 2 minutes after startup, so agents will be discovered if
       // Event Horizon starts within that window.
       void nudgeRunningAgents();
+    }, (err: NodeJS.ErrnoException) => {
+      void vscode.window.showErrorMessage(err.code === 'EADDRINUSE'
+        ? `Event Horizon: port ${EH_PORT} is used by another window or program. This window does not receive agent events.`
+        : `Event Horizon: could not start the server on port ${EH_PORT}. ${err.message}`);
     })
-    .catch(() => {
-      // Error already shown to user via showErrorMessage in eventServer
+    .catch((err: unknown) => {
+      console.warn('[Event Horizon] Set-up after the server start failed:', err);
     });
   const copilotDisposable = setupCopilotOutputChannel((event) => eventBus.emit(event));
   context.subscriptions.push(copilotDisposable);

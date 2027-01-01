@@ -16,7 +16,11 @@ import {
   sanitizePayload,
   isRateLimited,
   RATE_LIMIT_RPS,
+  startEventServer,
+  stopEventServer,
+  getAuthToken,
 } from '../eventServer.js';
+import { assertPortNotBusy } from '../port.js';
 import { signJwt, verifyJwt } from '../mcpOAuth.js';
 
 // ── Test HTTP server on random port ─────────────────────────────────────────
@@ -538,5 +542,34 @@ describe('HTTP server', () => {
       const res = await post('/claude', { hook_event_name: 'SessionStart' });
       expect(res.status).toBe(503);
     });
+  });
+});
+
+describe('startEventServer', () => {
+  const cbs = { onEvent: () => {} };
+
+  it('rejects when the port is busy and opens no other port', async () => {
+    const blocker = http.createServer();
+    await new Promise<void>((resolve) => blocker.listen(0, '127.0.0.1', resolve));
+    const busy = (blocker.address() as { port: number }).port;
+    stopEventServer();
+    try {
+      await expect(startEventServer(cbs, busy)).rejects.toMatchObject({ code: 'EADDRINUSE' });
+      expect(getAuthToken()).toBeNull();
+      expect(() => assertPortNotBusy()).toThrow(/another window or program/);
+    } finally {
+      stopEventServer();
+      await new Promise((resolve) => blocker.close(resolve));
+    }
+  });
+
+  it('reports the port it got when asked for port 0', async () => {
+    try {
+      expect(await startEventServer(cbs, 0)).toBeGreaterThan(0);
+      expect(getAuthToken()).not.toBeNull();
+      expect(() => assertPortNotBusy()).not.toThrow();
+    } finally {
+      stopEventServer();
+    }
   });
 });

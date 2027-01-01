@@ -28,8 +28,6 @@ export interface SettingsSlice {
   setAchievementsEnabled: (enabled: boolean) => void;
   animationSpeed: number;
   setAnimationSpeed: (speed: number) => void;
-  eventServerPort: number;
-  setEventServerPort: (port: number) => void;
   fileLockingEnabled: boolean;
   setFileLockingEnabled: (enabled: boolean) => void;
   worktreeIsolation: boolean;
@@ -91,8 +89,6 @@ export function createSettingsSlice(set: SetFn): SettingsSlice {
     setAchievementsEnabled: (enabled) => set(() => ({ achievementsEnabled: enabled })),
     animationSpeed: 1.0,
     setAnimationSpeed: (speed) => set(() => ({ animationSpeed: Math.max(0.25, Math.min(3.0, speed)) })),
-    eventServerPort: 28765,
-    setEventServerPort: (port) => set(() => ({ eventServerPort: Math.max(1024, Math.min(65535, port)) })),
     fileLockingEnabled: false,
     setFileLockingEnabled: (enabled) => set(() => ({ fileLockingEnabled: enabled })),
     worktreeIsolation: false,

@@ -159,8 +159,6 @@ export const SettingsModal: FC = () => {
   const setAchievementsEnabled = useCommandCenterStore((s) => s.setAchievementsEnabled);
   const animationSpeed    = useCommandCenterStore((s) => s.animationSpeed);
   const setAnimationSpeed = useCommandCenterStore((s) => s.setAnimationSpeed);
-  const eventServerPort   = useCommandCenterStore((s) => s.eventServerPort);
-  const setEventServerPort = useCommandCenterStore((s) => s.setEventServerPort);
   const fileLockingEnabled = useCommandCenterStore((s) => s.fileLockingEnabled);
   const setFileLockingEnabled = useCommandCenterStore((s) => s.setFileLockingEnabled);
   const worktreeIsolation = useCommandCenterStore((s) => s.worktreeIsolation);
@@ -383,35 +381,6 @@ export const SettingsModal: FC = () => {
                 {worktreeIsolation ? 'On' : 'Off'}
               </button>
               <span style={{ color: '#4a6a5a', fontSize: 7, fontStyle: 'italic' }}>git worktrees per agent</span>
-            </div>
-          </div>
-
-          {/* Event server port */}
-          <div style={rowStyle}>
-            <span style={{ ...labelStyle, color: '#8fc08a', fontSize: 9 }}>Event Server Port</span>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-              <input
-                type="number"
-                min={1024} max={65535}
-                value={eventServerPort}
-                onChange={(e) => {
-                  const v = parseInt(e.target.value, 10);
-                  if (!isNaN(v)) setEventServerPort(v);
-                }}
-                title="Event server port (requires restart)"
-                style={{
-                  width: 64,
-                  padding: '2px 4px',
-                  fontSize: 9,
-                  background: 'rgba(0,0,0,0.4)',
-                  border: '1px solid #2a4a3a',
-                  color: '#a0c090',
-                  fontFamily: 'Consolas, monospace',
-                  textAlign: 'right',
-                  outline: 'none',
-                }}
-              />
-              <span style={{ color: '#4a6a5a', fontSize: 7, fontStyle: 'italic' }}>restart required</span>
             </div>
           </div>
 

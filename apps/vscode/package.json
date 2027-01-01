@@ -116,14 +116,6 @@
     "configuration": {
       "title": "Event Horizon",
       "properties": {
-        "eventHorizon.port": {
-          "type": "number",
-          "default": 28765,
-          "minimum": 1024,
-          "maximum": 65535,
-          "description": "Port for the local event server that receives agent hooks. Requires extension restart.",
-          "order": 1
-        },
         "eventHorizon.fileLockingEnabled": {
           "type": "boolean",
           "default": false,

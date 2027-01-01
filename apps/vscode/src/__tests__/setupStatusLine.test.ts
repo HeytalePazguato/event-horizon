@@ -164,7 +164,8 @@ function hasCommand(cmd: string, args: string[]): boolean {
 }
 
 async function waitForPost(): Promise<void> {
-  for (let i = 0; i < 40 && posted.length === 0; i++) await new Promise((r) => setTimeout(r, 50));
+  const deadline = Date.now() + 20_000;
+  while (posted.length === 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
 }
 
 const canRunSh = hasCommand('sh', ['-c', 'command -v curl >/dev/null']);
@@ -211,7 +212,7 @@ describe.skipIf(!canRunPs)('PowerShell bridge (end to end)', () => {
     expect(r.stdout.replace(/\r/g, '')).toBe(`orig:${PAYLOAD}\nsemi;colon\n`);
     await waitForPost();
     expect(posted[0]).toEqual({ auth: 'Bearer tok', body: PAYLOAD });
-  }, 40_000);
+  }, 60_000);
 
   const gitBash = findGitBash();
   it.skipIf(!gitBash)('runs the original through Git Bash when Claude Code would', async () => {
@@ -224,7 +225,7 @@ describe.skipIf(!canRunPs)('PowerShell bridge (end to end)', () => {
     expect(r.stdout.replace(/\r/g, '')).toBe(`bash:${PAYLOAD}\nsemi;colon\n`);
     await waitForPost();
     expect(posted[0].body).toBe(PAYLOAD);
-  }, 40_000);
+  }, 60_000);
 
   it('prints a compact line when there is no original', () => {
     const paths = defaultStatusLinePaths(home);

@@ -6,6 +6,8 @@
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as http from 'http';
+import type { AddressInfo } from 'net';
+import { EH_PORT, setPortBusy } from './port';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -21,7 +23,6 @@ import {
   validateAccessToken,
 } from './mcpOAuth.js';
 
-export const DEFAULT_PORT = 28765;
 export const MAX_BODY_BYTES = 1_048_576;
 export const RATE_LIMIT_RPS = 200;
 /** Abort requests that stall mid-stream after this many milliseconds. */
@@ -294,9 +295,9 @@ export function initMcpServer(deps: {
 }): void {
   // Register spawn backends
   const getToken = () => authToken;
-  spawnRegistry.register(new ClaudeCodeSpawner(spawnRegistry, DEFAULT_PORT, getToken));
-  spawnRegistry.register(new OpenCodeSpawner(spawnRegistry, DEFAULT_PORT, getToken));
-  spawnRegistry.register(new CursorSpawner(spawnRegistry, DEFAULT_PORT, getToken));
+  spawnRegistry.register(new ClaudeCodeSpawner(spawnRegistry, EH_PORT, getToken));
+  spawnRegistry.register(new OpenCodeSpawner(spawnRegistry, EH_PORT, getToken));
+  spawnRegistry.register(new CursorSpawner(spawnRegistry, EH_PORT, getToken));
   spawnRegistry.worktreeManager = worktreeManager;
 
   mcpServer = new McpServer({
@@ -808,9 +809,7 @@ export function handleRequest(req: http.IncomingMessage, res: http.ServerRespons
     });
 }
 
-const MAX_PORT_RETRIES = 5;
-
-function tryListenOnPort(srv: http.Server, port: number): Promise<number> {
+function tryListenOnPort(srv: http.Server, port: number): Promise<void> {
   return new Promise((resolve, reject) => {
     const onError = (err: NodeJS.ErrnoException) => {
       srv.removeListener('listening', onListening);
@@ -818,7 +817,7 @@ function tryListenOnPort(srv: http.Server, port: number): Promise<number> {
     };
     const onListening = () => {
       srv.removeListener('error', onError);
-      resolve(port);
+      resolve();
     };
     srv.once('error', onError);
     srv.once('listening', onListening);
@@ -831,15 +830,10 @@ export function setAuthToken(token: string): void {
   authToken = token;
 }
 
-export async function startEventServer(cbs: EventServerCallbacks, port = DEFAULT_PORT, eventBridge?: EventBridge): Promise<number> {
+export async function startEventServer(cbs: EventServerCallbacks, port = EH_PORT, eventBridge?: EventBridge): Promise<number> {
   callbacks = cbs;
   activeBridge = eventBridge ?? null;
-  if (server) return port;
-
-  // Use existing token if set (restored from globalState), otherwise generate new one
-  if (!authToken) {
-    authToken = crypto.randomBytes(24).toString('hex');
-  }
+  if (server) return boundPort;
 
   const srv = http.createServer(handleRequest);
   srv.on('connection', (socket) => {
@@ -908,40 +902,26 @@ export async function startEventServer(cbs: EventServerCallbacks, port = DEFAULT
     });
   }
 
-  // Try configured port, then fallback to next ports
-  let lastError: Error | null = null;
-
-  for (let attempt = 0; attempt <= MAX_PORT_RETRIES; attempt++) {
-    const tryPort = port + attempt;
-    try {
-      await tryListenOnPort(srv, tryPort);
-      if (attempt > 0) {
-        void vscode.window.showInformationMessage(
-          `Event Horizon: Port ${port} was busy, using port ${tryPort} instead. ` +
-          'Hooks will be updated automatically.',
-        );
-      }
-      server = srv;
-      boundPort = tryPort;
-      return boundPort;
-    } catch (err) {
-      lastError = err as Error;
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code !== 'EADDRINUSE') {
-        // Non-port-conflict error — don't retry
-        break;
-      }
-      // Port busy — try next one
-    }
+  try {
+    await tryListenOnPort(srv, port);
+  } catch (err) {
+    wss?.close();
+    wss = null;
+    callbacks = null;
+    activeBridge = null;
+    if ((err as NodeJS.ErrnoException).code === 'EADDRINUSE') setPortBusy(true);
+    throw err;
   }
 
-  // All ports failed
-  void vscode.window.showErrorMessage(
-    `Event Horizon: Could not start server on ports ${port}–${port + MAX_PORT_RETRIES}. ` +
-    'Another Event Horizon or application may be using these ports. ' +
-    `Change the port in Settings (eventHorizon.port) or close the blocking application. Error: ${lastError?.message ?? 'unknown'}`,
-  );
-  throw lastError ?? new Error('Failed to start event server');
+  // Keep a token restored from globalState. A new one is made only once the port
+  // is ours, and before any request can be handled.
+  if (!authToken) {
+    authToken = crypto.randomBytes(24).toString('hex');
+  }
+  setPortBusy(false);
+  server = srv;
+  boundPort = (srv.address() as AddressInfo).port;
+  return boundPort;
 }
 
 export function stopEventServer(): void {
@@ -970,17 +950,14 @@ export function stopEventServer(): void {
   callbacks = null;
   activeBridge = null;
   authToken = null;
+  setPortBusy(false);
   rateCounts.clear();
 }
 
 /** Broadcast an event notification to all connected WebSocket clients (debounced at 100ms). */
 export { wsBroadcast };
 
-let boundPort = DEFAULT_PORT;
-
-export function getEventServerPort(): number {
-  return boundPort;
-}
+let boundPort = EH_PORT;
 
 /** @internal — exposed for testing only. */
 export function _setAuthToken(token: string | null): void {

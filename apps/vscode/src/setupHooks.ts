@@ -8,10 +8,9 @@ import * as fsp from 'fs/promises';
 import * as path from 'path';
 import * as os from 'os';
 import { getAuthToken } from './eventServer.js';
+import { EH_PORT, assertPortNotBusy, pointsAtEh } from './port.js';
 import { setupTelemetryEnv, removeTelemetryEnv } from './setupTelemetryEnv.js';
 import { setupStatusLine, removeStatusLine, findGitBash, type StatusLineMode } from './setupStatusLine.js';
-
-const PORT = 28765;
 
 /**
  * Which shell Claude Code will run our hook commands through. On Windows it
@@ -68,7 +67,7 @@ const EH_HOOK_EVENTS = [
 ] as const;
 
 function buildEhUrl(): string {
-  return `http://127.0.0.1:${PORT}/claude`;
+  return `http://127.0.0.1:${EH_PORT}/claude`;
 }
 
 function buildAuthHeader(): string {
@@ -135,12 +134,12 @@ export async function ensureLockScripts(): Promise<{ checkScript: string; releas
   await fsp.mkdir(dir, { recursive: true });
 
   const token = getAuthToken();
-  const lockUrl = `http://127.0.0.1:${PORT}/lock`;
-  const claudeUrl = `http://127.0.0.1:${PORT}/claude`;
+  const lockUrl = `http://127.0.0.1:${EH_PORT}/lock`;
+  const claudeUrl = `http://127.0.0.1:${EH_PORT}/claude`;
   const authHeaderLine = token ? `-H "Authorization: Bearer ${token}"` : '';
 
   const checkScript = path.join(dir, 'eh-lock-check.sh');
-  const checkContent = buildLockCheckSh(PORT, token);
+  const checkContent = buildLockCheckSh(EH_PORT, token);
   await fsp.writeFile(checkScript, checkContent, 'utf8');
   await fsp.chmod(checkScript, 0o755).catch(() => {});
 
@@ -163,8 +162,8 @@ fi
   // PowerShell equivalents for Windows without Git Bash. Written with a BOM:
   // Windows PowerShell 5.1 reads a BOM-less script as ANSI.
   if (process.platform === 'win32') {
-    await fsp.writeFile(path.join(dir, 'eh-hook.ps1'), '\uFEFF' + buildHookPs1(PORT, token), 'utf8');
-    await fsp.writeFile(path.join(dir, 'eh-lock-check.ps1'), '\uFEFF' + buildLockCheckPs1(PORT, token), 'utf8');
+    await fsp.writeFile(path.join(dir, 'eh-hook.ps1'), '\uFEFF' + buildHookPs1(EH_PORT, token), 'utf8');
+    await fsp.writeFile(path.join(dir, 'eh-lock-check.ps1'), '\uFEFF' + buildLockCheckPs1(EH_PORT, token), 'utf8');
   }
 
   return { checkScript, releaseScript };
@@ -263,7 +262,7 @@ exit 0
 function buildPromptSubmitCommand(): string {
   if (detectHookShell() === 'powershell') return powershellFile('eh-hook.ps1', '-Inbox');
   const authHeader = buildAuthHeader();
-  return `curl -s --connect-timeout 2 --max-time 3 -X POST -H "Content-Type: application/json" ${authHeader} -d @- http://127.0.0.1:${PORT}/claude/inbox 2>/dev/null || true`;
+  return `curl -s --connect-timeout 2 --max-time 3 -X POST -H "Content-Type: application/json" ${authHeader} -d @- http://127.0.0.1:${EH_PORT}/claude/inbox 2>/dev/null || true`;
 }
 
 /** Build the PreToolUse command — calls the external script file. */
@@ -283,14 +282,13 @@ function isEhHook(h: Record<string, unknown>): boolean {
   if (typeof h.command === 'string') {
     // Empty commands left from manual cleanup — treat as ours to remove
     if (h.command === '') return true;
-    if (h.command.includes(`127.0.0.1:${PORT}/claude`)) return true;
-    if (h.command.includes(`127.0.0.1:${PORT}/lock`)) return true;
+    if (pointsAtEh(h.command, 'claude') || pointsAtEh(h.command, 'lock')) return true;
     if (h.command.includes('eh-lock-check.sh') || h.command.includes('eh-lock-release.sh')) return true;
     if (h.command.includes('.event-horizon')) return true;
     // Catch any inline bash -c lock scripts from previous broken versions
     if (h.command.includes('bash -c') && h.command.includes('file_path')) return true;
   }
-  if (typeof h.url === 'string' && h.url.includes(`127.0.0.1:${PORT}/claude`)) return true;
+  if (typeof h.url === 'string' && pointsAtEh(h.url, 'claude')) return true;
   return false;
 }
 
@@ -403,6 +401,7 @@ export async function removeClaudeCodeHooks(): Promise<void> {
 
 // 4.7 — converted to async file I/O
 export async function setupClaudeCodeHooks(): Promise<void> {
+  assertPortNotBusy();
   // Write lock scripts to disk before setting up hooks (they reference the script files)
   await ensureLockScripts();
   const settingsPath = path.join(os.homedir(), '.claude', 'settings.json');
@@ -455,12 +454,12 @@ export async function setupClaudeCodeHooks(): Promise<void> {
 
   // OTel export to Event Horizon lives in the same file; keep it in step with the hooks.
   const telemetryEnabled = vscode.workspace.getConfiguration('eventHorizon').get<boolean>('claudeTelemetry.enabled', true);
-  if (telemetryEnabled) await setupTelemetryEnv(PORT, getAuthToken());
+  if (telemetryEnabled) await setupTelemetryEnv(EH_PORT, getAuthToken());
   else await removeTelemetryEnv();
 
   // statusLine bridge: wraps an existing statusLine by default (see setupStatusLine.ts).
   const statusLineMode = vscode.workspace.getConfiguration('eventHorizon').get<StatusLineMode>('claudeStatusLine.mode', 'chain');
-  await setupStatusLine({ port: PORT, token: getAuthToken(), mode: statusLineMode });
+  await setupStatusLine({ port: EH_PORT, token: getAuthToken(), mode: statusLineMode });
 }
 
 /**
@@ -472,7 +471,7 @@ export async function registerMcpServer(): Promise<void> {
   // v2.0.0: MCP URL no longer carries ?token=. Claude Code discovers auth via
   // RFC 9728 .well-known/oauth-protected-resource and obtains JWT access
   // tokens through OAuth 2.1 client_credentials flow.
-  const mcpUrl = `http://127.0.0.1:${PORT}/mcp`;
+  const mcpUrl = `http://127.0.0.1:${EH_PORT}/mcp`;
 
   let config: Record<string, unknown> = {};
   try {

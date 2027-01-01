@@ -212,7 +212,6 @@ function readVscodeConfig(): {
   settings: Record<string, { color: string; sizeMult: number }>;
   achievementsEnabled: boolean;
   animationSpeed: number;
-  eventServerPort: number;
   fileLockingEnabled: boolean;
   worktreeIsolation: boolean;
   viewMode: 'universe' | 'operations';
@@ -231,7 +230,6 @@ function readVscodeConfig(): {
     settings,
     achievementsEnabled: cfg.get<boolean>('achievementsEnabled', true),
     animationSpeed: cfg.get<number>('animationSpeed', 1.0),
-    eventServerPort: cfg.get<number>('port', 28765),
     fileLockingEnabled: cfg.get<boolean>('fileLockingEnabled', false),
     worktreeIsolation: cfg.get<boolean>('worktreeIsolation', false),
     viewMode: cfg.get<'universe' | 'operations'>('defaultView', 'universe'),
@@ -245,7 +243,6 @@ async function writeVscodeConfig(msg: {
   settings?: Record<string, { color: string; sizeMult: number }>;
   achievementsEnabled?: boolean;
   animationSpeed?: number;
-  eventServerPort?: number;
   fileLockingEnabled?: boolean;
   worktreeIsolation?: boolean;
   viewMode?: 'universe' | 'operations';
@@ -258,9 +255,6 @@ async function writeVscodeConfig(msg: {
   }
   if (msg.animationSpeed !== undefined) {
     await cfg.update('animationSpeed', msg.animationSpeed, vscode.ConfigurationTarget.Global);
-  }
-  if (msg.eventServerPort !== undefined) {
-    await cfg.update('port', msg.eventServerPort, vscode.ConfigurationTarget.Global);
   }
   if (msg.fileLockingEnabled !== undefined) {
     await cfg.update('fileLockingEnabled', msg.fileLockingEnabled, vscode.ConfigurationTarget.Global);
@@ -624,7 +618,6 @@ function wireUniverseWebview(
         settings: msg.settings as Record<string, { color: string; sizeMult: number }> | undefined,
         achievementsEnabled: msg.achievementsEnabled as boolean | undefined,
         animationSpeed: msg.animationSpeed as number | undefined,
-        eventServerPort: msg.eventServerPort as number | undefined,
         fileLockingEnabled: msg.fileLockingEnabled as boolean | undefined,
         worktreeIsolation: msg.worktreeIsolation as boolean | undefined,
         viewMode: msg.viewMode as 'universe' | 'operations' | undefined,
@@ -668,6 +661,8 @@ function wireUniverseWebview(
         await registerCursorMcpServer();
         void vscode.window.showInformationMessage('Event Horizon: Cursor hooks installed.');
         void webview.postMessage({ type: 'connected-agents', agentTypes: await getConnectedAgentTypes() });
+      }).catch((err: unknown) => {
+        void vscode.window.showErrorMessage(`Event Horizon: Failed to set up Cursor hooks. ${err instanceof Error ? err.message : String(err)}`);
       });
     } else if (msg?.type === 'remove-agent' && msg.agentType === 'cursor') {
       void removeCursorHooks().then(async () => {

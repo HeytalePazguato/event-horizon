@@ -8,11 +8,8 @@ import * as vscode from 'vscode';
 import * as fsp from 'fs/promises';
 import * as path from 'path';
 import * as os from 'os';
-import { getAuthToken, getEventServerPort } from './eventServer.js';
-
-function getPort(): number {
-  return getEventServerPort();
-}
+import { getAuthToken } from './eventServer.js';
+import { EH_PORT, assertPortNotBusy } from './port.js';
 
 const HOOKS_FILE = path.join(os.homedir(), '.cursor', 'hooks.json');
 
@@ -51,9 +48,8 @@ const EH_HOOK_EVENTS = [
 /** Build a curl command that POSTs stdin JSON to the EH /cursor endpoint. */
 function buildEhCommand(): string {
   const token = getAuthToken();
-  const port = getPort();
   const authHeader = token ? ` -H "Authorization: Bearer ${token}"` : '';
-  return `curl -s -X POST http://127.0.0.1:${port}/cursor -H "Content-Type: application/json"${authHeader} -d @- || true`;
+  return `curl -s -X POST http://127.0.0.1:${EH_PORT}/cursor -H "Content-Type: application/json"${authHeader} -d @- || true`;
 }
 
 /** True if a hook command is an Event Horizon hook (any version). */
@@ -138,6 +134,7 @@ export async function removeCursorHooks(): Promise<void> {
  * Preserves user's existing hooks; replaces stale EH hooks with current ones.
  */
 export async function setupCursorHooks(): Promise<void> {
+  assertPortNotBusy();
   let config: Record<string, unknown> = { version: 1 };
   try {
     const raw = await fsp.readFile(HOOKS_FILE, 'utf8');
@@ -183,11 +180,10 @@ export async function setupCursorHooks(): Promise<void> {
  */
 export async function registerCursorMcpServer(): Promise<void> {
   const mcpJsonPath = path.join(os.homedir(), '.cursor', 'mcp.json');
-  const port = getPort();
   // v2.0.0: MCP URL no longer carries ?token=. Cursor's MCP client discovers
   // auth via RFC 9728 .well-known/oauth-protected-resource and obtains JWT
   // access tokens through OAuth 2.1 client_credentials flow.
-  const mcpUrl = `http://127.0.0.1:${port}/mcp`;
+  const mcpUrl = `http://127.0.0.1:${EH_PORT}/mcp`;
 
   let config: Record<string, unknown> = {};
   try {

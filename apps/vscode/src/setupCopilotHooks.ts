@@ -16,8 +16,8 @@ import * as fsp from 'fs/promises';
 import * as path from 'path';
 import * as os from 'os';
 import { getAuthToken } from './eventServer.js';
+import { EH_PORT, assertPortNotBusy, pointsAtEh } from './port.js';
 
-const PORT = 28765;
 const HOOKS_DIR = path.join(os.homedir(), '.event-horizon');
 const HOOKS_FILE = path.join(HOOKS_DIR, 'copilot-hooks.json');
 /** Path as it appears in the VS Code setting (tilde-based for portability). */
@@ -48,11 +48,11 @@ const EH_HOOK_EVENTS = [
 function buildCurlCommand(): string {
   const token = getAuthToken();
   const authHeader = token ? `-H "Authorization: Bearer ${token}"` : '';
-  return `curl.exe -s -X POST http://127.0.0.1:${PORT}/copilot -H "Content-Type: application/json" ${authHeader} --data-binary "@-"`;
+  return `curl.exe -s -X POST http://127.0.0.1:${EH_PORT}/copilot -H "Content-Type: application/json" ${authHeader} --data-binary "@-"`;
 }
 
 function isEhCommand(cmd: string): boolean {
-  return cmd.includes(`127.0.0.1:${PORT}/copilot`);
+  return pointsAtEh(cmd, 'copilot');
 }
 
 function isCurrentEhCommand(cmd: string): boolean {
@@ -138,6 +138,7 @@ export async function removeCopilotHooks(): Promise<void> {
 }
 
 export async function setupCopilotHooks(): Promise<void> {
+  assertPortNotBusy();
   const currentCmd = buildCurlCommand();
   const hooks: Record<string, Array<Record<string, unknown>>> = {};
   for (const event of EH_HOOK_EVENTS) {
@@ -162,7 +163,7 @@ export async function registerCopilotMcpServer(): Promise<void> {
   // v2.0.0: MCP URL no longer carries ?token=. Clients discover auth via
   // RFC 9728 .well-known/oauth-protected-resource and obtain JWT access
   // tokens through OAuth 2.1 client_credentials flow.
-  const mcpUrl = `http://127.0.0.1:${PORT}/mcp`;
+  const mcpUrl = `http://127.0.0.1:${EH_PORT}/mcp`;
 
   for (const folder of folders) {
     const vscodePath = path.join(folder.uri.fsPath, '.vscode');

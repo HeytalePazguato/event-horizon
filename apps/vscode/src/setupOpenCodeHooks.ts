@@ -22,9 +22,9 @@ import * as path from 'path';
 import * as os from 'os';
 import { execFile } from 'child_process';
 import { getAuthToken } from './eventServer.js';
+import { EH_PORT, assertPortNotBusy, pointsAtEh } from './port.js';
 import { OPENCODE_V1_SOURCE, OPENCODE_V2_SOURCE } from './generated/pluginSources.js';
 
-const PORT = 28765;
 const PLUGIN_FILENAME = 'event-horizon.ts';
 const TOKEN_PLACEHOLDER = '__EH_AUTH_TOKEN__';
 const VERSION_TIMEOUT_MS = 5000;
@@ -162,6 +162,7 @@ export interface OpenCodeInstallResult {
 
 /** Writes the Event Horizon plugin file matching the installed OpenCode major. */
 export async function setupOpenCodeHooks(exec?: ExecVersionFn): Promise<OpenCodeInstallResult> {
+  assertPortNotBusy();
   const dir = getPluginDir();
   await fsp.mkdir(dir, { recursive: true });
   // Remove old .mjs version if present
@@ -189,7 +190,7 @@ export async function setupOpenCodeHooks(exec?: ExecVersionFn): Promise<OpenCode
 async function updateLegacyOpenCodeConfigHooks(): Promise<void> {
   const configPath = path.join(os.homedir(), '.opencode', 'config.json');
   const token = getAuthToken();
-  const baseUrl = `http://127.0.0.1:${PORT}/opencode`;
+  const baseUrl = `http://127.0.0.1:${EH_PORT}/opencode`;
   const authHeader = token ? `-H "Authorization: Bearer ${token}"` : '';
   try {
     const raw = await fsp.readFile(configPath, 'utf8');
@@ -199,7 +200,7 @@ async function updateLegacyOpenCodeConfigHooks(): Promise<void> {
     let changed = false;
     for (const entries of Object.values(hooks)) {
       for (const entry of entries) {
-        if (typeof entry.command === 'string' && entry.command.includes(`127.0.0.1:${PORT}/opencode`)) {
+        if (typeof entry.command === 'string' && pointsAtEh(entry.command, 'opencode')) {
           const newCmd = `curl -s -X POST ${baseUrl} -H "Content-Type: application/json" ${authHeader} --data-binary @-`;
           if (entry.command !== newCmd) {
             entry.command = newCmd;
@@ -223,7 +224,7 @@ export async function registerOpenCodeMcpServer(): Promise<void> {
   // v2.0.0: MCP URL no longer carries ?token=. OpenCode's MCP client
   // discovers auth via RFC 9728 .well-known/oauth-protected-resource and
   // obtains JWT access tokens through OAuth 2.1 client_credentials flow.
-  const mcpUrl = `http://127.0.0.1:${PORT}/mcp`;
+  const mcpUrl = `http://127.0.0.1:${EH_PORT}/mcp`;
 
   let config: Record<string, unknown> = {};
   try {

@@ -2,8 +2,9 @@
 // The installer substitutes the token placeholder below when it writes the plugin to disk.
 // No subprocesses: the token must never reach the process table via argv.
 
-const PORT = 28765;
-const BASE_URL = `http://127.0.0.1:${PORT}`;
+import { EH_PORT } from '../../../src/port';
+
+const BASE_URL = `http://127.0.0.1:${EH_PORT}`;
 const AUTH_TOKEN = '__EH_AUTH_TOKEN__';
 const TIMEOUT_MS = 2000;
 

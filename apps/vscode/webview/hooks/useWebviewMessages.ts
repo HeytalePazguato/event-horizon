@@ -197,7 +197,6 @@ export function useWebviewMessages(deps: WebviewMessageDeps): void {
           settings?: import('@event-horizon/ui').VisualSettings;
           achievementsEnabled?: boolean;
           animationSpeed?: number;
-          eventServerPort?: number;
           tourCompleted?: boolean;
           viewMode?: 'universe' | 'operations';
           fileLockingEnabled?: boolean;
@@ -208,7 +207,6 @@ export function useWebviewMessages(deps: WebviewMessageDeps): void {
         if (data.settings) store.setVisualSettings(data.settings);
         if (data.achievementsEnabled !== undefined) store.setAchievementsEnabled(data.achievementsEnabled);
         if (data.animationSpeed !== undefined) store.setAnimationSpeed(data.animationSpeed);
-        if (data.eventServerPort !== undefined) store.setEventServerPort(data.eventServerPort);
         if (data.tourCompleted !== undefined) store.setTourCompleted(data.tourCompleted);
         if (data.viewMode) store.setViewMode(data.viewMode);
         if (data.fileLockingEnabled !== undefined) store.setFileLockingEnabled(data.fileLockingEnabled);
