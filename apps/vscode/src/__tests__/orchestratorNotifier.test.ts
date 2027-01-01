@@ -12,6 +12,7 @@ function makePlan(overrides: Partial<PlanBoard>): PlanBoard {
     id: 'plan-1',
     name: 'Test',
     sourceFile: 't.md',
+    projectRoot: null,
     status: 'active',
     tasks: [],
     createdAt: 0,

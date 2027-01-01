@@ -134,7 +134,7 @@ export function setExtensionRoot(p: string): void {
 // ── File lock manager (extracted to lockManager.ts) ─────────────────────────
 import type { EventBridge } from './projectGraph/eventBridge.js';
 import { LockManager } from './lockManager.js';
-import { McpServer, FileActivityTracker } from './mcpServer.js';
+import { McpServer, FileActivityTracker, NO_PLAN_ID } from './mcpServer.js';
 import { PlanBoardManager } from './planBoard.js';
 import { MessageQueue } from './messageQueue.js';
 import { RoleManager } from './roleManager.js';
@@ -189,7 +189,7 @@ export const budgetManager = new BudgetManager();
  * Returns '' when nothing is waiting, so quiet turns inject nothing at all.
  * Only peer mail is announced — system notices are not worth a nudge.
  */
-export function buildInboxNotice(agentId: string, now = Date.now()): string {
+export async function buildInboxNotice(agentId: string, now = Date.now()): Promise<string> {
   const parts: string[] = [];
   const { peer, senders } = messageQueue.summarizeUnread(agentId);
   if (peer > 0) {
@@ -198,7 +198,7 @@ export function buildInboxNotice(agentId: string, now = Date.now()): string {
     parts.push(`[Event Horizon] You have ${peer} unread message${peer === 1 ? '' : 's'} `
       + `from ${from}${more}. Call eh_get_messages(agent_id: "${agentId}", kind: "peer") to read them.`);
   }
-  const knowledge = buildKnowledgeNotice(agentId, now);
+  const knowledge = buildKnowledgeNotice(agentId, now, await planIdForAgent(agentId));
   if (knowledge) parts.push(knowledge);
   return parts.join('\n\n');
 }
@@ -212,12 +212,12 @@ const knowledgeSent = new Map<string, Map<string, number>>();
 /** @internal — exposed for testing only. */
 export function _resetKnowledgeSent(): void { knowledgeSent.clear(); }
 
-/** The plan an agent works on: one where it holds a task, else the active plan. */
-function planIdForAgent(agentId: string): string | undefined {
-  for (const plan of planBoardManager.getAllPlans()) {
-    if (plan.tasks.some((t) => t.assignee === agentId)) return plan.id;
-  }
-  return planBoardManager.getPlan()?.id;
+/** The agent's default plan. The MCP server knows the agent's folder, and so its project. */
+async function planIdForAgent(agentId: string): Promise<string | undefined> {
+  const plan = mcpServer
+    ? await mcpServer.defaultPlanFor(agentId)
+    : planBoardManager.getDefaultPlan(agentId, null);
+  return plan?.id;
 }
 
 /**
@@ -229,8 +229,8 @@ function planIdForAgent(agentId: string): string | undefined {
  * entries, entries the agent wrote itself, and auto-seeded instruction files
  * (those are already in the agent's own context).
  */
-function buildKnowledgeNotice(agentId: string, now: number): string {
-  const { workspace, plan } = sharedKnowledge.getAllEntries(planIdForAgent(agentId));
+function buildKnowledgeNotice(agentId: string, now: number, planId = NO_PLAN_ID): string {
+  const { workspace, plan } = sharedKnowledge.getAllEntries(planId);
   const sent = knowledgeSent.get(agentId) ?? new Map<string, number>();
   const fresh = [...workspace, ...plan]
     .filter((e) => e.source !== 'auto'
@@ -271,6 +271,10 @@ function buildKnowledgeNotice(agentId: string, now: number): string {
 export let webviewSelectedPlanId: string | null = null;
 export function setWebviewSelectedPlanId(id: string | null): void {
   webviewSelectedPlanId = id;
+}
+/** The plan whose knowledge the tab shows: the selected one, else the active one. */
+export function webviewPlanId(): string | undefined {
+  return webviewSelectedPlanId ?? planBoardManager.getPlan()?.id;
 }
 export const traceStore = new TraceStore();
 export const modelTierManager = new ModelTierManager();
@@ -785,7 +789,7 @@ export function handleRequest(req: http.IncomingMessage, res: http.ServerRespons
         if (route === '/claude/inbox') {
           // The body is injected into the agent's context by the hook, so it is
           // plain prose, not JSON — and empty when there is nothing waiting.
-          send(200, buildInboxNotice(event.agentId));
+          return buildInboxNotice(event.agentId).then((notice) => send(200, notice));
         } else if (route === '/claude') {
           send(200, '');
         } else {

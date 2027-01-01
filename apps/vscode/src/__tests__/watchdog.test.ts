@@ -50,6 +50,7 @@ function makePlans(assignments: Array<{ agentId: string; taskId: string; status?
     id: 'p',
     name: 'P',
     sourceFile: 'p.md',
+    projectRoot: null,
     status: 'active',
     tasks: assignments.map((a) => ({
       id: a.taskId,

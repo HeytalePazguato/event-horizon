@@ -12,6 +12,163 @@ import { RoleManager } from '../roleManager.js';
 import { AgentProfiler } from '../agentProfiler.js';
 import { SharedKnowledgeStore } from '../sharedKnowledge.js';
 
+// ── Inline plan IDs, project and default plan ────────────────────────────────
+
+describe('PlanBoardManager inline plans', () => {
+  const md = '# Fix the Login!\n- [ ] 1.1 A\n- [ ] 1.2 B';
+  let manager: PlanBoardManager;
+
+  beforeEach(() => {
+    manager = new PlanBoardManager();
+  });
+
+  it('keeps two inline plans with the same title side by side', () => {
+    const first = manager.loadPlan(md, 'inline');
+    manager.claimTask('1.1', 'agent-a');
+    const second = manager.loadPlan(md, 'inline');
+    const third = manager.loadPlan(md, 'inline');
+    expect([first.id, second.id, third.id]).toEqual([
+      'inline-fix-the-login', 'inline-fix-the-login-2', 'inline-fix-the-login-3',
+    ]);
+    expect(manager.getAllPlans()).toHaveLength(3);
+    expect(manager.getPlan(first.id)!.tasks[0].assignee).toBe('agent-a');
+  });
+
+  it('keeps a restored `inline` board when new inline content is loaded', () => {
+    const old = { ...parsePlanMarkdown(md, 'inline'), id: 'inline' };
+    manager.restore([old]);
+    const loaded = manager.loadPlan(md, 'inline');
+    expect(loaded.id).toBe('inline-fix-the-login');
+    expect(manager.getPlan('inline')).toBe(old);
+    expect(manager.getAllPlans()).toHaveLength(2);
+  });
+
+  it('rebinds an inline plan by its new ID', () => {
+    const plan = manager.loadPlan(md, 'inline');
+    const res = manager.rebindPlan(plan.id, md, '/ws/plan.md', '/ws');
+    expect(res.applied).toBe(true);
+    expect(res.board!.id).toBe(plan.id);
+    expect(res.board!.projectRoot).toBe('/ws');
+  });
+});
+
+describe('PlanBoardManager projectRoot', () => {
+  const md = '# P\n- [ ] 1.1 A';
+  const edited = md + '\n- [ ] 1.2 B';
+  let manager: PlanBoardManager;
+
+  beforeEach(() => {
+    manager = new PlanBoardManager();
+  });
+
+  it('is stored on load and defaults to null', () => {
+    expect(manager.loadPlan(md, '/ws/a.md', 'orch', '/ws').projectRoot).toBe('/ws');
+    expect(manager.loadPlan(md, 'inline').projectRoot).toBeNull();
+    expect(manager.loadOrMergePlan(md, 'inline', undefined, '/ws').board.projectRoot).toBe('/ws');
+  });
+
+  it('survives a merge, a file change and a rebind', () => {
+    const plan = manager.loadPlan(md, '/ws/a.md', 'orch', '/ws');
+    expect(manager.loadOrMergePlan(edited, '/ws/a.md', 'orch', '/other').board.projectRoot).toBe('/ws');
+    manager.applyFileChange(plan.id, md, 'orch');
+    expect(manager.getPlan(plan.id)!.projectRoot).toBe('/ws');
+
+    const inline = manager.loadPlan(md, 'inline', 'orch', '/ws');
+    expect(manager.rebindPlan(inline.id, edited, '/ws/b.md').board!.projectRoot).toBe('/ws');
+  });
+
+  it('is filled in by a merge, even one that changes no task', () => {
+    const plan = manager.loadPlan(md, '/ws/a.md');
+    const rev = plan.revision;
+    const res = manager.loadOrMergePlan(md, '/ws/a.md', undefined, '/ws');
+    expect(res.board.projectRoot).toBe('/ws');
+    expect(res.board.revision).toBe(rev + 1);
+  });
+
+  it('is null on a restored board that lacks it', () => {
+    const old: Partial<ReturnType<typeof parsePlanMarkdown>> = parsePlanMarkdown(md, '/ws/a.md');
+    delete old.projectRoot;
+    manager.restore([old as ReturnType<typeof parsePlanMarkdown>]);
+    expect(manager.getAllPlans()[0].projectRoot).toBeNull();
+  });
+});
+
+describe('PlanBoardManager.getDefaultPlan', () => {
+  let manager: PlanBoardManager;
+
+  function load(name: string, updatedAt: number, projectRoot: string | null, orchestrator?: string, sourceFile = 'inline') {
+    const plan = manager.loadPlan(`# ${name}\n- [ ] 1.1 A\n- [ ] 1.2 B`, sourceFile, orchestrator, projectRoot);
+    plan.lastUpdatedAt = updatedAt;
+    return plan;
+  }
+
+  beforeEach(() => {
+    manager = new PlanBoardManager();
+  });
+
+  it('prefers the plan where the agent holds a task', () => {
+    const held = load('held', 1, '/other');
+    manager.claimTask('1.1', 'me', undefined, held.id);
+    held.lastUpdatedAt = 1;
+    load('orchestrated', 2, '/ws', 'me');
+    load('project', 3, '/ws');
+    expect(manager.getDefaultPlan('me', '/ws')).toBe(held);
+    manager.updateTask('1.1', 'me', 'in_progress', undefined, undefined, held.id);
+    expect(manager.getDefaultPlan('me', '/ws')).toBe(held);
+  });
+
+  it('then the latest plan the agent orchestrates', () => {
+    load('old', 1, '/ws', 'me');
+    const latest = load('new', 2, '/other', 'me');
+    load('project', 3, '/ws');
+    expect(manager.getDefaultPlan('me', '/ws')).toBe(latest);
+  });
+
+  it('then the latest plan of the same project, not a newer one of another', () => {
+    load('old', 1, '/ws');
+    const latest = load('new', 2, '/ws/sub/..');
+    load('other', 3, '/other', 'someone');
+    load('nested', 4, '/ws/nested');
+    load('unknown', 5, null);
+    expect(manager.getDefaultPlan('me', '/ws')).toBe(latest);
+  });
+
+  it('returns null otherwise', () => {
+    load('other', 1, '/other');
+    expect(manager.getDefaultPlan('me', '/ws')).toBeNull();
+    expect(manager.getDefaultPlan('me', null)).toBeNull();
+  });
+
+  it('never returns archived plans, and completed ones only without an active one', () => {
+    const active = load('active', 1, '/ws');
+    const completed = load('completed', 2, '/ws');
+    completed.status = 'completed';
+    const archived = load('archived', 3, '/ws', 'me');
+    archived.status = 'archived';
+    expect(manager.getDefaultPlan('me', '/ws')).toBe(active);
+    active.status = 'archived';
+    expect(manager.getDefaultPlan('me', '/ws')).toBe(completed);
+  });
+
+  it('breaks ties independently of load order', () => {
+    const b = load('b', 1, '/ws');
+    const a = load('a', 1, '/ws');
+    a.createdAt = b.createdAt = 1;
+    expect(manager.getDefaultPlan('me', '/ws')).toBe(a);
+  });
+
+  it('matches a restored plan whose source file lies inside the project', () => {
+    const restored = load('restored', 1, null, undefined, '/ws/docs/plan.md');
+    load('sibling', 2, null, undefined, '/ws-2/plan.md');
+    load('parent', 3, null, undefined, '/plan.md');
+    load('relative', 4, null, undefined, 'plan.md');
+    expect(manager.getDefaultPlan('me', '/ws')).toBe(restored);
+    if (process.platform === 'win32') {
+      expect(manager.getDefaultPlan('me', '/WS/')).toBe(restored);
+    }
+  });
+});
+
 // ── Markdown Parser ─────────────────────────────────────────────────────────
 
 describe('parsePlanMarkdown', () => {
