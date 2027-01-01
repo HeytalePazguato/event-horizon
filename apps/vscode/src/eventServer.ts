@@ -22,6 +22,8 @@ import {
   handleAuthorize as oauthHandleAuthorize,
   validateAccessToken,
 } from './mcpOAuth.js';
+import { REPORT_ID } from './hookOutbox.js';
+import { LINK_SERVER_OPTIONS, type HostLink } from './session/hostLink';
 
 export const MAX_BODY_BYTES = 1_048_576;
 export const RATE_LIMIT_RPS = 200;
@@ -78,6 +80,117 @@ export function onProjectGraphLifecycleReady(handler: LifecycleReadyHandler): { 
       if (idx !== -1) lifecycleReadyHandlers.splice(idx, 1);
     },
   };
+}
+
+// ── Shared session ──
+let serving = true;
+let commitBarrier: (() => Promise<void>) | null = null;
+let hostLink: HostLink | null = null;
+
+/**
+ * While false, every agent route answers 503, which makes hooks store their
+ * reports. Only the window link and public documents answer. Call it before
+ * `startEventServer` when the state is not ready yet; `stopEventServer` sets it
+ * back to true.
+ */
+export function setServing(value: boolean): void {
+  serving = value;
+}
+
+/** Awaited before the answers of /mcp, /lock and /claude/inbox. `stopEventServer` removes it. */
+export function setCommitBarrier(barrier: (() => Promise<void>) | null): void {
+  commitBarrier = barrier;
+}
+
+/**
+ * The link that gets the sockets of /session. Set it before `startEventServer`,
+ * so that windows can join from the first moment. `stopEventServer` removes it,
+ * but does not close it.
+ */
+export function setHostLink(link: HostLink | null): void {
+  hostLink = link;
+}
+
+/** An agent always gets its answer, also when the other windows could not confirm. */
+async function passCommitBarrier(): Promise<void> {
+  try {
+    await commitBarrier?.();
+  } catch (err) {
+    console.warn('[Event Horizon] The commit barrier failed:', err);
+  }
+}
+
+// ── Hook reports ──
+const MAX_SEEN_REPORTS = 10_000;
+const REPORT_EVENT_PREFIX = 'report-';
+/** IDs of the latest events that came from hook reports, oldest first. */
+const seenReports = new Set<string>();
+
+/**
+ * Remembers reports that another window has processed. Takes the IDs of any
+ * events; those that did not come from a hook report are ignored.
+ */
+export function markReportsSeen(eventIds: Iterable<string>): void {
+  for (const id of eventIds) {
+    if (!id.startsWith(REPORT_EVENT_PREFIX)) continue;
+    seenReports.delete(id);
+    seenReports.add(id);
+    if (seenReports.size > MAX_SEEN_REPORTS) seenReports.delete(seenReports.values().next().value!);
+  }
+}
+
+/** Event IDs of the reports processed last, oldest first. */
+export function getSeenReports(): string[] {
+  return [...seenReports];
+}
+
+/** @internal — exposed for testing only. */
+export function _clearSeenReports(): void {
+  seenReports.clear();
+}
+
+function mapReport(route: string, body: unknown): AgentEvent | null {
+  switch (route) {
+    case '/claude':
+    case '/claude/inbox': return mapClaudeHookToEvent(body);
+    case '/copilot': return mapCopilotHookToEvent(body);
+    case '/opencode': return mapOpenCodeToEvent(body);
+    case '/cursor': return mapCursorHookToEvent(body);
+    default: return null;
+  }
+}
+
+/**
+ * Processes a hook report once, however often it arrives. Returns the ID of its
+ * agent ('' for most repeated reports), or null when it has no meaning here.
+ */
+function processReport(cb: EventServerCallbacks, route: string, body: unknown, id: string | null, reportedAt?: number): string | null {
+  const eventId = id && REPORT_EVENT_PREFIX + id;
+  const repeated = eventId !== null && seenReports.has(eventId);
+  // OpenCode's mapper counts tokens, so a repeated report must not reach it.
+  if (repeated && route !== '/claude/inbox') return '';
+  const receivedAt = Date.now();
+  const event = mapReport(route, body);
+  if (!event) return null;
+  if (repeated) return event.agentId;
+  if (reportedAt !== undefined && event.timestamp >= receivedAt) event.timestamp = Math.min(reportedAt, receivedAt);
+  if (eventId) {
+    event.id = eventId;
+    markReportsSeen([eventId]);
+  }
+  cb.onEvent(event);
+  activeBridge?.ingestEvent(event);
+  return event.agentId;
+}
+
+/**
+ * Processes a stored report; pass it to `drainOutbox`. Works while not serving
+ * and has no rate limit.
+ * Rejects before `startEventServer`, so that the report stays stored.
+ */
+export async function deliverStoredReport(route: string, id: string, payload: unknown, reportedAt: number): Promise<void> {
+  if (!callbacks) throw new Error('The event server is not running');
+  processReport(callbacks, `/${route}`, payload, id, reportedAt);
 }
 
 // ── WebSocket state ──
@@ -486,7 +599,8 @@ export function parseBody(req: http.IncomingMessage): Promise<unknown> {
       if (settled) return;
       settled = true;
       try {
-        const body = Buffer.concat(chunks).toString('utf8');
+        // PowerShell can put a byte-order mark before the payload.
+        const body = Buffer.concat(chunks).toString('utf8').replace(/^\uFEFF/, '');
         rawBodies.set(req, body);
         if (!body) { resolve({}); return; }
         const contentType = String(req.headers['content-type'] ?? '').toLowerCase();
@@ -526,6 +640,10 @@ function constantTimeEquals(a: string, b: string): boolean {
   return crypto.timingSafeEqual(ab, bb);
 }
 
+const RETRY_SOON = { 'Retry-After': '1' };
+const PUBLIC_DOCUMENTS = ['/.well-known/oauth-authorization-server', '/logo.png'];
+const REPORTING_ROUTES = ['/claude', '/claude/inbox', '/copilot', '/opencode', '/cursor'];
+
 export function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): void {
   const send = (status: number, body: string, extraHeaders: Record<string, string> = {}) => {
     if (!res.headersSent) {
@@ -534,15 +652,16 @@ export function handleRequest(req: http.IncomingMessage, res: http.ServerRespons
     }
   };
 
+  /** Answers before the body arrives, then reads it unused: a reset connection would hide the answer. */
+  const refuse = (status: number, error: string, extraHeaders?: Record<string, string>) => {
+    send(status, JSON.stringify({ error }), extraHeaders);
+    req.on('error', () => {});
+    req.setTimeout(REQUEST_TIMEOUT_MS, () => req.destroy());
+    req.resume();
+  };
+
   if (!req.url?.startsWith('/')) {
     send(404, JSON.stringify({ error: 'Not found' }));
-    return;
-  }
-
-  // Rate limit by remote address (applied uniformly to all requests)
-  const addr = req.socket.remoteAddress ?? '127.0.0.1';
-  if (isRateLimited(addr)) {
-    send(429, JSON.stringify({ error: 'Too many requests' }));
     return;
   }
 
@@ -550,11 +669,25 @@ export function handleRequest(req: http.IncomingMessage, res: http.ServerRespons
   const method = req.method ?? 'GET';
   const issuer = getIssuer(req);
 
-  // ── Public OAuth discovery (GET) ──────────────────────────────────────
+  // Other windows recognise Event Horizon by this document, so it always answers.
   if (method === 'GET' && route === '/.well-known/oauth-protected-resource') {
     send(200, JSON.stringify(buildProtectedResourceMetadata(issuer)));
     return;
   }
+  // Before the rate limit, which counts only requests that get an answer.
+  if (!serving && !(method === 'GET' && PUBLIC_DOCUMENTS.includes(route))) {
+    refuse(503, 'Not ready', RETRY_SOON);
+    return;
+  }
+
+  // Rate limit by remote address (applied uniformly to all requests)
+  const addr = req.socket.remoteAddress ?? '127.0.0.1';
+  if (isRateLimited(addr)) {
+    refuse(429, 'Too many requests', RETRY_SOON);
+    return;
+  }
+
+  // ── Public OAuth discovery (GET) ──────────────────────────────────────
   if (method === 'GET' && route === '/.well-known/oauth-authorization-server') {
     send(200, JSON.stringify(buildAuthorizationServerMetadata(issuer)));
     return;
@@ -631,8 +764,18 @@ export function handleRequest(req: http.IncomingMessage, res: http.ServerRespons
     return;
   }
 
+  if (Number(req.headers['content-length']) > MAX_BODY_BYTES) {
+    refuse(413, 'Payload too large');
+    return;
+  }
+
   parseBody(req)
     .then((body) => {
+      if (!serving) {
+        send(503, JSON.stringify({ error: 'Not ready' }), RETRY_SOON);
+        return;
+      }
+
       // ── OAuth endpoints ────────────────────────────────────────────────
       if (route === '/oauth/register') {
         if (!authToken) {
@@ -690,8 +833,11 @@ export function handleRequest(req: http.IncomingMessage, res: http.ServerRespons
           return;
         }
         mcpServer.handleRequest(body)
-          .then((response) => send(200, JSON.stringify(response)))
-          .catch(() => send(500, JSON.stringify({ jsonrpc: '2.0', error: { code: -32603, message: 'Internal error' }, id: null })));
+          .then(
+            (response) => [200, JSON.stringify(response)] as const,
+            () => [500, JSON.stringify({ jsonrpc: '2.0', error: { code: -32603, message: 'Internal error' }, id: null })] as const,
+          )
+          .then(async ([status, text]) => { await passCommitBarrier(); send(status, text); });
         return;
       }
 
@@ -702,6 +848,8 @@ export function handleRequest(req: http.IncomingMessage, res: http.ServerRespons
         const filePath = b.filePath as string;
         const agentId = b.agentId as string;
         const agentName = (b.agentName as string) ?? agentId;
+        const answer = (status: number, result: unknown) =>
+          passCommitBarrier().then(() => send(status, JSON.stringify(result)));
 
         if (!filePath || !agentId) {
           send(400, JSON.stringify({ error: 'Missing filePath or agentId' }));
@@ -710,8 +858,7 @@ export function handleRequest(req: http.IncomingMessage, res: http.ServerRespons
 
         if (action === 'release') {
           lockManager.release(filePath, agentId);
-          send(200, JSON.stringify({ released: true }));
-          return;
+          return answer(200, { released: true });
         }
 
         if (action === 'query') {
@@ -720,16 +867,14 @@ export function handleRequest(req: http.IncomingMessage, res: http.ServerRespons
           // may be answered with its digest (deny once, see readInterception.ts).
           if (result.allowed) {
             const intercept = readInterceptor.decide(agentId, filePath, typeof b.toolName === 'string' ? b.toolName : undefined);
-            if (intercept) { send(200, JSON.stringify(intercept)); return; }
+            if (intercept) return answer(200, intercept);
           }
-          send(result.allowed ? 200 : 409, JSON.stringify(result));
-          return;
+          return answer(result.allowed ? 200 : 409, result);
         }
 
         // Default: check + acquire
         const result = lockManager.acquire(filePath, agentId, agentName, b.reason as string | undefined);
-        send(result.allowed ? 200 : 409, JSON.stringify(result));
-        return;
+        return answer(result.allowed ? 200 : 409, result);
       }
 
       // GET /lock/status — list all active locks (for UI)
@@ -738,16 +883,12 @@ export function handleRequest(req: http.IncomingMessage, res: http.ServerRespons
         return;
       }
 
-      let event: AgentEvent | null = null;
-      if (route === '/claude' || route === '/claude/inbox') {
-        event = mapClaudeHookToEvent(body);
-      } else if (route === '/copilot') {
-        event = mapCopilotHookToEvent(body);
-      } else if (route === '/opencode') {
-        event = mapOpenCodeToEvent(body);
-      } else if (route === '/cursor') {
-        event = mapCursorHookToEvent(body);
+      let agentId: string | null = null;
+      if (REPORTING_ROUTES.includes(route)) {
+        const header = req.headers['x-eh-report-id'];
+        agentId = processReport(cb, route, body, typeof header === 'string' && REPORT_ID.test(header) ? header : null);
       } else if (route === '/events' && typeof body === 'object' && body !== null) {
+        let event: AgentEvent | null;
         const b = body as Record<string, unknown>;
         const eventType = typeof b.type === 'string' ? b.type : '';
         if (
@@ -782,15 +923,21 @@ export function handleRequest(req: http.IncomingMessage, res: http.ServerRespons
         } else {
           event = mapOpenCodeToEvent(body);
         }
+        if (event) {
+          cb.onEvent(event);
+          activeBridge?.ingestEvent(event);
+          agentId = event.agentId;
+        }
       }
 
-      if (event) {
-        cb.onEvent(event);
-        activeBridge?.ingestEvent(event);
+      if (agentId !== null) {
         if (route === '/claude/inbox') {
           // The body is injected into the agent's context by the hook, so it is
           // plain prose, not JSON — and empty when there is nothing waiting.
-          return buildInboxNotice(event.agentId).then((notice) => send(200, notice));
+          return buildInboxNotice(agentId).then(async (notice) => {
+            await passCommitBarrier();
+            send(200, notice);
+          });
         } else if (route === '/claude') {
           send(200, '');
         } else {
@@ -830,7 +977,23 @@ export function setAuthToken(token: string): void {
   authToken = token;
 }
 
-export async function startEventServer(cbs: EventServerCallbacks, port = EH_PORT, eventBridge?: EventBridge): Promise<number> {
+let starting: Promise<number> | null = null;
+let stopping: Promise<void> | null = null;
+/** Counts the calls of stopEventServer, which also ends a start that is still running. */
+let stops = 0;
+
+export function startEventServer(cbs: EventServerCallbacks, port = EH_PORT, eventBridge?: EventBridge): Promise<number> {
+  const start = bindEventServer(cbs, port, eventBridge);
+  starting = start;
+  const done = () => { if (starting === start) starting = null; };
+  start.then(done, done);
+  return start;
+}
+
+async function bindEventServer(cbs: EventServerCallbacks, port: number, eventBridge: EventBridge | undefined): Promise<number> {
+  const stopsBefore = stops;
+  if (stopping) await stopping;
+  if (stops !== stopsBefore) throw new Error('The event server was stopped');
   callbacks = cbs;
   activeBridge = eventBridge ?? null;
   if (server) return boundPort;
@@ -841,29 +1004,42 @@ export async function startEventServer(cbs: EventServerCallbacks, port = EH_PORT
     socket.on('close', () => activeSockets.delete(socket));
   });
 
+  const linkServer = new WebSocketServer(LINK_SERVER_OPTIONS);
+  srv.on('upgrade', (req, socket, head) => {
+    // Without a listener, a connection that breaks here would end the extension host.
+    socket.on('error', () => {});
+    const refuse = (status: string, headers = '') =>
+      socket.end(`HTTP/1.1 ${status}\r\n${headers}Connection: close\r\nContent-Length: 0\r\n\r\n`, () => socket.destroy());
+    const route = req.url?.split('?')[0];
+
+    if (route === '/session') {
+      // Web pages send an Origin and agents their token. Windows send neither and prove that they know the window key.
+      if (req.headers.origin !== undefined) return refuse('403 Forbidden');
+      if (req.headers.authorization !== undefined) return refuse('401 Unauthorized');
+      const link = hostLink;
+      if (!link) return refuse('503 Service Unavailable');
+      linkServer.handleUpgrade(req, socket, head, (ws) => link.accept(ws, socket));
+      return;
+    }
+
+    const agents = wss;
+    if (route !== '/ws' || !agents) {
+      socket.destroy();
+      return;
+    }
+    if (!serving) return refuse('503 Service Unavailable', 'Retry-After: 1\r\n');
+    // Startup token via Authorization: Bearer header only.
+    const bearer = extractBearer(req.headers['authorization']);
+    if (authToken !== null && (bearer === null || !constantTimeEquals(bearer, authToken))) {
+      return refuse('401 Unauthorized');
+    }
+    agents.handleUpgrade(req, socket, head, (ws) => agents.emit('connection', ws, req));
+  });
+
   // ── WebSocket server on /ws path ──
   const wsEnabled = vscode.workspace.getConfiguration('eventHorizon').get<boolean>('websocket.enabled', true);
   if (wsEnabled) {
     wss = new WebSocketServer({ noServer: true });
-
-    srv.on('upgrade', (req, socket, head) => {
-      // Only upgrade on /ws path
-      if (!req.url || req.url.split('?')[0] !== '/ws') {
-        socket.destroy();
-        return;
-      }
-      // Verify startup token via Authorization: Bearer header only.
-      const bearer = extractBearer(req.headers['authorization']);
-      const ok = authToken === null || (bearer !== null && constantTimeEquals(bearer, authToken));
-      if (!ok) {
-        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
-        socket.destroy();
-        return;
-      }
-      wss!.handleUpgrade(req, socket, head, (ws) => {
-        wss!.emit('connection', ws, req);
-      });
-    });
 
     wss.on('connection', (ws) => {
       wsClients.add(ws);
@@ -878,6 +1054,10 @@ export async function startEventServer(cbs: EventServerCallbacks, port = EH_PORT
         try {
           const data = JSON.parse(String(raw));
           if (data && typeof data === 'object' && data.type && data.agentId) {
+            if (!serving) {
+              ws.send(JSON.stringify({ ok: false, id: data.id, error: 'Not ready' }));
+              return;
+            }
             // Treat as raw AgentEvent
             if (callbacks) callbacks.onEvent(data as AgentEvent);
             activeBridge?.ingestEvent(data as AgentEvent);
@@ -904,6 +1084,10 @@ export async function startEventServer(cbs: EventServerCallbacks, port = EH_PORT
 
   try {
     await tryListenOnPort(srv, port);
+    if (stops !== stopsBefore) {
+      await new Promise((resolve) => srv.close(resolve));
+      throw new Error('The event server was stopped');
+    }
   } catch (err) {
     wss?.close();
     wss = null;
@@ -924,7 +1108,21 @@ export async function startEventServer(cbs: EventServerCallbacks, port = EH_PORT
   return boundPort;
 }
 
-export function stopEventServer(): void {
+/**
+ * Ends all connections and resolves when the port is free. Everything but the
+ * port is released before this function returns.
+ */
+export function stopEventServer(): Promise<void> {
+  stops++;
+  const closing = releaseServer();
+  const unfinished = Promise.all([stopping, closing, starting?.catch(() => {})]);
+  const stop = unfinished.then(() => { if (stopping === stop) stopping = null; });
+  stopping = stop;
+  return stop;
+}
+
+function releaseServer(): Promise<void> | null {
+  let closing: Promise<void> | null = null;
   // Close WebSocket connections
   if (wss) {
     for (const client of wsClients) {
@@ -941,17 +1139,22 @@ export function stopEventServer(): void {
   wsBroadcastBuffer = [];
 
   if (server) {
-    // Destroy active connections so the port is released immediately
+    const srv = server;
+    server = null;
+    closing = new Promise((resolve) => srv.close(() => resolve()));
+    // closeAllConnections() would leave out the WebSockets.
     for (const socket of activeSockets) socket.destroy();
     activeSockets.clear();
-    server.close();
-    server = null;
   }
+  serving = true;
+  commitBarrier = null;
+  hostLink = null;
   callbacks = null;
   activeBridge = null;
   authToken = null;
   setPortBusy(false);
   rateCounts.clear();
+  return closing;
 }
 
 /** Broadcast an event notification to all connected WebSocket clients (debounced at 100ms). */

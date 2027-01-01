@@ -7,8 +7,7 @@
  *
  * Does NOT touch ~/.claude/settings.json — that is exclusively for Claude Code.
  *
- * On Windows, VS Code runs hook commands through PowerShell. We use `curl.exe`
- * (bypasses PS alias) and quote `"@-"` (prevents splatting interpretation).
+ * The hooks run a script of ~/.event-horizon (see hookScripts.ts).
  */
 
 import * as vscode from 'vscode';
@@ -17,6 +16,7 @@ import * as path from 'path';
 import * as os from 'os';
 import { getAuthToken } from './eventServer.js';
 import { EH_PORT, assertPortNotBusy, pointsAtEh } from './port.js';
+import { hookScriptsCurrent, reportCommand, runsHookScript, writeHookScripts } from './hookScripts.js';
 
 const HOOKS_DIR = path.join(os.homedir(), '.event-horizon');
 const HOOKS_FILE = path.join(HOOKS_DIR, 'copilot-hooks.json');
@@ -40,25 +40,13 @@ const EH_HOOK_EVENTS = [
   'Notification',
 ] as const;
 
-/**
- * Build a curl command that works in both bash and PowerShell.
- * - `curl.exe` bypasses the PowerShell `curl` → `Invoke-WebRequest` alias
- * - `"@-"` prevents PowerShell from interpreting `@-` as a splatting operator
- */
-function buildCurlCommand(): string {
-  const token = getAuthToken();
-  const authHeader = token ? `-H "Authorization: Bearer ${token}"` : '';
-  return `curl.exe -s -X POST http://127.0.0.1:${EH_PORT}/copilot -H "Content-Type: application/json" ${authHeader} --data-binary "@-"`;
+/** See buildEhCommand in setupHooks.ts for PermissionRequest. */
+function expectedCommandFor(event: string): string {
+  return reportCommand(HOOKS_DIR, 'copilot', event !== 'PermissionRequest');
 }
 
 function isEhCommand(cmd: string): boolean {
-  return pointsAtEh(cmd, 'copilot');
-}
-
-function isCurrentEhCommand(cmd: string): boolean {
-  // Legacy commands with ?token= are not current (v2.0.0 breaking change).
-  if (cmd.includes('?token=')) return false;
-  return cmd === buildCurlCommand();
+  return runsHookScript(cmd) || pointsAtEh(cmd, 'copilot');
 }
 
 /** Register our hooks file in VS Code's chat.hookFilesLocations user setting. */
@@ -107,17 +95,16 @@ export async function hasStaleCopilotHooks(): Promise<boolean> {
     const config = JSON.parse(raw) as Record<string, unknown>;
     const hooks = (config.hooks ?? {}) as Record<string, unknown[]>;
     let hasAny = false;
-    let hasCurrent = false;
     for (const event of EH_HOOK_EVENTS) {
       const entries = (hooks[event] ?? []) as Array<Record<string, unknown>>;
       for (const h of entries) {
         if (typeof h.command === 'string' && isEhCommand(h.command)) {
           hasAny = true;
-          if (isCurrentEhCommand(h.command)) hasCurrent = true;
+          if (h.command !== expectedCommandFor(event)) return true;
         }
       }
     }
-    return hasAny && !hasCurrent;
+    return hasAny && !(await hookScriptsCurrent(HOOKS_DIR, EH_PORT, getAuthToken()));
   } catch {
     return false;
   }
@@ -139,13 +126,12 @@ export async function removeCopilotHooks(): Promise<void> {
 
 export async function setupCopilotHooks(): Promise<void> {
   assertPortNotBusy();
-  const currentCmd = buildCurlCommand();
   const hooks: Record<string, Array<Record<string, unknown>>> = {};
   for (const event of EH_HOOK_EVENTS) {
-    hooks[event] = [{ type: 'command', command: currentCmd }];
+    hooks[event] = [{ type: 'command', command: expectedCommandFor(event) }];
   }
 
-  await fsp.mkdir(HOOKS_DIR, { recursive: true });
+  await writeHookScripts(HOOKS_DIR, EH_PORT, getAuthToken());
   await fsp.writeFile(HOOKS_FILE, JSON.stringify({ hooks }, null, 2), 'utf8');
   await ensureHooksLocationRegistered();
 }
