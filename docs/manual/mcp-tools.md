@@ -1,8 +1,8 @@
 # MCP Tools Reference
 
-Event Horizon exposes **50 coordination tools** to your agents through an MCP server that is auto-registered when you [connect an agent](getting-started.md#3-connect-an-agent). Agents call these tools directly; you rarely invoke them by hand — the [bundled skills](skills.md) wrap the common workflows.
+Event Horizon exposes **54 coordination tools** to your agents through an MCP server that is auto-registered when you [connect an agent](getting-started.md#3-connect-an-agent). Agents call these tools directly; you rarely invoke them by hand — the [bundled skills](skills.md) wrap the common workflows.
 
-This page documents all 50, grouped by category. Every tool name is prefixed `eh_`.
+This page documents all 54, grouped by category. Every tool name is prefixed `eh_`.
 
 !!! info "You don't need to memorize these"
     Skills exist precisely so agents (and you) don't have to. Reach for this reference when you're writing a custom skill, debugging an agent's behaviour, or want to understand exactly what a skill is doing under the hood.
@@ -20,7 +20,18 @@ Coordinate file access between agents. See [File Locking](file-locking.md).
 | `eh_release_lock` | Release a lock the agent holds |
 | `eh_wait_for_unlock` | Block until a locked file becomes available |
 | `eh_list_agents` | List all currently connected agents |
-| `eh_file_activity` | Get file activity (who touched what) since a timestamp |
+| `eh_file_activity` | Get file activity (who touched what) of your workspace, newest first; `sinceMs`, `file_path` and `limit` narrow it |
+| `eh_get_cached_read` | Get the content of a file that another agent has already read, if it is in the shared read cache. A long file comes in parts |
+
+---
+
+## Projects and `cwd`
+
+All windows share one session, so tools work within the [project of the calling agent](windows-and-projects.md#projects-and-workspaces). Plan, knowledge and graph tools accept `cwd`, the absolute path of your project folder, for the case that Event Horizon does not know it.
+
+`eh_search_events`, `eh_file_activity`, `eh_get_traces` and `eh_get_cached_read` return results of your own workspace. Pass `project` with the name or folder of another project to read that one. Their answers describe each agent once under `agents`, and paths count from `relativeTo`.
+
+Agents of other workspaces may read a project and send messages, but not change it. A refused call returns an error that says so. See [Access between projects](windows-and-projects.md#access-between-projects).
 
 ---
 
@@ -37,7 +48,7 @@ Create and work [coordination plans](orchestration.md#plans).
 | `eh_claim_task` | Atomically claim a task — no other agent can take it |
 | `eh_update_task` | Update one or more tasks' status and notes (`task_ids` batches); `aborted` confirms a cancellation |
 | `eh_cancel_task` | Cancel a task (orchestrator only); the assignee confirms with `aborted` |
-| `eh_verify_task` | Run a task's verify command to confirm it works |
+| `eh_verify_task` | Run a task's verify command to confirm it works. The [user is asked](orchestration.md#verify-commands) before a command runs for the first time |
 | `eh_retry_task` | Retry a failed task (with [model escalation](budget.md#tiered-model-selection)) |
 | `eh_recommend_task` | Get scored task recommendations for an agent |
 | `eh_archive_plan` | Archive a completed plan |
@@ -51,7 +62,7 @@ Pass the plan's markdown file by `file_path`:
 eh_load_plan(agent_id: "...", file_path: "docs/plans/release-plan.md")
 ```
 
-- **Workspace only.** The path is relative to a workspace folder, or absolute inside one. Paths outside the workspace folders are refused, and the file must have a `.md` extension.
+- **Project files only.** A relative path is looked up in the agent's working directory, then its project, then the open folders. The file must be inside an open folder or the agent's own project (git worktrees included) and have a `.md` extension.
 - **Watched.** Event Horizon watches the file and picks up every save. You do not need to call `eh_load_plan` again after editing it.
 - **Re-loading merges.** Loading a path that is already loaded merges by task ID. Claims, assignees, and notes are kept, so reloading never wipes live work.
 - **`content` is a legacy fallback.** It is only used when no file exists. When `file_path` is given, `content` is ignored.
@@ -153,7 +164,7 @@ event-horizon-claude-104733
 event-horizon-claude-143022
 ```
 
-The project half comes from the VS Code workspace folder containing the agent's working directory, so an agent running in `event-horizon/apps/vscode` is still in project `event-horizon`, and one that changes directory doesn't change address.
+The project half comes from the open folder containing the agent's working directory, so an agent running in `event-horizon/apps/vscode` is still in project `event-horizon`, and one that changes directory doesn't change address.
 
 An alias is assigned once and then persisted — it does not expire, does not change, and an agent idling for hours or days keeps it. It survives Event Horizon restarting. What it cannot survive is the *agent* restarting: that is a new session with a new ID, and it gets a new alias.
 
@@ -206,7 +217,7 @@ Read and write the [shared knowledge base](knowledge-graph.md#shared-knowledge).
 | Tool | What it does |
 |------|--------------|
 | `eh_write_shared` | Add a knowledge entry (workspace- or plan-scoped) |
-| `eh_read_shared` | Read knowledge entries |
+| `eh_read_shared` | Read knowledge entries of your project; `project` reads another one |
 | `eh_get_shared_summary` | Get a summary of the shared knowledge base |
 | `eh_delete_shared` | Delete a knowledge entry |
 
@@ -251,7 +262,7 @@ Spending controls and cost analysis. See [Budget & Cost](budget.md).
 |------|--------------|
 | `eh_get_budget` | Get current spend and remaining budget for a plan |
 | `eh_request_budget_increase` | Request a higher budget ceiling |
-| `eh_get_traces` | Get execution traces |
+| `eh_get_traces` | Get execution traces of your workspace |
 | `eh_get_cost_insights` | Get cost analysis — cache efficiency, duplicate reads, recommendations |
 
 ---
@@ -260,7 +271,7 @@ Spending controls and cost analysis. See [Budget & Cost](budget.md).
 
 | Tool | What it does |
 |------|--------------|
-| `eh_search_events` | Full-text search across all persisted events (tool names, file paths, agent names, payload text) |
+| `eh_search_events` | Search the saved events of your workspace (tool names, file paths, agent names, payload text). `offset` gets more, `full` returns long texts uncut |
 
 ---
 
@@ -270,10 +281,10 @@ Build and query the [project knowledge graph](knowledge-graph.md). Event Horizon
 
 | Tool | What it does |
 |------|--------------|
-| `eh_build_graph` | Start a workspace graph scan — returns a scan ID immediately (async) |
+| `eh_build_graph` | Start a scan of your project's graph — returns a scan ID immediately (async) |
 | `eh_scan_status` | Poll the progress of a running scan |
-| `eh_query_graph` | Query the graph — search, callers, callees, neighbours, shortest path, explain, recent activity |
-| `eh_curate_context` | Get a task-aware, token-budgeted slice of the graph |
+| `eh_query_graph` | Query the graph: search by words, callers, callees, neighbours, shortest path, explain, recent activity. [Short answers](knowledge-graph.md#answers-of-eh_query_graph) with relative paths and lines |
+| `eh_curate_context` | Get the files, functions, calls and knowledge that matter for a task. The whole answer stays within `token_budget` |
 | `eh_extract_concepts` | Agent-driven LLM extraction of inferred concepts (opt-in, agent's own tokens) |
 | `eh_rescan_files` | Re-extract specific files only, without a full rebuild |
 
@@ -287,9 +298,9 @@ For reference, here's roughly which tools each [bundled skill](skills.md) leans 
 |-------|---------------|
 | `/eh:create-plan` | `eh_load_plan`, `eh_claim_orchestrator` |
 | `/eh:orchestrate` | `eh_spawn_agent`, `eh_auto_assign`, `eh_get_team_status`, `eh_reassign_task`, `eh_stop_agent` |
-| `/eh:work-on-plan` | `eh_recommend_task`, `eh_claim_task`, `eh_update_task`, `eh_acquire_lock`, `eh_verify_task` |
+| `/eh:work-on-plan` | `eh_recommend_task`, `eh_claim_task`, `eh_update_task`, `eh_acquire_lock`, `eh_verify_task`, `eh_curate_context`, `eh_query_graph` |
 | `/eh:verify-task` | `eh_get_plan`, `eh_verify_task`, `eh_update_task` |
 | `/eh:plan-status` | `eh_list_plans`, `eh_get_plan`, `eh_get_team_status` |
 | `/eh:optimize-context` | `eh_build_graph`, `eh_scan_status`, `eh_curate_context` |
-| `/eh:research` | `eh_query_graph`, `eh_search_events`, `eh_write_shared` |
+| `/eh:research` | `eh_curate_context`, `eh_query_graph`, `eh_search_events`, `eh_write_shared` |
 | `/eh:debug` | `eh_query_graph`, `eh_search_events` |

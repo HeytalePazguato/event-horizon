@@ -26,6 +26,18 @@ The hooks send event payloads to `http://127.0.0.1:28765/copilot`.
 
 ---
 
+## Allow the sign-in
+
+The [MCP tools](../mcp-tools.md) need your permission once. VS Code asks you to sign in when Copilot uses **event-horizon** for the first time. Choose to continue.
+
+1. Your browser opens a page with a code of four characters.
+2. The editor window that you used last asks whether the program may connect. If you do not see the question, click the bell in the lower right corner.
+3. If the code is the same, choose **Allow**.
+
+You are asked again only if you sign in again, for example after 30 days without use. See all connected programs, and remove them, under [Connected Programs](../configuration.md#connected-programs).
+
+---
+
 ## Capabilities
 
 | Feature | Supported |
@@ -59,7 +71,6 @@ Copilot still appears as a planet (an **icy planet**), shows state, exchanges [s
 ??? failure "No planet appears"
     - Confirm the Event Horizon panel is open.
     - Confirm `.github/hooks/` exists in the **current workspace** — Copilot hooks are per-project, so connecting in one repo doesn't connect another.
-    - If you changed [`eventHorizon.port`](../configuration.md#eventhorizonport), reconnect.
 
 ??? failure "Copilot won't pick up spawned work"
     Expected — Copilot is **not spawnable**. An orchestrator can't launch a Copilot worker. Drive Copilot yourself; it can still claim and update plan tasks.

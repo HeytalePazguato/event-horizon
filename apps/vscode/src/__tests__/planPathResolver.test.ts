@@ -1,8 +1,8 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterAll } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { resolvePlanPath, readPlanFile } from '../planPathResolver';
+import { resolvePlanPath, readPlanFile, writePlanFile } from '../planPathResolver';
 
 let root: string;
 let ws: string;
@@ -193,5 +193,95 @@ describe('resolvePlanPath with an agent', () => {
       expect((await resolve(file, folder, folder)).ok).toBe(false);
       expect((await resolve('private.md', folder, folder)).ok).toBe(false);
     }
+  });
+});
+
+describe('a plan file that changes after it was resolved', () => {
+  let project: string;
+  let plan: string;
+
+  /** False where links to files need a privilege. Links to folders work everywhere. */
+  const canLinkFiles = (() => {
+    const probe = fs.mkdtempSync(path.join(os.tmpdir(), 'plan-link-'));
+    try {
+      fs.symlinkSync(path.join(probe, 'a'), path.join(probe, 'b'), 'file');
+      return true;
+    } catch {
+      return false;
+    } finally {
+      fs.rmSync(probe, { recursive: true, force: true });
+    }
+  })();
+
+  beforeEach(async () => {
+    project = fs.mkdtempSync(path.join(root, 'project-'));
+    fs.mkdirSync(path.join(project, 'docs'));
+    fs.writeFileSync(path.join(project, 'docs', 'plan.md'), '# plan\n');
+    const resolved = await resolvePlanPath('docs/plan.md', [project]);
+    if (!resolved.ok) throw new Error(resolved.error);
+    plan = resolved.absPath;
+  });
+
+  async function expectRefused(reason: RegExp): Promise<void> {
+    await expect(readPlanFile(plan)).rejects.toThrow(reason);
+    await expect(writePlanFile(plan, '# new\n')).rejects.toThrow(reason);
+  }
+
+  it('is not followed to another folder', async () => {
+    const target = path.join(project, 'elsewhere');
+    fs.renameSync(path.join(project, 'docs'), target);
+    fs.symlinkSync(target, path.join(project, 'docs'), 'junction');
+    await expectRefused(/replaced by a link/);
+    expect(fs.readdirSync(target)).toEqual(['plan.md']);
+    expect(fs.readFileSync(path.join(target, 'plan.md'), 'utf8')).toBe('# plan\n');
+  });
+
+  it.skipIf(!canLinkFiles)('is not followed to another file', async () => {
+    const target = path.join(project, 'other.md');
+    fs.renameSync(plan, target);
+    fs.symlinkSync(target, plan, 'file');
+    await expectRefused(/replaced by a link/);
+    expect(fs.readFileSync(target, 'utf8')).toBe('# plan\n');
+    expect(fs.lstatSync(plan).isSymbolicLink()).toBe(true);
+  });
+
+  it('is refused when it is gone, a folder or too large', async () => {
+    fs.rmSync(plan);
+    await expectRefused(/not found/);
+    fs.mkdirSync(plan);
+    await expectRefused(/Not a regular file/);
+    fs.rmdirSync(plan);
+    fs.writeFileSync(plan, Buffer.alloc(1_048_577, 97));
+    await expectRefused(/too large/);
+  });
+
+  it('keeps working through a linked folder', async () => {
+    const link = path.join(root, `link-${path.basename(project)}`);
+    fs.symlinkSync(project, link, 'junction');
+    const resolved = await resolvePlanPath('docs/plan.md', [link]);
+    expect(resolved).toEqual({ ok: true, absPath: plan });
+    await writePlanFile(plan, '# new\n');
+    expect(await readPlanFile(plan)).toBe('# new\n');
+  });
+
+  it('is replaced in one step, with its permissions', async () => {
+    fs.chmodSync(plan, 0o664);
+    const { mode } = fs.statSync(plan);
+    // A second name keeps the old content only if the file is replaced, not overwritten.
+    const second = path.join(project, 'second.md');
+    fs.linkSync(plan, second);
+    await writePlanFile(plan, '# new\n');
+    expect(fs.readFileSync(plan, 'utf8')).toBe('# new\n');
+    expect(fs.readFileSync(second, 'utf8')).toBe('# plan\n');
+    expect(fs.statSync(plan).mode).toBe(mode);
+    expect(fs.readdirSync(path.dirname(plan))).toEqual(['plan.md']);
+  });
+
+  it('is not changed when it is read-only', async () => {
+    if (process.getuid?.() === 0) return; // may write everything
+    fs.chmodSync(plan, 0o444);
+    await expect(writePlanFile(plan, '# new\n')).rejects.toThrow();
+    expect(fs.readFileSync(plan, 'utf8')).toBe('# plan\n');
+    fs.chmodSync(plan, 0o644);
   });
 });

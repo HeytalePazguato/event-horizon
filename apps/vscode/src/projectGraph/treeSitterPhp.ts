@@ -18,6 +18,7 @@
 import type { Node as TSNode } from 'web-tree-sitter';
 import type { GraphNode } from './index.js';
 import type { ExtractionContext } from './treeSitterExtractor.js';
+import { UNKNOWN, chainOfSource } from './typeChain.js';
 
 export function walkPhp(root: TSNode, ctx: ExtractionContext): void {
   walkPhpNode(root, ctx, ctx.moduleNode, null);
@@ -35,7 +36,7 @@ function walkPhpNode(
       if (fn) {
         ctx.pushNode(fn);
         const body = node.childForFieldName('body');
-        if (body) walkPhpNode(body, ctx, fn, classScope);
+        walkPhpFunction(node, body, ctx, fn, classScope);
       }
       return;
     }
@@ -82,22 +83,31 @@ function walkPhpNode(
       if (method) {
         ctx.pushNode(method);
         if (classScope) {
-          ctx.pushEdge({
-            id: `member_of:${method.id}:${classScope.id}`,
-            sourceId: method.id,
-            targetId: classScope.id,
-            relationType: 'member_of',
-            tag: 'EXTRACTED',
-            confidence: 1.0,
-            sourceFile: ctx.filePath,
-            sourceLocation: method.sourceLocation,
-            createdAt: ctx.now,
-          });
+          ctx.addMember(method, classScope);
         }
         const body = node.childForFieldName('body');
-        if (body) walkPhpNode(body, ctx, method, classScope);
+        walkPhpFunction(node, body, ctx, method, classScope);
       }
       return;
+    }
+    case 'property_declaration': {
+      const type = phpTypeName(node.childForFieldName('type'));
+      for (const c of node.namedChildren) {
+        const name = c?.type === 'property_element' ? c.childForFieldName('name')?.text.slice(1) : undefined;
+        if (classScope && name && type) ctx.setField(classScope, name, type);
+      }
+      break;
+    }
+    case 'assignment_expression': {
+      // `$x = new Foo()` and `$this->x = new Foo()` tell a type.
+      const left = node.childForFieldName('left');
+      const type = phpChain(node.childForFieldName('right'), ctx);
+      if (left?.type === 'variable_name') {
+        ctx.localTypes.set(left.text.slice(1), type);
+      } else if (left?.type === 'member_access_expression' && classScope && left.childForFieldName('object')?.text === '$this') {
+        ctx.setField(classScope, left.childForFieldName('name')?.text ?? '', type);
+      }
+      break;
     }
     case 'namespace_use_declaration': {
       processPhpUseDeclaration(node, ctx);
@@ -115,6 +125,46 @@ function walkPhpNode(
   }
 
   for (const c of node.namedChildren) if (c) walkPhpNode(c, ctx, scope, classScope);
+}
+
+/** The parameters and variables of a function are not known outside of it. */
+function walkPhpFunction(
+  node: TSNode,
+  body: TSNode | null,
+  ctx: ExtractionContext,
+  fn: GraphNode,
+  classScope: GraphNode | null,
+): void {
+  const returns = phpTypeName(node.childForFieldName('return_type'));
+  if (returns) fn.properties.returns = returns;
+  ctx.localTypes.inBlock(() => {
+    for (const param of node.childForFieldName('parameters')?.namedChildren ?? []) {
+      const name = param?.childForFieldName('name')?.text.slice(1);
+      if (!param || !name) continue;
+      const type = phpTypeName(param.childForFieldName('type')) ?? UNKNOWN;
+      ctx.localTypes.set(name, type);
+      if (param.type === 'property_promotion_parameter' && classScope) ctx.setField(classScope, name, type);
+    }
+    if (body) walkPhpNode(body, ctx, fn, classScope);
+  });
+}
+
+/** What a value is, as a text of `typeChain`. */
+function phpChain(value: TSNode | null, ctx: ExtractionContext): string {
+  if (value?.type === 'object_creation_expression') return phpTypeName(value.firstNamedChild) ?? UNKNOWN;
+  if (!value || !/^(variable_name|member_|nullsafe_|scoped_|function_call)/.test(value.type)) return UNKNOWN;
+  return chainOfSource(value.text, (name) => ctx.localTypes.get(name));
+}
+
+/** A class name without its namespace. Null for `string`, `self` and the like. */
+function phpTypeName(node: TSNode | null): string | null {
+  if (!node) return null;
+  if (node.type === 'name' || node.type === 'qualified_name') return lastSegmentOfQualifiedName(node.text);
+  for (const c of node.namedChildren) {
+    const name = c && c.type !== 'primitive_type' ? phpTypeName(c) : null;
+    if (name) return name;
+  }
+  return null;
 }
 
 function makePhpFunctionNode(
@@ -192,19 +242,7 @@ function processPhpHeritage(decl: TSNode, ctx: ExtractionContext, owner: GraphNo
         if (!c) continue;
         const name = phpQualifiedName(c);
         if (!name) continue;
-        const refId = `php:class_ref:${name}`;
-        ctx.ensureRef(refId, name, owner.type === 'interface' ? 'interface' : 'class');
-        ctx.pushEdge({
-          id: `extends:${owner.id}:${name}`,
-          sourceId: owner.id,
-          targetId: refId,
-          relationType: 'extends',
-          tag: 'EXTRACTED',
-          confidence: 1.0,
-          sourceFile: ctx.filePath,
-          sourceLocation: owner.sourceLocation,
-          createdAt: ctx.now,
-        });
+        ctx.addHeritage(owner, name, 'extends', owner.type === 'interface' ? 'iface_ref' : 'class_ref');
       }
     } else if (child.type === 'class_interface_clause') {
       // `implements X, Y, Z` — class only.
@@ -212,97 +250,37 @@ function processPhpHeritage(decl: TSNode, ctx: ExtractionContext, owner: GraphNo
         if (!c) continue;
         const name = phpQualifiedName(c);
         if (!name) continue;
-        const refId = `php:iface_ref:${name}`;
-        ctx.ensureRef(refId, name, 'interface');
-        ctx.pushEdge({
-          id: `implements:${owner.id}:${name}`,
-          sourceId: owner.id,
-          targetId: refId,
-          relationType: 'implements',
-          tag: 'EXTRACTED',
-          confidence: 1.0,
-          sourceFile: ctx.filePath,
-          sourceLocation: owner.sourceLocation,
-          createdAt: ctx.now,
-        });
+        ctx.addHeritage(owner, name, 'implements', 'iface_ref');
       }
     }
   }
 }
 
 function processPhpUseDeclaration(node: TSNode, ctx: ExtractionContext): void {
-  const startLine = node.startPosition.row + 1;
-  for (const child of node.namedChildren) {
-    if (!child) continue;
-    // Single-line `use Foo\Bar;` and grouped `use Foo\{Bar, Baz};`.
-    if (child.type === 'namespace_use_clause' || child.type === 'namespace_use_group_clause') {
-      const nameNode = firstChildOfTypes(child, ['qualified_name', 'name', 'namespace_name']);
-      if (!nameNode) continue;
-      const fullName = nameNode.text;
-      const refId = `module_ref:${fullName}`;
-      ctx.ensureRef(refId, fullName, 'module', { sourceFile: fullName });
-      ctx.pushEdge({
-        id: `import:${ctx.moduleNode.id}:${startLine}:${fullName}`,
-        sourceId: ctx.moduleNode.id,
-        targetId: refId,
-        relationType: 'imports',
-        tag: 'EXTRACTED',
-        confidence: 1.0,
-        sourceFile: ctx.filePath,
-        sourceLocation: String(startLine),
-        createdAt: ctx.now,
-      });
-    }
+  const imports = (ctx.names.imports ??= {});
+  // Single-line `use Foo\Bar;` and grouped `use Foo\{Bar, Baz};`.
+  const group = node.childForFieldName('body');
+  const prefix = group ? `${firstChildOfTypes(node, ['namespace_name'])?.text ?? ''}\\` : '';
+  for (const child of (group ?? node).namedChildren) {
+    if (child?.type !== 'namespace_use_clause') continue;
+    const name = firstChildOfTypes(child, ['qualified_name', 'name', 'namespace_name'])?.text;
+    if (!name) continue;
+    const fullName = prefix + name;
+    ctx.addImport(fullName, node);
+    imports[child.childForFieldName('alias')?.text ?? lastSegmentOfQualifiedName(name)] = `${fullName}#${lastSegmentOfQualifiedName(name)}`;
   }
 }
 
 function processPhpCall(node: TSNode, ctx: ExtractionContext, scope: GraphNode): void {
-  // Phase 12 Tier 1: capture the receiver alongside the callee so two
-  // distinct PHP call targets stop collapsing into a single placeholder.
-  //   function_call_expression  → bare name (no receiver)
-  //   member_call_expression    → $obj->bar  (receiver = $obj or this)
-  //   scoped_call_expression    → Foo::bar   (receiver = Foo, static)
-  let bare: string | null = null;
-  let receiver: string | undefined;
   if (node.type === 'function_call_expression') {
     const fn = node.childForFieldName('function');
-    if (fn) bare = lastSegmentOfQualifiedName(fn.text);
-  } else {
-    const nameField = node.childForFieldName('name');
-    if (nameField) bare = nameField.text;
-    const objField = node.childForFieldName('object') ?? node.childForFieldName('scope');
-    if (objField) {
-      // `$this` shows up as a `variable_name`; normalise to the bare
-      // word `this` so the resolution pass can treat it the same way
-      // it treats TS `this.foo`.
-      const objText = objField.text;
-      if (objText === '$this') receiver = 'this';
-      else receiver = objText.replace(/^\$/, '');
-    }
+    if (fn?.type === 'name' || fn?.type === 'qualified_name') ctx.addCall(scope, lastSegmentOfQualifiedName(fn.text), node);
+    return;
   }
-  if (!bare) return;
-
-  const qualified = receiver ? `${receiver}.${bare}` : bare;
-  const startLine = node.startPosition.row + 1;
-  const startCol = node.startPosition.column;
-  const refId = `php:func_ref:${qualified}`;
-  const ref = ctx.ensureRef(refId, bare, 'function');
-  if (receiver) {
-    ref.properties = { ...ref.properties, receiver };
-  } else {
-    ref.properties = { ...ref.properties, callerFile: ctx.filePath };
-  }
-  ctx.pushEdge({
-    id: `call:${scope.id}:${startLine}:${startCol}:${qualified}`,
-    sourceId: scope.id,
-    targetId: refId,
-    relationType: 'calls',
-    tag: 'EXTRACTED',
-    confidence: 1.0,
-    sourceFile: ctx.filePath,
-    sourceLocation: String(startLine),
-    createdAt: ctx.now,
-  });
+  const name = node.childForFieldName('name');
+  const owner = node.childForFieldName('object') ?? node.childForFieldName('scope');
+  if (name?.type !== 'name' || !owner) return;
+  ctx.addMethodCall(scope, chainOfSource(owner.text, (local) => ctx.localTypes.get(local)), name.text, node);
 }
 
 function extractPhpParams(paramsNode: TSNode | null): string[] {

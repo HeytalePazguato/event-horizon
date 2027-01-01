@@ -4,6 +4,8 @@
  * @event-horizon/vscode
  */
 
+import { copyJson, FifoLog, TrackedMap, type LogPatch, type MapPatch } from './changeLog.js';
+
 export type SpanType = 'llm_call' | 'tool_call' | 'task' | 'agent_session' | 'hook';
 
 export interface TraceSpan {
@@ -32,16 +34,77 @@ interface OpenSpan {
 
 const MAX_SPANS = 1000;
 
-let nextSpanCounter = 0;
-function generateSpanId(): string {
-  return `span-${Date.now()}-${++nextSpanCounter}`;
+export interface TraceStoreState {
+  spans: TraceSpan[];
+  openSpans: Array<[string, OpenSpan]>;
+  inflightKeys: Array<[string, string]>;
+  spanCounter: number;
+}
+
+export interface TraceStorePatch {
+  spans: LogPatch<TraceSpan>;
+  openSpans: MapPatch<OpenSpan>;
+  inflightKeys: MapPatch<string>;
+  spanCounter: number;
 }
 
 export class TraceStore {
-  private spans: TraceSpan[] = [];
-  private openSpans = new Map<string, OpenSpan>();
+  private spans = new FifoLog<TraceSpan>(MAX_SPANS);
+  private openSpans = new TrackedMap<OpenSpan>();
   /** In-flight span lookup by composite key: agentId:spanType:name */
-  private inflightKeys = new Map<string, string>(); // composite key -> span id
+  private inflightKeys = new TrackedMap<string>(); // composite key -> span id
+  private spanCounter = 0;
+  private changeListeners: Array<() => void> = [];
+
+  /** Register a callback fired after every change to the spans. */
+  onChange(listener: () => void): void {
+    this.changeListeners.push(listener);
+  }
+
+  private notifyChange(): void {
+    for (const fn of this.changeListeners) {
+      try { fn(); } catch { /* ignore listener errors */ }
+    }
+  }
+
+  /** All spans, finished and open, as JSON-safe data. */
+  serialize(): TraceStoreState {
+    return copyJson({
+      spans: [...this.spans.items],
+      openSpans: [...this.openSpans],
+      inflightKeys: [...this.inflightKeys],
+      spanCounter: this.spanCounter,
+    });
+  }
+
+  /** Replace all spans. Does not fire onChange and leaves nothing for drainPatch. */
+  restore(data: Partial<TraceStoreState> | null | undefined): void {
+    const state = copyJson(data ?? {});
+    this.spans.load(state.spans ?? []);
+    this.openSpans.load(state.openSpans ?? []);
+    this.inflightKeys.load(state.inflightKeys ?? []);
+    this.spanCounter = state.spanCounter ?? 0;
+  }
+
+  /** What changed since the last call or restore, or null. */
+  drainPatch(): TraceStorePatch | null {
+    if (![this.spans, this.openSpans, this.inflightKeys].some((t) => t.hasChanges())) return null;
+    return copyJson({
+      spans: this.spans.drain(),
+      openSpans: this.openSpans.drain(),
+      inflightKeys: this.inflightKeys.drain(),
+      spanCounter: this.spanCounter,
+    });
+  }
+
+  /** Apply a patch from another window. Does not fire onChange and is not drained again. */
+  applyPatch(data: TraceStorePatch): void {
+    const patch = copyJson(data);
+    this.spans.applyPatch(patch.spans);
+    this.openSpans.applyPatch(patch.openSpans);
+    this.inflightKeys.applyPatch(patch.inflightKeys);
+    this.spanCounter = patch.spanCounter;
+  }
 
   /** Start a new span. Returns the span ID for later closing. */
   startSpan(
@@ -52,7 +115,7 @@ export class TraceStore {
     metadata?: Record<string, unknown>,
     parentSpanId?: string,
   ): string {
-    const id = generateSpanId();
+    const id = `span-${Date.now()}-${++this.spanCounter}`;
     const open: OpenSpan = {
       id,
       runId,
@@ -61,7 +124,7 @@ export class TraceStore {
       agentId,
       parentSpanId,
       startMs: Date.now(),
-      metadata: metadata ?? {},
+      metadata: { ...metadata },
     };
     this.openSpans.set(id, open);
 
@@ -69,6 +132,7 @@ export class TraceStore {
     const key = `${agentId}:${type}:${name}`;
     this.inflightKeys.set(key, id);
 
+    this.notifyChange();
     return id;
   }
 
@@ -100,11 +164,7 @@ export class TraceStore {
     };
 
     this.spans.push(span);
-    // Circular buffer
-    if (this.spans.length > MAX_SPANS) {
-      this.spans = this.spans.slice(-MAX_SPANS);
-    }
-
+    this.notifyChange();
     return span;
   }
 
@@ -116,7 +176,7 @@ export class TraceStore {
 
   /** Query completed spans with optional filters. */
   getSpans(agentId?: string, spanType?: SpanType, limit = 50): TraceSpan[] {
-    let results = this.spans;
+    let results = this.spans.items;
     if (agentId) {
       results = results.filter((s) => s.agentId === agentId);
     }
@@ -126,9 +186,19 @@ export class TraceStore {
     return results.slice(-limit);
   }
 
-  /** Aggregate: % time in each span type for an agent (or all). */
-  getAggregate(agentId?: string): Record<string, number> {
-    let filtered = this.spans;
+  /** All finished spans, oldest first. */
+  finished(): readonly TraceSpan[] {
+    return this.spans.items;
+  }
+
+  /** Spans that have not ended yet. */
+  open(): Array<Pick<TraceSpan, 'agentId' | 'spanType' | 'metadata'>> {
+    return [...this.openSpans].map(([, span]) => span);
+  }
+
+  /** Aggregate: % time in each span type for an agent (or all), or in the given spans. */
+  getAggregate(agentId?: string, spans: readonly TraceSpan[] = this.spans.items): Record<string, number> {
+    let filtered = spans;
     if (agentId) {
       filtered = filtered.filter((s) => s.agentId === agentId);
     }
@@ -151,7 +221,7 @@ export class TraceStore {
 
   /** Get total span count (for stats). */
   get size(): number {
-    return this.spans.length;
+    return this.spans.items.length;
   }
 
   /** Get count of open (in-flight) spans. */

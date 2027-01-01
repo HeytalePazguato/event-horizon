@@ -1,3 +1,4 @@
+import * as fs from 'fs';
 import * as fsp from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
@@ -12,8 +13,25 @@ export function isInside(folder: string, target: string): boolean {
   return rel !== '' && !escapes && !path.isAbsolute(rel);
 }
 
+/** The same text for every spelling of a path that Windows treats as equal. */
+export const pathKey = (p: string): string => norm(path.resolve(p));
+
 export function sameRoot(a: string, b: string): boolean {
-  return norm(path.resolve(a)) === norm(path.resolve(b));
+  return pathKey(a) === pathKey(b);
+}
+
+/**
+ * Real path without symlinks or short Windows names. Parts that do not exist
+ * are kept as written.
+ */
+export function realPath(p: string): string {
+  const resolved = path.resolve(p);
+  try {
+    return fs.realpathSync.native(resolved);
+  } catch {
+    const parent = path.dirname(resolved);
+    return parent === resolved ? resolved : path.join(realPath(parent), path.basename(resolved));
+  }
 }
 
 async function realDir(p: string): Promise<string | null> {
@@ -106,4 +124,22 @@ export async function resolveProjectRoot(
     if (!deepest || isInside(deepest, folder)) deepest = folder;
   }
   return deepest ?? realMain ?? git?.folder ?? start;
+}
+
+/**
+ * Like `resolveProjectRoot`, also for a folder that no longer exists, such as a
+ * removed worktree inside its repository. Null unless the repository or open
+ * folder that contained it is still there.
+ */
+export async function resolveFormerRoot(
+  cwd: string,
+  openFolders: string[],
+  homeDir: string = os.homedir(),
+): Promise<string | null> {
+  if (!path.isAbsolute(cwd)) return null;
+  let folder = path.resolve(cwd);
+  while (!(await realDir(folder)) && path.dirname(folder) !== folder) folder = path.dirname(folder);
+  const root = await resolveProjectRoot(folder, openFolders, homeDir);
+  if (!root || sameRoot(folder, cwd) || openFolders.some((open) => sameRoot(realPath(open), root))) return root;
+  return (await findGitFolder(root, homeDir))?.folder === root ? root : null;
 }

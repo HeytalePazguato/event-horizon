@@ -68,9 +68,9 @@ When a plan has an orchestrator, that agent's planet is also marked with the gol
 
 ## Ships — data transfers between agents
 
-**Ships** are small triangular craft that fly between planets. A ship means **two agents are cooperating** — they share a working directory, so Event Horizon spawns data-transfer events between them.
+**Ships** are small triangular craft that fly between planets. A ship means **two agents are cooperating**: they work in the same workspace, so Event Horizon spawns data-transfer events between them.
 
-Cooperation is detected automatically by comparing each agent's `cwd`: exact path match, nested paths, or a shared VS Code workspace folder. It works across agent types — a Claude Code planet and an OpenCode planet sharing a repo will exchange ships.
+Cooperation is detected automatically from each agent's `cwd`: both agents are in the same project, or [one window has both projects open](windows-and-projects.md#projects-and-workspaces). It works across agent types — a Claude Code planet and an OpenCode planet sharing a repo will exchange ships.
 
 ---
 

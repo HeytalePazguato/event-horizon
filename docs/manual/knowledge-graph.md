@@ -17,8 +17,20 @@ A shared knowledge base where humans and agents contribute context in real time.
 
 | Scope | Lifetime |
 |-------|----------|
-| **Workspace knowledge** | Persists across sessions — it's about the project |
+| **Workspace knowledge** | Persists across sessions. It belongs to one project, or to all projects |
 | **Plan knowledge** | Lives with the plan — archived or deleted alongside it |
+
+### Projects
+
+Workspace knowledge is kept per project:
+
+- An agent receives the entries of its own project and those for **All projects**. What it writes goes to its own project.
+- With the `project` parameter (name or path), `eh_read_shared` reads another project. With `cwd`, an agent that Event Horizon does not know states its project folder.
+- Two projects can use the same key. Each project holds up to 200 entries.
+
+The Knowledge tab shows the project of this window first. Use the filter to see another project or everything, and the **Assign to...** menu to move an entry to another project or to all projects. Moving is refused when the target already has an entry with the same key. Entries imported from instruction files stay with their project.
+
+Older entries whose project is not known are listed under **No project**. No agent receives them until you assign them.
 
 ### Source
 
@@ -32,7 +44,7 @@ Re-scans never overwrite `user`- or `agent`-authored entries.
 
 ### Auto-discovered knowledge
 
-With [`eventHorizon.knowledge.autoDiscover`](configuration.md#eventhorizonknowledgeautodiscover) on (the default), Event Horizon scans your workspace for instruction files and surfaces them in the Knowledge tab:
+With [`eventHorizon.knowledge.autoDiscover`](configuration.md#eventhorizonknowledgeautodiscover) on (the default), Event Horizon scans the folders of all open windows for instruction files and surfaces them in the Knowledge tab:
 
 - `CLAUDE.md`, `AGENTS.md`
 - `.cursorrules`
@@ -54,7 +66,7 @@ The project graph is a **queryable map of your codebase** — functions, classes
 
 | Extracted from | What lands in the graph |
 |----------------|-------------------------|
-| **Code** (TS, JS, TSX, PHP, Python, C#) | Functions, classes, methods, interfaces, imports, calls, extends/implements — via tree-sitter |
+| **Code** (TS, JS, TSX, PHP, Python, C#) | Functions, classes, methods, interfaces, imports, calls, extends/implements, via tree-sitter. Imports lead to the file, and method calls to the method of the right class where the types tell it |
 | **Markdown** | Headings, links to source files, backticked identifier references |
 | **Code comments** | `// WHY:`, TODO, FIXME markers and JSDoc/TSDoc tags, attached to the function or class they describe |
 | **Agent activity** | `task.complete` events become activity nodes linked to the files they touched |
@@ -64,7 +76,7 @@ Inferred edges carry a **provenance tag** — `EXTRACTED`, `INFERRED`, or `AMBIG
 
 ### Where it lives
 
-The graph is stored **per workspace** at `<workspace>/.eh/graph.db`. The graph file's location *is* the project — if no folder is open, the graph tools tell you to open one rather than guessing.
+Each project has **its own graph** at `<project>/.eh/graph.db`. The graph tools use the project of the calling agent. Pass `cwd` when Event Horizon does not know your project; if no project can be told, the tool returns an error. In a window with several folders, the tab shows the graph of the first one. A running scan ends if the window that hosts the [session](windows-and-projects.md) closes; the previous graph stays, and you can start the scan again.
 
 Add `.eh/` to your `.gitignore`. (Event Horizon's own repo already does — never commit the graph DB.)
 
@@ -122,4 +134,39 @@ Agents query the graph with the [graph MCP tools](mcp-tools.md#project-graph):
 | `eh_rescan_files` | Re-extract specific files only |
 | `eh_build_graph` / `eh_scan_status` | Start a scan / poll its progress |
 
-The `eh:research` and `eh:debug` skills query the graph before falling back to grep — so a built graph makes those workflows sharper, and they degrade gracefully when no graph exists.
+The `eh:research`, `eh:debug`, `eh:work-on-plan` and `eh:orchestrate` skills use the graph where it costs fewer tokens than grep, and they also work without a graph.
+
+### Answers of `eh_query_graph`
+
+Answers are short, because agents pay for each token:
+
+```json
+{
+  "relativeTo": "/home/me/shop",
+  "of": "Cart.save src/cart.ts:42",
+  "callers": {
+    "src/checkout.ts": ["Checkout.pay:18,31"],
+    "src/__tests__/cart.test.ts": ["top level:12"]
+  }
+}
+```
+
+- Paths count from `relativeTo`. Each row is a name with its line. For `callers` the lines are those of the calls.
+- A `?` after a row means that the target was found by its name alone.
+- `node_id` accepts what the answers show: `save`, `Cart.save`, `src/cart.ts`, `src/cart.ts:save` or `src/cart.ts:42`. If a name has several meanings, the answer lists them.
+- `callers` and `callees` go one step. Pass `depth` for more.
+- Long lists come in parts. Pass `nextOffset` as `offset` for the next one.
+- Calls into libraries and built-in functions are only counted, as `unresolved`.
+- `search` takes names or plain words and puts the best matches first: names before comments, source before tests.
+
+### When grep is better
+
+The graph does not contain constants, text, JSX elements, or types in annotations. Calls through callbacks and some interfaces are missing. For these, and for a name that occurs only a few times, grep is the better or cheaper choice.
+
+### Curated context
+
+`eh_curate_context` returns the files, functions, calls and knowledge entries that matter for a task. `token_budget` (default 4000, at least 200) covers the whole answer, counted as four characters per token. `cut` says how many entries did not fit, and `cached` lists files that `eh_get_cached_read` can return.
+
+### Graphs that are out of date
+
+Answers have a `stale` note (`note` in a curated context) when files changed since the scan, and name those of the answer. `eh_rescan_files` updates them. A graph that an older version of Event Horizon built still opens, but it misses many calls and imports. The note then says to run `/eh:optimize-context`, which builds it again.

@@ -1,22 +1,17 @@
 /**
- * ProjectGraphScanner — multi-root workspace tests.
+ * ProjectGraphScanner with several folders.
  *
- * Regression coverage for the bug where the scanner only walked
- * `workspaceFolders[0]`, ignoring every other folder added to a
- * VS Code multi-root workspace. Verifies:
- *
- *  - scanWorkspace indexes files from every workspaceFolders entry
- *  - rescanFiles({ sinceMs }) picks up mtime-bumped files outside folder[0]
- *  - duplicated/nested roots don't cause double-indexing
+ *  - scanWorkspace indexes files from every folder
+ *  - rescanFiles({ sinceMs }) picks up changed files outside the first folder
+ *  - duplicated or nested folders don't cause double-indexing
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import * as vscode from 'vscode';
 import { ProjectGraphDB } from '../../projectGraph/projectGraphDb.js';
-import { ProjectGraphScanner } from '../../projectGraph/scanner.js';
+import { ProjectGraphScanner, type ScanTarget } from '../../projectGraph/scanner.js';
 import { TreeSitterExtractor } from '../../projectGraph/treeSitterExtractor.js';
 
 describe('ProjectGraphScanner — multi-root workspace', () => {
@@ -25,26 +20,22 @@ describe('ProjectGraphScanner — multi-root workspace', () => {
   let folderC: string;
   let db: ProjectGraphDB;
   let scanner: ProjectGraphScanner;
+  let target: ScanTarget;
 
-  const setFolders = (paths: string[]): void => {
-    (vscode.workspace as unknown as { workspaceFolders: { uri: { fsPath: string } }[] }).workspaceFolders =
-      paths.map((p) => ({ uri: { fsPath: p } }));
-  };
+  const setFolders = (folders: string[]): void => { target = { ...target, folders }; };
 
   beforeEach(async () => {
     folderA = fs.mkdtempSync(path.join(os.tmpdir(), 'eh-multiroot-a-'));
     folderB = fs.mkdtempSync(path.join(os.tmpdir(), 'eh-multiroot-b-'));
     folderC = fs.mkdtempSync(path.join(os.tmpdir(), 'eh-multiroot-c-'));
 
-    setFolders([folderA, folderB, folderC]);
-
     db = await ProjectGraphDB.create();
     const ts = new TreeSitterExtractor();
     scanner = new ProjectGraphScanner(
-      db.getStore(),
       { treeSitter: ts },
-      { workspaceFolder: folderA, maxFiles: 1000, includeMarkdown: false },
+      { maxFiles: 1000, includeMarkdown: false },
     );
+    target = { root: folderA, folders: [folderA, folderB, folderC], store: db.getStore() };
   });
 
   afterEach(() => {
@@ -62,11 +53,10 @@ describe('ProjectGraphScanner — multi-root workspace', () => {
     fs.writeFileSync(fileB, 'export function beta() {}\n');
     fs.writeFileSync(fileC, 'export function gamma() {}\n');
 
-    const summary = await scanner.scanWorkspace();
+    const summary = await scanner.scanWorkspace(target);
 
     expect(summary.filesProcessed).toBe(3);
     expect(summary.rootsScanned).toEqual([folderA, folderB, folderC].map((p) => path.resolve(p)));
-    expect(summary.rootScanned).toBe(path.resolve(folderA));
 
     const store = db.getStore();
     expect(store.getNodesByFile(fileA).some((n) => n.label === 'alpha')).toBe(true);
@@ -82,7 +72,7 @@ describe('ProjectGraphScanner — multi-root workspace', () => {
     fs.writeFileSync(fileB, 'export function b() {}\n');
     fs.writeFileSync(fileC, 'export function c() {}\n');
 
-    await scanner.scanWorkspace();
+    await scanner.scanWorkspace(target);
 
     const since = Date.now();
 
@@ -93,7 +83,7 @@ describe('ProjectGraphScanner — multi-root workspace', () => {
     fs.utimesSync(fileB, future, future);
     fs.utimesSync(fileC, future, future);
 
-    const summary = await scanner.rescanFiles([], { sinceMs: since });
+    const summary = await scanner.rescanFiles(target, [], { sinceMs: since });
 
     expect(summary.filesProcessed).toBeGreaterThanOrEqual(2);
 
@@ -112,7 +102,7 @@ describe('ProjectGraphScanner — multi-root workspace', () => {
     fs.writeFileSync(fileA, 'export function dup() {}\n');
     fs.writeFileSync(fileB, 'export function b() {}\n');
 
-    const summary = await scanner.scanWorkspace();
+    const summary = await scanner.scanWorkspace(target);
 
     expect(summary.filesProcessed).toBe(2);
     expect(summary.rootsScanned).toEqual([folderA, folderB].map((p) => path.resolve(p)));
@@ -126,20 +116,12 @@ describe('ProjectGraphScanner — multi-root workspace', () => {
     const fileNested = path.join(nested, 'inside.ts');
     fs.writeFileSync(fileNested, 'export function inside() {}\n');
 
-    const summary = await scanner.scanWorkspace();
+    const summary = await scanner.scanWorkspace(target);
 
     // walkDir visits folderA recursively which already includes `nested`,
     // and the per-file dedupe Set prevents the second root from re-adding it.
     expect(summary.filesProcessed).toBe(1);
     const store = db.getStore();
     expect(store.getNodesByFile(fileNested).some((n) => n.label === 'inside')).toBe(true);
-  });
-
-  it('returns no-workspace error when workspaceFolders is empty', async () => {
-    setFolders([]);
-    const summary = await scanner.scanWorkspace();
-    expect(summary.workspaceFoldersAvailable).toBe(false);
-    expect(summary.rootsScanned).toEqual([]);
-    expect(summary.firstError).toMatch(/no workspace folder open/i);
   });
 });

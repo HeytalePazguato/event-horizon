@@ -4,8 +4,9 @@
  * @event-horizon/ui
  */
 
-import type { FC } from 'react';
+import type { FC, ReactNode } from 'react';
 import React, { useState, useCallback } from 'react';
+import { createPortal } from 'react-dom';
 import { colors, fonts, sizes } from '../styles/tokens.js';
 
 // ── Types ──────────────────────────────────────────────────────────────────
@@ -28,7 +29,145 @@ export interface KnowledgeEntry {
   tier?: KnowledgeTier;
   /** Origin: 'auto' = scanned from instruction files, 'user' = typed in UI, 'agent' = written via eh_write_shared. */
   source?: KnowledgeSource;
+  /** Root folder of the project of the entry. */
+  projectRoot?: string;
+  /** Which agents get a workspace entry. Without it the entry has no project. */
+  assignment?: 'project' | 'all' | 'unassigned';
 }
+
+// ── Projects ───────────────────────────────────────────────────────────────
+
+/** In place of a project root: every agent gets the entry. */
+const ALL_PROJECTS = 'all';
+/** In place of a project root: no agent gets the entry. */
+const UNASSIGNED = 'unassigned';
+/** Filter value that shows every entry. */
+export const EVERY_ENTRY = 'every';
+
+export type KnowledgeAssignResult = 'assigned' | 'not-found' | 'key-exists';
+
+/** The answer to a request to assign an entry. */
+export interface KnowledgeAssignOutcome {
+  key: string;
+  target: string;
+  result: KnowledgeAssignResult;
+}
+
+/** The project of a workspace entry: a root, `all` or `unassigned`. */
+export function knowledgeProjectOf({ assignment, projectRoot }: Pick<KnowledgeEntry, 'assignment' | 'projectRoot'>): string {
+  if (assignment === 'all') return ALL_PROJECTS;
+  return assignment === 'project' && projectRoot ? projectRoot : UNASSIGNED;
+}
+
+/** The message that asks the host to move an entry from one project to another. */
+export function knowledgeAssignMessage(key: string, target: string, from: string) {
+  return { type: 'knowledge-assign' as const, key, target, from };
+}
+
+/** The same text for every spelling of a root. Windows paths ignore case. */
+function rootKey(root: string): string {
+  const path = root.replace(/\\/g, '/').replace(/(?<=.)\/+$/, '');
+  return /^([a-z]:|\/\/)/i.test(path) ? path.toLowerCase() : path;
+}
+
+/** Folder names by root key, with as many parent folders as it takes to tell them apart. */
+export function projectLabels(roots: string[]): Map<string, string> {
+  const parts = new Map(roots.map((root) => [rootKey(root), root.split(/[\\/]+/).filter(Boolean)]));
+  const tail = (key: string, length: number): string => parts.get(key)!.slice(-length).join('/');
+  return new Map([...parts].map(([key, segments]) => {
+    let length = 1;
+    const isShared = () => [...parts.keys()].some((other) => other !== key && tail(other, length).toLowerCase() === tail(key, length).toLowerCase());
+    while (length < segments.length && isShared()) length++;
+    return [key, tail(key, length) || key];
+  }));
+}
+
+/** The workspace entries that the filter shows. A project also shows what its agents get from all projects. */
+export function entriesOfProject(entries: KnowledgeEntry[], filter: string): KnowledgeEntry[] {
+  if (filter === EVERY_ENTRY) return entries;
+  return entries.filter((entry) => {
+    const project = knowledgeProjectOf(entry);
+    if (filter === UNASSIGNED) return project === UNASSIGNED;
+    return project === ALL_PROJECTS || (project !== UNASSIGNED && rootKey(project) === rootKey(filter));
+  });
+}
+
+interface ProjectChoice {
+  root: string;
+  label: string;
+}
+
+function projectName(project: string, choices: ProjectChoice[]): string {
+  if (project === ALL_PROJECTS) return 'All projects';
+  if (project === UNASSIGNED) return 'No project';
+  return choices.find((c) => rootKey(c.root) === rootKey(project))?.label ?? project;
+}
+
+// ── Tooltip ────────────────────────────────────────────────────────────────
+
+const TOOLTIP_STYLE: React.CSSProperties = {
+  position: 'fixed',
+  top: 8,
+  right: 12,
+  width: 240,
+  background: 'linear-gradient(180deg, #0d1e16 0%, #070f0a 100%)',
+  border: '1px solid #2a5a3c',
+  boxShadow: '0 4px 16px rgba(0,0,0,0.75)',
+  padding: '8px 10px',
+  fontFamily: 'Consolas, monospace',
+  fontSize: 11,
+  fontWeight: 400,
+  fontStyle: 'normal',
+  letterSpacing: 'normal',
+  textTransform: 'none',
+  textAlign: 'left',
+  lineHeight: 1.5,
+  color: '#6a9a78',
+  overflowWrap: 'anywhere',
+  zIndex: 9999,
+  pointerEvents: 'none',
+  clipPath: 'polygon(0 0, calc(100% - 10px) 0, 100% 10px, 100% 100%, 0 100%)',
+};
+
+/** Shows `text` at a fixed position while the pointer is over the children. */
+const Tip: FC<{ text: string; children: ReactNode; style?: React.CSSProperties }> = ({ text, children, style }) => {
+  const [shown, setShown] = useState(false);
+  return (
+    <span onMouseEnter={() => setShown(true)} onMouseLeave={() => setShown(false)} style={{ display: 'inline-flex', ...style }}>
+      {children}
+      {shown && createPortal(<div style={TOOLTIP_STYLE}>{text}</div>, document.body)}
+    </span>
+  );
+};
+
+const selectStyle: React.CSSProperties = {
+  padding: '1px 4px',
+  fontSize: sizes.text.sm,
+  fontFamily: fonts.mono,
+  background: colors.bg.primary,
+  border: `1px solid ${colors.border.accent}`,
+  borderRadius: sizes.radius.sm,
+  color: colors.text.secondary,
+  outline: 'none',
+  cursor: 'pointer',
+};
+
+/** Moves a workspace entry to another project. Has no hooks, so tests can call it. */
+export const AssignMenu: FC<{
+  entry: KnowledgeEntry;
+  projects: ProjectChoice[];
+  onAssign: (key: string, target: string, from: string) => void;
+}> = ({ entry, projects, onAssign }) => {
+  const from = knowledgeProjectOf(entry);
+  const targets = [...projects, { root: ALL_PROJECTS, label: 'All projects' }]
+    .filter((t) => rootKey(t.root) !== rootKey(from));
+  return (
+    <select value="" onChange={(e) => { if (e.target.value) onAssign(entry.key, e.target.value, from); }} style={selectStyle}>
+      <option value="">Assign to...</option>
+      {targets.map((t) => <option key={t.root} value={t.root}>{t.label}</option>)}
+    </select>
+  );
+};
 
 // ── Tier metadata (MemPalace-inspired loading tiers) ───────────────────────
 
@@ -73,10 +212,21 @@ export interface KnowledgePanelProps {
   workspace: KnowledgeEntry[];
   plan: KnowledgeEntry[];
   planName?: string;
-  onAdd: (key: string, value: string, scope: 'workspace' | 'plan', validUntil?: number, tier?: KnowledgeTier) => void;
-  onEdit: (key: string, value: string, scope: 'workspace' | 'plan', validUntil?: number, tier?: KnowledgeTier) => void;
-  onDelete: (key: string, scope: 'workspace' | 'plan') => void;
+  /** `project` is the root, `all` or `unassigned` of a workspace entry. Without it the host takes the one of the window. */
+  onAdd: SaveEntry;
+  onEdit: SaveEntry;
+  onDelete: DeleteEntry;
+  onAssign: (key: string, target: string, from: string) => void;
+  /** Roots of the projects that are open in any window. */
+  projects?: string[];
+  /** Root of the project of this window. */
+  currentProject?: string | null;
+  assignOutcome?: KnowledgeAssignOutcome | null;
+  onDismissAssignOutcome?: () => void;
 }
+
+type SaveEntry = (key: string, value: string, scope: 'workspace' | 'plan', validUntil?: number, tier?: KnowledgeTier, project?: string) => void;
+type DeleteEntry = (key: string, scope: 'workspace' | 'plan', project?: string) => void;
 
 // ── Expiration presets (MemPalace-inspired temporal validity) ──────────────
 
@@ -113,7 +263,14 @@ const TRUNCATE_LENGTH = 200;
 
 // ── Inline add form ────────────────────────────────────────────────────────
 
-const AddForm: FC<{ scope: 'workspace' | 'plan'; onSave: (key: string, value: string, scope: 'workspace' | 'plan', validUntil?: number, tier?: KnowledgeTier) => void; onCancel: () => void }> = ({ scope, onSave, onCancel }) => {
+const AddForm: FC<{
+  scope: 'workspace' | 'plan';
+  /** Where a workspace entry goes, and its name. */
+  project?: string;
+  projectLabel?: string;
+  onSave: SaveEntry;
+  onCancel: () => void;
+}> = ({ scope, project, projectLabel, onSave, onCancel }) => {
   const [key, setKey] = useState('');
   const [value, setValue] = useState('');
   const [expiration, setExpiration] = useState<string>('Never');
@@ -124,13 +281,13 @@ const AddForm: FC<{ scope: 'workspace' | 'plan'; onSave: (key: string, value: st
     const k = key.trim();
     const v = value.trim();
     if (!k || !v) return;
-    onSave(k, v, scope, expirationFromPreset(expiration), tier);
+    onSave(k, v, scope, expirationFromPreset(expiration), tier, project);
     setKey('');
     setValue('');
     setExpiration('Never');
     setTier(scope === 'workspace' ? 'L1' : 'L2');
     onCancel();
-  }, [key, value, scope, expiration, tier, onSave, onCancel]);
+  }, [key, value, scope, project, expiration, tier, onSave, onCancel]);
 
   const inputStyle: React.CSSProperties = {
     width: '100%',
@@ -156,6 +313,13 @@ const AddForm: FC<{ scope: 'workspace' | 'plan'; onSave: (key: string, value: st
       flexDirection: 'column',
       gap: sizes.spacing.xs,
     }}>
+      {scope === 'workspace' && (
+        <div style={{ fontSize: sizes.text.sm, color: colors.text.dim }}>
+          {projectLabel
+            ? <>Adds to: <span style={{ color: colors.text.secondary }}>{projectLabel}</span></>
+            : 'Adds without a project. No agent gets it until you assign it.'}
+        </div>
+      )}
       <input
         type="text"
         placeholder="Key"
@@ -176,15 +340,16 @@ const AddForm: FC<{ scope: 'workspace' | 'plan'; onSave: (key: string, value: st
           <label style={{ fontSize: sizes.text.sm, color: colors.text.dim, fontFamily: fonts.mono, flexShrink: 0 }}>
             Tier:
           </label>
-          <select
-            value={tier}
-            onChange={(e) => setTier(e.target.value as KnowledgeTier)}
-            style={{ ...inputStyle, width: 'auto', flex: 1, cursor: 'pointer' }}
-            title="L0 = critical identity (keep tiny). L1 = essentials. Both load into every agent session."
-          >
-            <option value="L0">L0 — Identity (~50-100 tok, critical)</option>
-            <option value="L1">L1 — Essentials (~500-800 tok, default)</option>
-          </select>
+          <Tip text="L0 = critical identity (keep tiny). L1 = essentials. Both load into every agent session." style={{ flex: 1 }}>
+            <select
+              value={tier}
+              onChange={(e) => setTier(e.target.value as KnowledgeTier)}
+              style={{ ...inputStyle, width: 'auto', flex: 1, cursor: 'pointer' }}
+            >
+              <option value="L0">L0 — Identity (~50-100 tok, critical)</option>
+              <option value="L1">L1 — Essentials (~500-800 tok, default)</option>
+            </select>
+          </Tip>
         </div>
       )}
 
@@ -193,21 +358,22 @@ const AddForm: FC<{ scope: 'workspace' | 'plan'; onSave: (key: string, value: st
         <label style={{ fontSize: sizes.text.sm, color: colors.text.dim, fontFamily: fonts.mono, flexShrink: 0 }}>
           Expires after:
         </label>
-        <select
-          value={expiration}
-          onChange={(e) => setExpiration(e.target.value)}
-          style={{
-            ...inputStyle,
-            width: 'auto',
-            flex: 1,
-            cursor: 'pointer',
-          }}
-          title="When this entry should auto-expire. Expired entries are excluded from agent reads by default but still visible in the UI."
-        >
-          {EXPIRATION_PRESETS.map((p) => (
-            <option key={p.label} value={p.label}>{p.label}</option>
-          ))}
-        </select>
+        <Tip text="When this entry should auto-expire. Expired entries are excluded from agent reads by default but still visible in the UI." style={{ flex: 1 }}>
+          <select
+            value={expiration}
+            onChange={(e) => setExpiration(e.target.value)}
+            style={{
+              ...inputStyle,
+              width: 'auto',
+              flex: 1,
+              cursor: 'pointer',
+            }}
+          >
+            {EXPIRATION_PRESETS.map((p) => (
+              <option key={p.label} value={p.label}>{p.label}</option>
+            ))}
+          </select>
+        </Tip>
       </div>
       <div style={{ display: 'flex', gap: sizes.spacing.xs, justifyContent: 'flex-end' }}>
         <button
@@ -251,9 +417,11 @@ const AddForm: FC<{ scope: 'workspace' | 'plan'; onSave: (key: string, value: st
 
 const EntryRow: FC<{
   entry: KnowledgeEntry;
-  onEdit: (key: string, value: string, scope: 'workspace' | 'plan', validUntil?: number, tier?: KnowledgeTier) => void;
-  onDelete: (key: string, scope: 'workspace' | 'plan') => void;
-}> = ({ entry, onEdit, onDelete }) => {
+  projects: ProjectChoice[];
+  onEdit: SaveEntry;
+  onDelete: DeleteEntry;
+  onAssign: (key: string, target: string, from: string) => void;
+}> = ({ entry, projects, onEdit, onDelete, onAssign }) => {
   const [expanded, setExpanded] = useState(false);
   const [editing, setEditing] = useState(false);
   const [editValue, setEditValue] = useState(entry.value);
@@ -267,6 +435,8 @@ const EntryRow: FC<{
   const isExpired = entry.validUntil !== undefined && entry.validUntil < Date.now();
   const effectiveTier = getEffectiveTier(entry);
   const tierMeta = TIER_INFO[effectiveTier];
+  // Plan entries belong to their plan.
+  const project = entry.scope === 'workspace' ? knowledgeProjectOf(entry) : undefined;
 
   const handleSaveEdit = useCallback(() => {
     const v = editValue.trim();
@@ -275,14 +445,14 @@ const EntryRow: FC<{
     let validUntil: number | undefined;
     if (editExpiration === 'Keep current') validUntil = entry.validUntil;
     else validUntil = expirationFromPreset(editExpiration);
-    onEdit(entry.key, v, entry.scope, validUntil, editTier);
+    onEdit(entry.key, v, entry.scope, validUntil, editTier, project);
     setEditing(false);
-  }, [editValue, editExpiration, editTier, entry.key, entry.scope, entry.validUntil, onEdit]);
+  }, [editValue, editExpiration, editTier, entry.key, entry.scope, entry.validUntil, project, onEdit]);
 
   // Quick-action: Extend an expired entry by 24h (resets its validUntil, preserves tier)
   const handleExtend = useCallback(() => {
-    onEdit(entry.key, entry.value, entry.scope, Date.now() + 24 * 60 * 60 * 1000, entry.tier);
-  }, [entry.key, entry.value, entry.scope, entry.tier, onEdit]);
+    onEdit(entry.key, entry.value, entry.scope, Date.now() + 24 * 60 * 60 * 1000, entry.tier, project);
+  }, [entry.key, entry.value, entry.scope, entry.tier, project, onEdit]);
 
   return (
     <div style={{
@@ -294,41 +464,58 @@ const EntryRow: FC<{
       opacity: entry.validUntil && entry.validUntil < Date.now() ? 0.4 : 1,
     }}>
       {/* Header: key + actions */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: sizes.spacing.xs, fontSize: sizes.text.md }}>
+      <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: sizes.spacing.xs, fontSize: sizes.text.md }}>
         <span style={{
           color: entry.validUntil && entry.validUntil < Date.now() ? colors.text.dim : colors.text.primary,
           fontWeight: 600,
           textDecoration: entry.validUntil && entry.validUntil < Date.now() ? 'line-through' : 'none',
         }}>{entry.key}</span>
         {/* Tier badge — MemPalace loading tier */}
-        <span
-          title={`${tierMeta.label} (${tierMeta.tokenBudget}) — ${tierMeta.description}`}
-          style={{
-            fontSize: sizes.text.xs, fontWeight: 700,
-            color: tierMeta.color,
-            background: `${tierMeta.color}1f`,
-            border: `1px solid ${tierMeta.color}66`,
-            borderRadius: 3, padding: '0 4px',
-            fontFamily: fonts.mono,
-          }}
-        >
-          {tierMeta.shortName}
-        </span>
-        {/* Source pill — show "auto" for entries seeded from instruction files */}
-        {entry.source === 'auto' && (
+        <Tip text={`${tierMeta.label} (${tierMeta.tokenBudget}). ${tierMeta.description}`}>
           <span
-            title="Auto-discovered from a workspace instruction file (CLAUDE.md, AGENTS.md, .cursorrules, copilot-instructions.md, or .claude/rules/*.md). Edit the source file to update."
             style={{
-              fontSize: sizes.text.xs, fontWeight: 600, letterSpacing: '0.06em',
-              color: colors.text.dim,
-              background: 'rgba(255,255,255,0.05)',
-              border: `1px dashed ${colors.border.primary}`,
+              fontSize: sizes.text.xs, fontWeight: 700,
+              color: tierMeta.color,
+              background: `${tierMeta.color}1f`,
+              border: `1px solid ${tierMeta.color}66`,
               borderRadius: 3, padding: '0 4px',
-              fontFamily: fonts.mono, textTransform: 'uppercase',
+              fontFamily: fonts.mono,
             }}
           >
-            auto
+            {tierMeta.shortName}
           </span>
+        </Tip>
+        {project !== undefined && (
+          <Tip text={project === ALL_PROJECTS ? 'Agents of every project get this entry.'
+            : project === UNASSIGNED ? 'No agent gets this entry until you assign it to a project.'
+              : `Only agents of this project get this entry: ${project}`}
+          >
+            <span style={{
+              fontSize: sizes.text.xs, fontWeight: 600,
+              color: project === UNASSIGNED ? '#cc8833' : colors.text.secondary,
+              border: `1px solid ${project === UNASSIGNED ? '#cc8833' : colors.border.primary}`,
+              borderRadius: 3, padding: '0 4px',
+            }}>
+              {projectName(project, projects)}
+            </span>
+          </Tip>
+        )}
+        {/* Source pill — show "auto" for entries seeded from instruction files */}
+        {entry.source === 'auto' && (
+          <Tip text="Auto-discovered from a workspace instruction file (CLAUDE.md, AGENTS.md, .cursorrules, copilot-instructions.md, or .claude/rules/*.md). Edit the source file to update.">
+            <span
+              style={{
+                fontSize: sizes.text.xs, fontWeight: 600, letterSpacing: '0.06em',
+                color: colors.text.dim,
+                background: 'rgba(255,255,255,0.05)',
+                border: `1px dashed ${colors.border.primary}`,
+                borderRadius: 3, padding: '0 4px',
+                fontFamily: fonts.mono, textTransform: 'uppercase',
+              }}
+            >
+              auto
+            </span>
+          </Tip>
         )}
         {entry.validUntil && entry.validUntil < Date.now() && (
           <span style={{
@@ -345,56 +532,65 @@ const EntryRow: FC<{
           {entry.author} &middot; {relativeTime(entry.updatedAt)}
         </span>
         {isExpired && (
+          <Tip text="Extend by 24 hours">
+            <button
+              type="button"
+              onClick={handleExtend}
+              style={{
+                background: 'rgba(204,136,51,0.15)',
+                border: '1px solid #cc8833',
+                color: '#cc8833',
+                cursor: 'pointer',
+                padding: '0 6px',
+                fontSize: sizes.text.sm,
+                fontFamily: fonts.mono,
+                borderRadius: 3,
+              }}
+            >
+              +24h
+            </button>
+          </Tip>
+        )}
+        {/* An imported file would come back in its own project, so it stays there. */}
+        {project !== undefined && entry.source !== 'auto' && (
+          <Tip text="Choose which agents get this entry.">
+            <AssignMenu entry={entry} projects={projects} onAssign={onAssign} />
+          </Tip>
+        )}
+        <Tip text="Edit">
           <button
             type="button"
-            onClick={handleExtend}
-            title="Extend by 24 hours"
+            onClick={() => { setEditing(!editing); setEditValue(entry.value); setEditExpiration(entry.validUntil ? 'Keep current' : 'Never'); }}
             style={{
-              background: 'rgba(204,136,51,0.15)',
-              border: '1px solid #cc8833',
-              color: '#cc8833',
+              background: 'transparent',
+              border: 'none',
+              color: colors.text.dim,
               cursor: 'pointer',
-              padding: '0 6px',
-              fontSize: sizes.text.sm,
+              padding: '0 2px',
+              fontSize: sizes.text.xs,
               fontFamily: fonts.mono,
-              borderRadius: 3,
             }}
           >
-            +24h
+            &#9998;
           </button>
-        )}
-        <button
-          type="button"
-          onClick={() => { setEditing(!editing); setEditValue(entry.value); setEditExpiration(entry.validUntil ? 'Keep current' : 'Never'); }}
-          title="Edit"
-          style={{
-            background: 'transparent',
-            border: 'none',
-            color: colors.text.dim,
-            cursor: 'pointer',
-            padding: '0 2px',
-            fontSize: sizes.text.xs,
-            fontFamily: fonts.mono,
-          }}
-        >
-          &#9998;
-        </button>
-        <button
-          type="button"
-          onClick={() => onDelete(entry.key, entry.scope)}
-          title="Delete"
-          style={{
-            background: 'transparent',
-            border: 'none',
-            color: colors.text.dim,
-            cursor: 'pointer',
-            padding: '0 2px',
-            fontSize: sizes.text.xs,
-            fontFamily: fonts.mono,
-          }}
-        >
-          &#10005;
-        </button>
+        </Tip>
+        <Tip text="Delete">
+          <button
+            type="button"
+            onClick={() => onDelete(entry.key, entry.scope, project)}
+            style={{
+              background: 'transparent',
+              border: 'none',
+              color: colors.text.dim,
+              cursor: 'pointer',
+              padding: '0 2px',
+              fontSize: sizes.text.xs,
+              fontFamily: fonts.mono,
+            }}
+          >
+            &#10005;
+          </button>
+        </Tip>
       </div>
 
       {/* Value or edit form */}
@@ -535,12 +731,24 @@ const Section: FC<{
   entries: KnowledgeEntry[];
   /** When true, renders a sub-header per tier (L0, L1, Untiered) with entries grouped beneath it. */
   groupByTier?: boolean;
-  onAdd: (key: string, value: string, scope: 'workspace' | 'plan', validUntil?: number, tier?: KnowledgeTier) => void;
-  onEdit: (key: string, value: string, scope: 'workspace' | 'plan', validUntil?: number, tier?: KnowledgeTier) => void;
-  onDelete: (key: string, scope: 'workspace' | 'plan') => void;
-}> = ({ title, description, tierBadges, scope, entries, groupByTier, onAdd, onEdit, onDelete }) => {
+  projects: ProjectChoice[];
+  /** Where a new workspace entry goes. */
+  addTo?: string;
+  onAdd: SaveEntry;
+  onEdit: SaveEntry;
+  onDelete: DeleteEntry;
+  onAssign: (key: string, target: string, from: string) => void;
+}> = ({ title, description, tierBadges, scope, entries, groupByTier, projects, addTo, onAdd, onEdit, onDelete, onAssign }) => {
   const [collapsed, setCollapsed] = useState(false);
   const [showAddForm, setShowAddForm] = useState(false);
+
+  // The same key can exist in several projects.
+  const row = (entry: KnowledgeEntry) => (
+    <EntryRow
+      key={JSON.stringify([rootKey(knowledgeProjectOf(entry)), entry.key])}
+      entry={entry} projects={projects} onEdit={onEdit} onDelete={onDelete} onAssign={onAssign}
+    />
+  );
 
   return (
     <div style={{ marginBottom: sizes.spacing.md }}>
@@ -578,19 +786,19 @@ const Section: FC<{
         {tierBadges?.map((t) => {
           const tm = TIER_INFO[t];
           return (
-            <span
-              key={t}
-              title={`${tm.label} (${tm.tokenBudget}) — ${tm.description}`}
-              style={{
-                fontSize: sizes.text.xs, fontWeight: 700,
-                color: tm.color, background: `${tm.color}1f`,
-                border: `1px solid ${tm.color}66`,
-                borderRadius: 3, padding: '0 4px',
-                fontFamily: fonts.mono,
-              }}
-            >
-              {tm.shortName}
-            </span>
+            <Tip key={t} text={`${tm.label} (${tm.tokenBudget}). ${tm.description}`}>
+              <span
+                style={{
+                  fontSize: sizes.text.xs, fontWeight: 700,
+                  color: tm.color, background: `${tm.color}1f`,
+                  border: `1px solid ${tm.color}66`,
+                  borderRadius: 3, padding: '0 4px',
+                  fontFamily: fonts.mono,
+                }}
+              >
+                {tm.shortName}
+              </span>
+            </Tip>
           );
         })}
         <span style={{
@@ -632,7 +840,13 @@ const Section: FC<{
 
       {/* Add form */}
       {showAddForm && (
-        <AddForm scope={scope} onSave={onAdd} onCancel={() => setShowAddForm(false)} />
+        <AddForm
+          scope={scope}
+          project={addTo}
+          projectLabel={addTo === undefined ? undefined : projectName(addTo, projects)}
+          onSave={onAdd}
+          onCancel={() => setShowAddForm(false)}
+        />
       )}
 
       {/* Entries */}
@@ -664,16 +878,12 @@ const Section: FC<{
                     <span>{tm.label.replace(/^L\d\s*—\s*/, '')}</span>
                     <span style={{ opacity: 0.7 }}>({bucket.length})</span>
                   </div>
-                  {bucket.map((entry) => (
-                    <EntryRow key={entry.key} entry={entry} onEdit={onEdit} onDelete={onDelete} />
-                  ))}
+                  {bucket.map(row)}
                 </div>
               );
             })
           ) : (
-            entries.map((entry) => (
-              <EntryRow key={entry.key} entry={entry} onEdit={onEdit} onDelete={onDelete} />
-            ))
+            entries.map(row)
           )}
           {entries.length === 0 && !showAddForm && (
             <div style={{ fontSize: sizes.text.sm, color: colors.text.dim, padding: sizes.spacing.xs }}>
@@ -688,7 +898,11 @@ const Section: FC<{
 
 // ── Main component ─────────────────────────────────────────────────────────
 
-export const KnowledgePanel: FC<KnowledgePanelProps> = ({ workspace, plan, planName, onAdd, onEdit, onDelete }) => {
+export const KnowledgePanel: FC<KnowledgePanelProps> = ({
+  workspace, plan, planName, onAdd, onEdit, onDelete, onAssign, projects = [], currentProject = null, assignOutcome, onDismissAssignOutcome,
+}) => {
+  /** Null until the user chooses, so the project of the window is selected when it arrives. */
+  const [chosen, setChosen] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [showExpired, setShowExpired] = useState(false);
   const [showInfo, setShowInfo] = useState(false);
@@ -713,11 +927,30 @@ export const KnowledgePanel: FC<KnowledgePanelProps> = ({ workspace, plan, planN
     );
   }, [search, showExpired]);
 
-  const filteredWorkspace = filterEntries(workspace);
+  // Open projects and those that have entries, that of this window first.
+  const roots = new Map<string, string>();
+  for (const root of [currentProject, ...projects, ...workspace.map(knowledgeProjectOf)]) {
+    if (root && root !== ALL_PROJECTS && root !== UNASSIGNED && !roots.has(rootKey(root))) roots.set(rootKey(root), root);
+  }
+  const labels = projectLabels([...roots.values()]);
+  const currentKey = currentProject ? rootKey(currentProject) : null;
+  const choices: ProjectChoice[] = [...roots]
+    .map(([key, root]) => ({ root, label: labels.get(key)! }))
+    .sort((a, b) => Number(rootKey(b.root) === currentKey) - Number(rootKey(a.root) === currentKey) || a.label.localeCompare(b.label));
+
+  const unassigned = workspace.filter((e) => knowledgeProjectOf(e) === UNASSIGNED).length;
+  const current = currentKey === null ? undefined : roots.get(currentKey);
+  // A choice can disappear: its window closes, or its last entry is moved.
+  const isOffered = chosen === EVERY_ENTRY || (chosen === UNASSIGNED ? unassigned > 0 : chosen !== null && roots.has(rootKey(chosen)));
+  const filter = isOffered ? chosen! : current ?? EVERY_ENTRY;
+  const addTo = filter === EVERY_ENTRY || filter === UNASSIGNED ? current : filter;
+  const ofProject = entriesOfProject(workspace, filter);
+
+  const filteredWorkspace = filterEntries(ofProject);
   const filteredPlan = filterEntries(plan);
 
   // Stats — total / active / expired / expiring soon (next 24h)
-  const allEntries = [...workspace, ...plan];
+  const allEntries = [...ofProject, ...plan];
   const now = Date.now();
   const stats = {
     total: allEntries.length,
@@ -748,7 +981,6 @@ export const KnowledgePanel: FC<KnowledgePanelProps> = ({ workspace, plan, planN
             padding: 0, fontFamily: fonts.mono, fontSize: sizes.text.md,
             display: 'flex', alignItems: 'center', gap: 4,
           }}
-          title="Show explanation of the knowledge loading tiers"
         >
           <span style={{ fontSize: 9, transform: showInfo ? 'rotate(90deg)' : 'none', transition: 'transform 0.15s', display: 'inline-block' }}>{'\u25B6'}</span>
           <span>ⓘ How knowledge loads into agents (L0–L3)</span>
@@ -800,41 +1032,87 @@ export const KnowledgePanel: FC<KnowledgePanelProps> = ({ workspace, plan, planN
         fontSize: sizes.text.sm, fontFamily: fonts.mono,
       }}>
         <span style={{ color: colors.text.dim, fontWeight: 600 }}>Entries:</span>
-        <span style={{ color: colors.text.dim }} title="Entries that agents currently see (not expired)">
-          <span style={{ color: colors.text.primary, fontWeight: 600 }}>{active}</span> active
-        </span>
-        {stats.permanent > 0 && (
-          <span style={{ color: colors.text.dim }} title="Entries with no expiration set — never expire">
-            <span style={{ color: colors.text.secondary }}>{stats.permanent}</span> never expire
+        <Tip text="Entries that are not expired">
+          <span style={{ color: colors.text.dim }}>
+            <span style={{ color: colors.text.primary, fontWeight: 600 }}>{active}</span> active
           </span>
+        </Tip>
+        {stats.permanent > 0 && (
+          <Tip text="Entries with no expiration set">
+            <span style={{ color: colors.text.dim }}>
+              <span style={{ color: colors.text.secondary }}>{stats.permanent}</span> never expire
+            </span>
+          </Tip>
         )}
         {stats.expiringSoon > 0 && (
-          <span style={{ color: '#cc8833' }} title="Entries that will expire within the next 24 hours">
-            <span style={{ fontWeight: 600 }}>{stats.expiringSoon}</span> expiring within 24h
-          </span>
+          <Tip text="Entries that will expire within the next 24 hours">
+            <span style={{ color: '#cc8833' }}>
+              <span style={{ fontWeight: 600 }}>{stats.expiringSoon}</span> expiring within 24h
+            </span>
+          </Tip>
         )}
         {stats.expired > 0 && (
-          <span style={{ color: '#cc4444' }} title="Entries past their validUntil timestamp — excluded from agent reads by default">
-            <span style={{ fontWeight: 600 }}>{stats.expired}</span> expired
-          </span>
+          <Tip text="Expired entries. Agents do not get them by default.">
+            <span style={{ color: '#cc4444' }}>
+              <span style={{ fontWeight: 600 }}>{stats.expired}</span> expired
+            </span>
+          </Tip>
         )}
-        <label
-          style={{
-            marginLeft: 'auto',
-            display: 'flex', alignItems: 'center', gap: 4,
-            cursor: 'pointer', color: colors.text.dim,
-          }}
-          title="When off, expired entries are hidden in this view (matches what agents see by default via eh_read_shared). Toggle on to inspect the full audit trail including stale entries."
+        <Tip
+          text="When off, expired entries are hidden in this view (matches what agents see by default via eh_read_shared). Toggle on to inspect the full audit trail including stale entries."
+          style={{ marginLeft: 'auto' }}
         >
-          <input
-            type="checkbox"
-            checked={showExpired}
-            onChange={(e) => setShowExpired(e.target.checked)}
-            style={{ cursor: 'pointer' }}
-          />
-          Show expired entries
-        </label>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer', color: colors.text.dim }}>
+            <input
+              type="checkbox"
+              checked={showExpired}
+              onChange={(e) => setShowExpired(e.target.checked)}
+              style={{ cursor: 'pointer' }}
+            />
+            Show expired entries
+          </label>
+        </Tip>
       </div>
+
+      {/* Project filter */}
+      <div style={{ display: 'flex', alignItems: 'center', gap: sizes.spacing.xs, marginBottom: sizes.spacing.sm, flexShrink: 0, fontSize: sizes.text.sm }}>
+        <span style={{ color: colors.text.dim, fontWeight: 600 }}>Project:</span>
+        <Tip text="A project shows its own entries and those for all projects. Plan entries are always shown.">
+          <select value={filter} onChange={(e) => setChosen(e.target.value)} style={selectStyle}>
+            {choices.map((c) => (
+              <option key={c.root} value={c.root}>{rootKey(c.root) === currentKey ? `${c.label} (this window)` : c.label}</option>
+            ))}
+            {unassigned > 0 && <option value={UNASSIGNED}>No project ({unassigned})</option>}
+            <option value={EVERY_ENTRY}>Show everything</option>
+          </select>
+        </Tip>
+      </div>
+
+      {unassigned > 0 && (
+        <div style={{ display: 'flex', alignItems: 'center', gap: sizes.spacing.sm, marginBottom: sizes.spacing.sm, flexShrink: 0, fontSize: sizes.text.sm, color: '#cc8833' }}>
+          <span>
+            {unassigned === 1
+              ? '1 entry has no project. No agent gets it until you assign it.'
+              : `${unassigned} entries have no project. No agent gets them until you assign them.`}
+          </span>
+          {filter !== UNASSIGNED && (
+            <button type="button" onClick={() => setChosen(UNASSIGNED)} style={{ ...selectStyle, color: '#cc8833', borderColor: '#cc8833' }}>
+              Show
+            </button>
+          )}
+        </div>
+      )}
+
+      {assignOutcome && (
+        <div style={{ display: 'flex', alignItems: 'center', gap: sizes.spacing.sm, marginBottom: sizes.spacing.sm, flexShrink: 0, fontSize: sizes.text.sm, color: assignOutcome.result === 'assigned' ? colors.text.secondary : '#cc4444' }}>
+          <span>
+            {assignOutcome.result === 'assigned' && `"${assignOutcome.key}" moved to ${projectName(assignOutcome.target, choices)}.`}
+            {assignOutcome.result === 'not-found' && `"${assignOutcome.key}" was not moved. It no longer exists where it was.`}
+            {assignOutcome.result === 'key-exists' && `"${assignOutcome.key}" was not moved. ${projectName(assignOutcome.target, choices)} already has an entry with this key. Delete one of the two first.`}
+          </span>
+          <button type="button" onClick={onDismissAssignOutcome} style={selectStyle}>OK</button>
+        </div>
+      )}
 
       {/* Search input */}
       <div style={{ marginBottom: sizes.spacing.md, flexShrink: 0 }}>
@@ -866,9 +1144,12 @@ export const KnowledgePanel: FC<KnowledgePanelProps> = ({ workspace, plan, planN
         scope="workspace"
         entries={filteredWorkspace}
         groupByTier
+        projects={choices}
+        addTo={addTo}
         onAdd={onAdd}
         onEdit={onEdit}
         onDelete={onDelete}
+        onAssign={onAssign}
       />
       <Section
         title={`Plan: ${planName ?? 'none'} — on demand`}
@@ -876,9 +1157,11 @@ export const KnowledgePanel: FC<KnowledgePanelProps> = ({ workspace, plan, planN
         description="Scoped to the active plan — task findings, debugging notes, decisions discovered during execution. Loaded only when an agent reads from this plan. Set expirations for facts that won't matter once the plan completes."
         scope="plan"
         entries={filteredPlan}
+        projects={choices}
         onAdd={onAdd}
         onEdit={onEdit}
         onDelete={onDelete}
+        onAssign={onAssign}
       />
       {/* L3 explainer card — directs users to event search instead of duplicating it here */}
       <div style={{

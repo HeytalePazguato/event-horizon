@@ -2,22 +2,19 @@
  * Project Graph store — CRUD over graph_nodes, graph_edges, graph_file_state.
  *
  * Wraps a sql.js Database. The schema (`GRAPH_SCHEMA_SQL`) must already be
- * applied — `EventHorizonDB.init()` does this and exposes a store via
- * `getProjectGraphStore()`.
+ * applied; `ProjectGraphDB` does this and exposes the store.
  *
  * Notable behaviors:
  * - upsertNode / upsertEdge use INSERT OR REPLACE keyed on id.
- * - graph_nodes_fts is an external-content FTS5 index — sync is manual:
- *   we delete the prior index entry (using the special `'delete'` insert)
- *   before each replace and insert the new entry afterwards. If FTS5 is
- *   unavailable (older sql.js builds), all sync calls are skipped silently
- *   and searchNodes falls back to LIKE.
+ * - searchNodes builds an index of all names at the first search and keeps it up
+ *   to date from then on.
  * - replaceFileNodes runs atomically per-file with a "shrink guard": if the
  *   new node count would be less than half the existing count it aborts
  *   without committing (the extractor probably crashed mid-file). Pass
  *   `force: true` to bypass.
- * - Edge cascade is app-level: when nodes are removed for a file, edges
- *   referencing those nodes are removed too.
+ * - When the nodes of a file are replaced or removed, edges from other files go
+ *   back to the placeholder they started with, so that the resolution pass can
+ *   find the new target. Edges that had none are removed.
  */
 
 import type { Database, SqlValue } from 'sql.js';
@@ -29,18 +26,47 @@ import type {
   GraphTag,
   RelationType,
 } from './index.js';
+import { pathKey } from '../projectRoot.js';
+import { GRAPH_VERSION, ORIGINAL_TARGET } from './schema.js';
+import { SearchIndex, type NodeFilter } from './searchIndex.js';
+import { makePlaceholder, refText } from './typeChain.js';
 
-interface ExistingFtsRow {
-  rowid: number;
-  id: string;
-  label: string;
-  type: string;
-  properties: string;
-}
+const INSERT_NODE = `INSERT OR REPLACE INTO graph_nodes
+  (id, label, type, source_file, source_location, properties, tag, confidence, workspace, content_hash, created_at, updated_at)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+const INSERT_EDGE = `INSERT OR REPLACE INTO graph_edges
+  (id, source_id, target_id, relation_type, tag, confidence, source_file, source_location, created_at)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+
+const nodeValues = (node: GraphNode): SqlValue[] => [
+  node.id,
+  node.label,
+  node.type,
+  node.sourceFile ?? null,
+  node.sourceLocation ?? null,
+  JSON.stringify(node.properties ?? {}),
+  node.tag,
+  node.confidence,
+  node.workspace ?? null,
+  node.contentHash ?? null,
+  node.createdAt,
+  node.updatedAt,
+];
+const edgeValues = (edge: GraphEdge): SqlValue[] => [
+  edge.id,
+  edge.sourceId,
+  edge.targetId,
+  edge.relationType,
+  edge.tag,
+  edge.confidence,
+  edge.sourceFile ?? null,
+  edge.sourceLocation ?? null,
+  edge.createdAt,
+];
 
 export class ProjectGraphStore {
   private db: Database;
-  private ftsAvailable: boolean;
+  private index: SearchIndex | null = null;
   private onMutate?: () => void;
 
   /**
@@ -52,69 +78,24 @@ export class ProjectGraphStore {
    */
   constructor(db: Database, onMutate?: () => void) {
     this.db = db;
-    this.ftsAvailable = this.detectFts();
     this.onMutate = onMutate;
   }
 
-  private detectFts(): boolean {
-    try {
-      const res = this.db.exec(
-        `SELECT name FROM sqlite_master WHERE type='table' AND name='graph_nodes_fts'`,
-      );
-      return res.length > 0 && res[0].values.length > 0;
-    } catch {
-      return false;
-    }
+  /** False for a graph of an earlier version, which a new build would improve. */
+  get isCurrent(): boolean {
+    return Number(this.db.exec('PRAGMA user_version')[0]?.values[0]?.[0] ?? 0) >= GRAPH_VERSION;
   }
 
   // ── Node CRUD ──────────────────────────────────────────────────────────
 
   upsertNode(node: GraphNode): void {
-    const existing = this.readFtsRowByNodeId(node.id);
-    if (existing) this.deleteFtsRow(existing);
-
-    const propertiesJson = JSON.stringify(node.properties ?? {});
-    this.db.run(
-      `INSERT OR REPLACE INTO graph_nodes
-       (id, label, type, source_file, source_location, properties, tag, confidence, workspace, content_hash, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        node.id,
-        node.label,
-        node.type,
-        node.sourceFile ?? null,
-        node.sourceLocation ?? null,
-        propertiesJson,
-        node.tag,
-        node.confidence,
-        node.workspace ?? null,
-        node.contentHash ?? null,
-        node.createdAt,
-        node.updatedAt,
-      ],
-    );
-
-    this.insertFtsRow(node, propertiesJson);
+    this.db.run(INSERT_NODE, nodeValues(node));
+    this.index?.add(node);
     this.onMutate?.();
   }
 
   upsertEdge(edge: GraphEdge): void {
-    this.db.run(
-      `INSERT OR REPLACE INTO graph_edges
-       (id, source_id, target_id, relation_type, tag, confidence, source_file, source_location, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        edge.id,
-        edge.sourceId,
-        edge.targetId,
-        edge.relationType,
-        edge.tag,
-        edge.confidence,
-        edge.sourceFile ?? null,
-        edge.sourceLocation ?? null,
-        edge.createdAt,
-      ],
-    );
+    this.db.run(INSERT_EDGE, edgeValues(edge));
     this.onMutate?.();
   }
 
@@ -128,151 +109,61 @@ export class ProjectGraphStore {
     contentHash: string,
     opts?: { force?: boolean },
   ): { committed: boolean; deleted: number; reason?: string } {
-    const existingNodes = this.getNodesByFile(file);
-    const existingCount = existingNodes.length;
-
-    if (
-      existingCount > 0 &&
-      nodes.length < existingCount * 0.5 &&
-      !opts?.force
-    ) {
+    const existingIds = this.idsOfFile(file);
+    if (existingIds.length > 0 && nodes.length < existingIds.length * 0.5 && !opts?.force) {
       return { committed: false, deleted: 0, reason: 'shrink-guard' };
     }
 
-    this.db.exec('BEGIN TRANSACTION');
-    try {
-      const existingIds = existingNodes.map((n) => n.id);
-
-      // Drop FTS entries for the prior nodes.
-      for (const n of existingNodes) {
-        this.deleteFtsRow({
-          rowid: this.lookupRowid(n.id) ?? -1,
-          id: n.id,
-          label: n.label,
-          type: n.type,
-          properties: JSON.stringify(n.properties ?? {}),
-        });
-      }
-
-      // Delete prior nodes for this file.
-      this.db.run(`DELETE FROM graph_nodes WHERE source_file = ?`, [file]);
-
-      // Cascade-delete edges referencing those nodes (app-level join).
-      if (existingIds.length > 0) {
-        const placeholders = existingIds.map(() => '?').join(',');
-        this.db.run(
-          `DELETE FROM graph_edges
-           WHERE source_id IN (${placeholders})
-              OR target_id IN (${placeholders})`,
-          [...existingIds, ...existingIds],
-        );
-      }
-      // Also drop edges whose source_file matches (e.g. edges authored by
-      // this file targeting nodes that live elsewhere).
-      this.db.run(`DELETE FROM graph_edges WHERE source_file = ?`, [file]);
-
-      // Insert new nodes + sync FTS.
-      for (const node of nodes) {
-        const propertiesJson = JSON.stringify(node.properties ?? {});
-        this.db.run(
-          `INSERT OR REPLACE INTO graph_nodes
-           (id, label, type, source_file, source_location, properties, tag, confidence, workspace, content_hash, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            node.id,
-            node.label,
-            node.type,
-            node.sourceFile ?? null,
-            node.sourceLocation ?? null,
-            propertiesJson,
-            node.tag,
-            node.confidence,
-            node.workspace ?? null,
-            node.contentHash ?? null,
-            node.createdAt,
-            node.updatedAt,
-          ],
-        );
-        this.insertFtsRow(node, propertiesJson);
-      }
-
-      // Insert new edges.
-      for (const edge of edges) {
-        this.db.run(
-          `INSERT OR REPLACE INTO graph_edges
-           (id, source_id, target_id, relation_type, tag, confidence, source_file, source_location, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            edge.id,
-            edge.sourceId,
-            edge.targetId,
-            edge.relationType,
-            edge.tag,
-            edge.confidence,
-            edge.sourceFile ?? null,
-            edge.sourceLocation ?? null,
-            edge.createdAt,
-          ],
-        );
-      }
-
-      // Update file state.
+    this.inTransaction(() => {
+      const incoming = this.removeFile(file);
+      this.runEach(INSERT_NODE, nodes.map(nodeValues));
+      this.runEach(INSERT_EDGE, edges.map(edgeValues));
+      this.reconnect(incoming, nodes);
       this.db.run(
         `INSERT OR REPLACE INTO graph_file_state
          (source_file, content_hash, last_extracted, extractor, node_count)
          VALUES (?, ?, ?, ?, ?)`,
         [file, contentHash, Date.now(), extractor, nodes.length],
       );
-
-      this.db.exec('COMMIT');
-      this.onMutate?.();
-      return { committed: true, deleted: existingCount };
-    } catch (err) {
-      try {
-        this.db.exec('ROLLBACK');
-      } catch {
-        /* rollback best-effort */
-      }
-      throw err;
-    }
+    });
+    for (const id of existingIds) this.index?.remove(id);
+    for (const node of nodes) this.index?.add(node);
+    return { committed: true, deleted: existingIds.length };
   }
 
   deleteFile(file: string): void {
-    const nodes = this.getNodesByFile(file);
-    const ids = nodes.map((n) => n.id);
-
-    this.db.exec('BEGIN TRANSACTION');
-    try {
-      for (const n of nodes) {
-        this.deleteFtsRow({
-          rowid: this.lookupRowid(n.id) ?? -1,
-          id: n.id,
-          label: n.label,
-          type: n.type,
-          properties: JSON.stringify(n.properties ?? {}),
-        });
-      }
-      this.db.run(`DELETE FROM graph_nodes WHERE source_file = ?`, [file]);
-      if (ids.length > 0) {
-        const placeholders = ids.map(() => '?').join(',');
-        this.db.run(
-          `DELETE FROM graph_edges
-           WHERE source_id IN (${placeholders})
-              OR target_id IN (${placeholders})`,
-          [...ids, ...ids],
-        );
-      }
-      this.db.run(`DELETE FROM graph_edges WHERE source_file = ?`, [file]);
+    const ids = this.idsOfFile(file);
+    this.inTransaction(() => {
+      this.reconnect(this.removeFile(file), []);
       this.db.run(`DELETE FROM graph_file_state WHERE source_file = ?`, [file]);
-      this.db.exec('COMMIT');
-      this.onMutate?.();
-    } catch (err) {
-      try {
-        this.db.exec('ROLLBACK');
-      } catch {
-        /* rollback best-effort */
+    });
+    for (const id of ids) this.index?.remove(id);
+  }
+
+  /** Removes the nodes of a file with their edges, and returns those that came from elsewhere. */
+  private removeFile(file: string): GraphEdge[] {
+    const ofFile = `(SELECT id FROM graph_nodes WHERE source_file = ?)`;
+    const incoming = this.query(
+      `SELECT * FROM graph_edges WHERE target_id IN ${ofFile} AND source_id NOT IN ${ofFile} AND source_file IS NOT ?`,
+      [file, file, file],
+    ).map(rowToEdge);
+    this.db.run(`DELETE FROM graph_edges WHERE source_id IN ${ofFile} OR target_id IN ${ofFile} OR source_file = ?`, [file, file, file]);
+    this.db.run(`DELETE FROM graph_nodes WHERE source_file = ?`, [file]);
+    return incoming;
+  }
+
+  private reconnect(incoming: GraphEdge[], nodes: GraphNode[]): void {
+    const ids = new Set(nodes.map((node) => node.id));
+    for (const edge of incoming) {
+      if (!ids.has(edge.targetId)) {
+        const at = edge.id.indexOf(ORIGINAL_TARGET);
+        const original = at < 0 ? '' : edge.id.slice(at + ORIGINAL_TARGET.length);
+        if (!refText(original)) continue;
+        edge.targetId = original;
+        edge.tag = 'EXTRACTED';
+        if (!this.getNodeById(original)) this.upsertNode(makePlaceholder(original, Date.now()));
       }
-      throw err;
+      this.upsertEdge(edge);
     }
   }
 
@@ -298,22 +189,29 @@ export class ProjectGraphStore {
   }
 
   getNodesByFile(file: string): GraphNode[] {
-    const stmt = this.db.prepare(
-      `SELECT * FROM graph_nodes WHERE source_file = ? ORDER BY created_at ASC`,
-    );
-    stmt.bind([file]);
-    const nodes: GraphNode[] = [];
-    while (stmt.step()) nodes.push(rowToNode(stmt.getAsObject()));
-    stmt.free();
-    return nodes;
+    return this.query(`SELECT * FROM graph_nodes WHERE source_file = ? ORDER BY created_at ASC`, [file]).map(rowToNode);
+  }
+
+  /** Nodes with exactly this name, real ones before placeholders. */
+  getNodesByLabel(label: string, type?: GraphNodeType): GraphNode[] {
+    const nodes = this.query(`SELECT * FROM graph_nodes WHERE label = ?`, [label]).map(rowToNode);
+    const isPlaceholder = (node: GraphNode): number => (refText(node.id) ? 1 : 0);
+    return nodes.filter((node) => !type || node.type === type).sort((a, b) => isPlaceholder(a) - isPlaceholder(b));
+  }
+
+  /** The file as the graph spells it, by its `pathKey`. */
+  findTrackedFile(key: string): string | null {
+    return this.getTrackedFiles().find((file) => pathKey(file) === key) ?? null;
+  }
+
+  /** When each file was read. */
+  getScanTimes(): Array<{ file: string; scannedAt: number }> {
+    return this.query(`SELECT source_file, last_extracted FROM graph_file_state`, [])
+      .map((row) => ({ file: row['source_file'] as string, scannedAt: row['last_extracted'] as number }));
   }
 
   getNodeById(id: string): GraphNode | null {
-    const stmt = this.db.prepare(`SELECT * FROM graph_nodes WHERE id = ?`);
-    stmt.bind([id]);
-    const found = stmt.step();
-    const row = found ? stmt.getAsObject() : null;
-    stmt.free();
+    const [row] = this.query(`SELECT * FROM graph_nodes WHERE id = ?`, [id]);
     return row ? rowToNode(row) : null;
   }
 
@@ -335,7 +233,8 @@ export class ProjectGraphStore {
       params.push(opts.targetId);
     }
     if (opts.relationType) {
-      conditions.push('relation_type = ?');
+      // SQLite would search all edges of the relation instead of the few of the node. The plus sign hides that index.
+      conditions.push(`${conditions.length > 0 ? '+' : ''}relation_type = ?`);
       params.push(opts.relationType);
     }
 
@@ -352,42 +251,34 @@ export class ProjectGraphStore {
     return edges;
   }
 
-  searchNodes(
-    query: string,
-    opts: { type?: string; tag?: string; limit?: number } = {},
-  ): GraphNode[] {
-    const limit = opts.limit ?? 50;
+  /** Nodes that match the words of the query, best first. */
+  searchNodes(query: string, opts: NodeFilter & { limit?: number } = {}): GraphNode[] {
+    return this.findNodes(query, opts).nodes;
+  }
 
-    if (this.ftsAvailable && query.trim().length > 0) {
-      try {
-        const stmt = this.db.prepare(
-          `SELECT n.*
-           FROM graph_nodes n
-           JOIN graph_nodes_fts fts ON n.rowid = fts.rowid
-           WHERE graph_nodes_fts MATCH ?
-           ORDER BY rank
-           LIMIT ?`,
-        );
-        stmt.bind([query, limit * 4]);
-        const results: GraphNode[] = [];
-        while (stmt.step()) results.push(rowToNode(stmt.getAsObject()));
-        stmt.free();
-        return applyNodeFilters(results, opts).slice(0, limit);
-      } catch {
-        // FTS query parse error — fall through to LIKE.
+  /** As `searchNodes`, from `offset` on and with the number of all matches. */
+  findNodes(query: string, { limit = 50, offset = 0, ...filter }: NodeFilter & { limit?: number; offset?: number } = {}): { nodes: GraphNode[]; total: number } {
+    const ids = this.searchIndex().search(query, filter);
+    return {
+      nodes: ids.slice(offset, offset + limit).flatMap((id) => this.getNodeById(id) ?? []),
+      total: ids.length,
+    };
+  }
+
+  private searchIndex(): SearchIndex {
+    if (!this.index || this.index.isWorn) {
+      const index = new SearchIndex();
+      const stmt = this.db.prepare(`SELECT id, label, type, tag, source_file, properties FROM graph_nodes`);
+      while (stmt.step()) {
+        const [id, label, type, tag, sourceFile, properties] = stmt.get() as string[];
+        index.add({
+          id, label, type: type as GraphNodeType, tag: tag as GraphTag, sourceFile, properties: parseProperties(properties),
+        });
       }
+      stmt.free();
+      this.index = index;
     }
-
-    // Fallback: LIKE search on label.
-    const like = `%${query}%`;
-    const stmt = this.db.prepare(
-      `SELECT * FROM graph_nodes WHERE label LIKE ? OR id LIKE ? LIMIT ?`,
-    );
-    stmt.bind([like, like, limit * 4]);
-    const results: GraphNode[] = [];
-    while (stmt.step()) results.push(rowToNode(stmt.getAsObject()));
-    stmt.free();
-    return applyNodeFilters(results, opts).slice(0, limit);
+    return this.index;
   }
 
   getStats(): { nodeCount: number; edgeCount: number; fileCount: number } {
@@ -458,17 +349,12 @@ export class ProjectGraphStore {
   }
 
   /** Drop every row from every graph table. Used by force rebuilds to recover
-   *  from polluted scans (e.g. wrong workspace folder). FTS5 rows are removed
-   *  via the special 'delete-all' command when available. */
+   *  from polluted scans (e.g. wrong workspace folder). */
   clearAll(): void {
     this.db.run(`DELETE FROM graph_nodes`);
     this.db.run(`DELETE FROM graph_edges`);
     this.db.run(`DELETE FROM graph_file_state`);
-    if (this.ftsAvailable) {
-      try {
-        this.db.run(`INSERT INTO graph_nodes_fts(graph_nodes_fts) VALUES('delete-all')`);
-      } catch { /* FTS rebuild on next insert */ }
-    }
+    this.index = null;
     this.onMutate?.();
   }
 
@@ -525,10 +411,22 @@ export class ProjectGraphStore {
   }
 
   deleteNode(id: string): void {
-    const existing = this.readFtsRowByNodeId(id);
-    if (existing) this.deleteFtsRow(existing);
     this.db.run(`DELETE FROM graph_nodes WHERE id = ?`, [id]);
+    this.index?.remove(id);
     this.onMutate?.();
+  }
+
+  /** Points edges to other nodes. */
+  retargetEdges(changes: Array<{ edgeId: string; targetId: string; tag: GraphTag }>): void {
+    if (changes.length === 0) return;
+    this.inTransaction(() => {
+      this.runEach(
+        `UPDATE graph_edges SET target_id = ?, tag = ?, confidence = ? WHERE id = ?`,
+        changes.map(({ edgeId, targetId, tag }) => [targetId, tag, tag === 'EXTRACTED' ? 1 : 0.6, edgeId]),
+      );
+      // A function that calls itself needs no edge.
+      this.db.run(`DELETE FROM graph_edges WHERE source_id = target_id`);
+    });
   }
 
   deleteEdge(id: string): void {
@@ -536,83 +434,70 @@ export class ProjectGraphStore {
     this.onMutate?.();
   }
 
-  // ── FTS sync helpers ───────────────────────────────────────────────────
+  // ── SQL helpers ────────────────────────────────────────────────────────
 
-  private lookupRowid(nodeId: string): number | null {
-    const stmt = this.db.prepare(`SELECT rowid FROM graph_nodes WHERE id = ?`);
-    stmt.bind([nodeId]);
-    const found = stmt.step();
-    const rowid = found ? (stmt.getAsObject()['rowid'] as number) : null;
-    stmt.free();
-    return rowid;
+  private idsOfFile(file: string): string[] {
+    return this.query(`SELECT id FROM graph_nodes WHERE source_file = ?`, [file]).map((row) => row['id'] as string);
   }
 
-  private readFtsRowByNodeId(nodeId: string): ExistingFtsRow | null {
-    const stmt = this.db.prepare(
-      `SELECT rowid, id, label, type, properties FROM graph_nodes WHERE id = ?`,
-    );
-    stmt.bind([nodeId]);
-    const found = stmt.step();
-    if (!found) {
+  private query(sql: string, params: SqlValue[]): Array<Record<string, SqlValue>> {
+    const stmt = this.db.prepare(sql);
+    try {
+      stmt.bind(params);
+      const rows: Array<Record<string, SqlValue>> = [];
+      while (stmt.step()) rows.push(stmt.getAsObject());
+      return rows;
+    } finally {
       stmt.free();
-      return null;
-    }
-    const row = stmt.getAsObject();
-    stmt.free();
-    return {
-      rowid: row['rowid'] as number,
-      id: row['id'] as string,
-      label: row['label'] as string,
-      type: row['type'] as string,
-      properties: row['properties'] as string,
-    };
-  }
-
-  private deleteFtsRow(row: ExistingFtsRow): void {
-    if (!this.ftsAvailable || row.rowid < 0) return;
-    try {
-      this.db.run(
-        `INSERT INTO graph_nodes_fts(graph_nodes_fts, rowid, id, label, type, properties)
-         VALUES('delete', ?, ?, ?, ?, ?)`,
-        [row.rowid, row.id, row.label, row.type, row.properties],
-      );
-    } catch {
-      /* FTS sync best-effort */
     }
   }
 
-  private insertFtsRow(node: GraphNode, propertiesJson: string): void {
-    if (!this.ftsAvailable) return;
-    const rowid = this.lookupRowid(node.id);
-    if (rowid === null) return;
+  private runEach(sql: string, rows: SqlValue[][]): void {
+    const stmt = this.db.prepare(sql);
     try {
-      this.db.run(
-        `INSERT INTO graph_nodes_fts(rowid, id, label, type, properties)
-         VALUES(?, ?, ?, ?, ?)`,
-        [rowid, node.id, node.label, node.type, propertiesJson],
-      );
-    } catch {
-      /* FTS sync best-effort */
+      for (const row of rows) stmt.run(row);
+    } finally {
+      stmt.free();
     }
+  }
+
+  private inTransaction(work: () => void): void {
+    this.db.exec('BEGIN TRANSACTION');
+    try {
+      work();
+      this.db.exec('COMMIT');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        /* rollback best-effort */
+      }
+      // It may have nodes that the database has not.
+      this.index = null;
+      throw err;
+    }
+    this.onMutate?.();
   }
 }
 
 // ── Row mappers ──────────────────────────────────────────────────────────
 
-function rowToNode(row: Record<string, SqlValue>): GraphNode {
-  let properties: Record<string, unknown>;
+function parseProperties(json: string | null): Record<string, unknown> {
   try {
-    properties = JSON.parse((row['properties'] as string) ?? '{}');
+    return JSON.parse(json ?? '{}') as Record<string, unknown>;
   } catch {
-    properties = {};
+    return {};
   }
+}
+
+function rowToNode(row: Record<string, SqlValue>): GraphNode {
   return {
     id: row['id'] as string,
     label: row['label'] as string,
     type: row['type'] as GraphNodeType,
     sourceFile: (row['source_file'] as string) ?? undefined,
     sourceLocation: (row['source_location'] as string) ?? undefined,
-    properties,
+    properties: parseProperties(row['properties'] as string),
     tag: row['tag'] as GraphTag,
     confidence: row['confidence'] as number,
     workspace: (row['workspace'] as string) ?? undefined,
@@ -634,16 +519,6 @@ function rowToEdge(row: Record<string, SqlValue>): GraphEdge {
     sourceLocation: (row['source_location'] as string) ?? undefined,
     createdAt: row['created_at'] as number,
   };
-}
-
-function applyNodeFilters(
-  nodes: GraphNode[],
-  opts: { type?: string; tag?: string },
-): GraphNode[] {
-  let out = nodes;
-  if (opts.type) out = out.filter((n) => n.type === opts.type);
-  if (opts.tag) out = out.filter((n) => n.tag === opts.tag);
-  return out;
 }
 
 function countOf(db: Database, table: string): number {

@@ -13,30 +13,27 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import * as vscode from 'vscode';
 import { ProjectGraphDB } from '../../projectGraph/projectGraphDb.js';
-import { ProjectGraphScanner } from '../../projectGraph/scanner.js';
+import { ProjectGraphScanner, type ScanTarget } from '../../projectGraph/scanner.js';
 import { TreeSitterExtractor } from '../../projectGraph/treeSitterExtractor.js';
 
 describe('ProjectGraphScanner.rescanFiles', () => {
   let workspaceDir: string;
   let db: ProjectGraphDB;
   let scanner: ProjectGraphScanner;
+  let target: ScanTarget;
 
   beforeEach(async () => {
     workspaceDir = fs.mkdtempSync(path.join(os.tmpdir(), 'eh-rescan-'));
 
-    (vscode.workspace as unknown as { workspaceFolders: { uri: { fsPath: string } }[] }).workspaceFolders = [
-      { uri: { fsPath: workspaceDir } },
-    ];
 
     db = await ProjectGraphDB.create();
     const ts = new TreeSitterExtractor();
     scanner = new ProjectGraphScanner(
-      db.getStore(),
       { treeSitter: ts },
-      { workspaceFolder: workspaceDir, maxFiles: 1000, includeMarkdown: false },
+      { maxFiles: 1000, includeMarkdown: false },
     );
+    target = { root: workspaceDir, folders: [workspaceDir], store: db.getStore() };
   });
 
   afterEach(async () => {
@@ -45,7 +42,7 @@ describe('ProjectGraphScanner.rescanFiles', () => {
   });
 
   it('empty array returns no-op summary without throwing', async () => {
-    const summary = await scanner.rescanFiles([]);
+    const summary = await scanner.rescanFiles(target, []);
     expect(summary.filesProcessed).toBe(0);
     expect(summary.filesSkipped).toBe(0);
     expect(summary.filesMatched).toBe(0);
@@ -59,7 +56,7 @@ describe('ProjectGraphScanner.rescanFiles', () => {
     fs.writeFileSync(fileB, 'export function beta() {}\n');
 
     // Initial full scan so both files are indexed.
-    await scanner.scanWorkspace();
+    await scanner.scanWorkspace(target);
     const store = db.getStore();
     const beforeA = store.getNodesByFile(fileA);
     const beforeB = store.getNodesByFile(fileB);
@@ -69,7 +66,7 @@ describe('ProjectGraphScanner.rescanFiles', () => {
     // Update only fileA on disk.
     fs.writeFileSync(fileA, 'export function alphaUpdated() {}\n');
 
-    const summary = await scanner.rescanFiles([fileA]);
+    const summary = await scanner.rescanFiles(target, [fileA]);
 
     // One file processed, fileB's nodes untouched.
     expect(summary.filesProcessed).toBe(1);
@@ -91,12 +88,12 @@ describe('ProjectGraphScanner.rescanFiles', () => {
     const files = ['x.ts', 'y.ts', 'z.ts'].map((f) => path.join(workspaceDir, f));
     files.forEach((f) => fs.writeFileSync(f, `export function fn_${path.basename(f, '.ts')}() {}\n`));
 
-    await scanner.scanWorkspace();
+    await scanner.scanWorkspace(target);
 
     // Update all three.
     files.forEach((f) => fs.writeFileSync(f, `export function fn_${path.basename(f, '.ts')}_v2() {}\n`));
 
-    const summary = await scanner.rescanFiles(files);
+    const summary = await scanner.rescanFiles(target, files);
     expect(summary.filesProcessed).toBe(3);
     expect(summary.filesMatched).toBe(3);
 
@@ -111,7 +108,7 @@ describe('ProjectGraphScanner.rescanFiles', () => {
     const fileC = path.join(workspaceDir, 'c.ts');
     fs.writeFileSync(fileC, 'export function gamma() {}\n');
 
-    await scanner.scanWorkspace();
+    await scanner.scanWorkspace(target);
     const store = db.getStore();
     expect(store.getNodesByFile(fileC).length).toBeGreaterThan(0);
     expect(store.getFileState(fileC)).not.toBeNull();
@@ -119,7 +116,7 @@ describe('ProjectGraphScanner.rescanFiles', () => {
     // Delete the file on disk.
     fs.unlinkSync(fileC);
 
-    const summary = await scanner.rescanFiles([fileC]);
+    const summary = await scanner.rescanFiles(target, [fileC]);
 
     // Deletion counted as processed (not skipped).
     expect(summary.filesProcessed).toBe(1);
@@ -135,7 +132,7 @@ describe('ProjectGraphScanner.rescanFiles', () => {
     fs.writeFileSync(fileD, 'export function delta() {}\n');
     fs.writeFileSync(fileE, 'export function epsilon() {}\n');
 
-    await scanner.scanWorkspace();
+    await scanner.scanWorkspace(target);
 
     const since = Date.now();
 
@@ -148,7 +145,7 @@ describe('ProjectGraphScanner.rescanFiles', () => {
     // fileE is NOT updated — its mtime is before `since`.
 
     // Rescan with empty explicit list but sinceMs set.
-    const summary = await scanner.rescanFiles([], { sinceMs: since });
+    const summary = await scanner.rescanFiles(target, [], { sinceMs: since });
 
     expect(summary.filesProcessed).toBeGreaterThanOrEqual(1);
 

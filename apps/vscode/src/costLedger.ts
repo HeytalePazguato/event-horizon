@@ -15,9 +15,10 @@
  * There is deliberately no terminate/clear API: cost outlives the agent. Only
  * `prune()` removes data. Running totals are held in memory so reads on the render
  * path never touch SQLite; SQLite is hydrated on construction and written through.
- * With `db === null` (persistence disabled) the ledger works purely in memory.
+ * With `db === null` (persistence disabled, or detached) the ledger works purely in memory.
  */
 
+import { copyJson, TrackedMap, type MapPatch } from './changeLog.js';
 import { COST_SOURCE_PRECEDENCE, type CostSource } from './costResolver.js';
 import type { EventHorizonDB } from './persistence.js';
 
@@ -43,14 +44,42 @@ type LedgerDb = Pick<EventHorizonDB, 'upsertCostEntry' | 'queryCostByAgent' | 'q
 const rowId = (agentId: string, sessionId: string | undefined, source: CostSource): string =>
   `${agentId}|${sessionId ?? ''}|${source}`;
 
+export interface CostLedgerState {
+  rows: Array<[string, CostEntry]>;
+  /** Derived from the rows, but carried so that a copy never has to derive them again. */
+  agentTotals: Array<[string, number]>;
+  sessionTotals: Array<[string, number]>;
+}
+
+export interface CostLedgerPatch {
+  rows: MapPatch<CostEntry>;
+  agentTotals: MapPatch<number>;
+  sessionTotals: MapPatch<number>;
+}
+
 export class CostLedger {
   /** One row per (agent, session, source) — the latest cumulative sample. */
-  private readonly rows = new Map<string, CostEntry>();
-  private readonly agentTotals = new Map<string, number>();
-  private readonly sessionTotals = new Map<string, number>();
+  private readonly rows = new TrackedMap<CostEntry>();
+  private readonly agentTotals = new TrackedMap<number>();
+  private readonly sessionTotals = new TrackedMap<number>();
+  private bulkListeners: Array<() => void> = [];
 
   constructor(private db: LedgerDb | null) {
-    if (db) this.hydrate(db);
+    if (!db) return;
+    this.load(db);
+    // Loading what the database already holds is not a change to pass on.
+    for (const map of [this.rows, this.agentTotals, this.sessionTotals]) map.drain();
+  }
+
+  /** Register a callback fired when attach() or prune() changes the rows. record() does not fire it. */
+  onBulkChange(listener: () => void): void {
+    this.bulkListeners.push(listener);
+  }
+
+  private notifyBulkChange(): void {
+    for (const fn of this.bulkListeners) {
+      try { fn(); } catch { /* ignore listener errors */ }
+    }
   }
 
   /**
@@ -61,12 +90,56 @@ export class CostLedger {
    */
   attach(db: LedgerDb): void {
     if (this.db) return;
-    const pending = [...this.rows.values()];
-    this.rows.clear();
+    const pending = [...this.rows];
     this.db = db;
-    this.hydrate(db);
-    for (const entry of pending) this.record(entry);
-    for (const agentId of new Set(pending.map((e) => e.agentId))) this.recompute(agentId);
+    const loaded = this.load(db);
+    for (const [id, entry] of pending) {
+      if (this.rows.get(id) === entry) this.write(id, entry);
+    }
+    if (loaded) this.notifyBulkChange();
+  }
+
+  /** Stop writing to the database. The rows stay in memory, and attach() can follow. */
+  detach(): void {
+    this.db = null;
+  }
+
+  /** The stored sample of one agent, session and source. */
+  row(agentId: string, sessionId: string | undefined, source: CostSource): CostEntry | undefined {
+    return this.rows.get(rowId(agentId, sessionId, source));
+  }
+
+  serialize(): CostLedgerState {
+    return copyJson({
+      rows: [...this.rows],
+      agentTotals: [...this.agentTotals],
+      sessionTotals: [...this.sessionTotals],
+    });
+  }
+
+  /** Replace everything in memory. Writes nothing and leaves nothing for drainPatch. */
+  restore(data: Partial<CostLedgerState> | null | undefined): void {
+    const state = copyJson(data ?? {});
+    this.rows.load(state.rows ?? []);
+    this.agentTotals.load(state.agentTotals ?? []);
+    this.sessionTotals.load(state.sessionTotals ?? []);
+  }
+
+  drainPatch(): CostLedgerPatch | null {
+    if (![this.rows, this.agentTotals, this.sessionTotals].some((m) => m.hasChanges())) return null;
+    return copyJson({
+      rows: this.rows.drain(),
+      agentTotals: this.agentTotals.drain(),
+      sessionTotals: this.sessionTotals.drain(),
+    });
+  }
+
+  /** Apply a patch from another window. Writes nothing and recomputes nothing. */
+  applyPatch(data: CostLedgerPatch): void {
+    const patch = copyJson(data);
+    this.rows.applyPatch(patch.rows);
+    this.agentTotals.applyPatch(patch.agentTotals);
+    this.sessionTotals.applyPatch(patch.sessionTotals);
   }
 
   record(entry: CostEntry): void {
@@ -74,8 +147,13 @@ export class CostLedger {
     const id = rowId(entry.agentId, entry.sessionId, entry.source);
     const prev = this.rows.get(id);
     if (prev && prev.timestamp > entry.timestamp) return; // stale sample
+    if (prev && JSON.stringify(prev) === JSON.stringify(entry)) return;
     this.rows.set(id, entry);
     this.recompute(entry.agentId);
+    this.write(id, entry);
+  }
+
+  private write(id: string, entry: CostEntry): void {
     this.db?.upsertCostEntry({
       id,
       agentId: entry.agentId,
@@ -120,15 +198,22 @@ export class CostLedger {
         removed++;
       }
     }
-    for (const agentId of affected) this.recompute(agentId);
+    if (removed > 0) this.recomputeAll(affected);
     this.db?.pruneCostLedger(olderThanMs);
+    if (removed > 0) this.notifyBulkChange();
     return removed;
   }
 
-  private hydrate(db: LedgerDb): void {
+  /** Take over every database row that memory lacks or holds an older sample of. */
+  private load(db: LedgerDb): boolean {
+    const affected = new Set<string>();
     for (const { agentId } of db.queryCostTotals()) {
       for (const r of db.queryCostByAgent(agentId)) {
-        this.rows.set(rowId(r.agentId, r.sessionId, r.source), {
+        const id = rowId(r.agentId, r.sessionId, r.source);
+        const held = this.rows.get(id);
+        if (held && held.timestamp >= r.timestamp) continue;
+        affected.add(r.agentId);
+        this.rows.set(id, {
           agentId: r.agentId,
           sessionId: r.sessionId,
           planId: r.planId,
@@ -144,28 +229,42 @@ export class CostLedger {
           timestamp: r.timestamp,
         });
       }
-      this.recompute(agentId);
     }
+    if (affected.size > 0) this.recomputeAll(affected);
+    return affected.size > 0;
   }
 
   /** Recompute one agent's total (and its sessions') from the winning source per session. */
   private recompute(agentId: string): void {
-    const bySession = new Map<string, Map<CostSource, number>>();
+    this.recomputeAll(new Set([agentId]));
+  }
+
+  /** The same for many agents, in one pass over the rows. */
+  private recomputeAll(agentIds: Set<string>): void {
+    const byAgent = new Map<string, Map<string, Map<CostSource, number>>>();
     for (const e of this.rows.values()) {
-      if (e.agentId !== agentId) continue;
+      if (!agentIds.has(e.agentId)) continue;
+      let bySession = byAgent.get(e.agentId);
+      if (!bySession) byAgent.set(e.agentId, (bySession = new Map()));
       const key = e.sessionId ?? '';
       let perSource = bySession.get(key);
       if (!perSource) bySession.set(key, (perSource = new Map()));
       perSource.set(e.source, e.costUsd);
     }
 
-    let agentTotal = 0;
-    for (const perSource of bySession.values()) {
-      const winner = COST_SOURCE_PRECEDENCE.find((s) => perSource.has(s));
-      if (winner) agentTotal += perSource.get(winner)!;
+    for (const agentId of agentIds) {
+      const bySession = byAgent.get(agentId);
+      if (!bySession) {
+        this.agentTotals.delete(agentId);
+        continue;
+      }
+      let agentTotal = 0;
+      for (const perSource of bySession.values()) {
+        const winner = COST_SOURCE_PRECEDENCE.find((s) => perSource.has(s));
+        if (winner) agentTotal += perSource.get(winner)!;
+      }
+      this.agentTotals.set(agentId, agentTotal);
     }
-    if (bySession.size === 0) this.agentTotals.delete(agentId);
-    else this.agentTotals.set(agentId, agentTotal);
 
     this.rebuildSessionTotals();
   }
@@ -181,7 +280,10 @@ export class CostLedger {
       if (!m) byAgent.set(e.agentId, (m = new Map()));
       m.set(e.source, e.costUsd);
     }
-    this.sessionTotals.clear();
+    // Only differences are written, so a patch carries only the totals that moved.
+    for (const sessionId of [...this.sessionTotals.keys()]) {
+      if (!grouped.has(sessionId)) this.sessionTotals.delete(sessionId);
+    }
     for (const [sessionId, byAgent] of grouped) {
       let total = 0;
       for (const m of byAgent.values()) {

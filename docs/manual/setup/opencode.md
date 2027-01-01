@@ -30,6 +30,18 @@ The plugin sends event payloads to `http://127.0.0.1:28765/opencode`. The wizard
 
 ---
 
+## Allow the sign-in
+
+The [MCP tools](../mcp-tools.md) need your permission once. Run `opencode mcp auth event-horizon` in a terminal. Workers that Event Horizon starts need no sign-in.
+
+1. Your browser opens a page with a code of four characters.
+2. The editor window that you used last asks whether the program may connect. If you do not see the question, click the bell in the lower right corner.
+3. If the code is the same, choose **Allow**.
+
+You are asked again only if you sign in again, for example after 30 days without use. See all connected programs, and remove them, under [Connected Programs](../configuration.md#connected-programs).
+
+---
+
 ## Capabilities
 
 | Feature | Supported |
@@ -57,7 +69,6 @@ An OpenCode agent can orchestrate or be a worker. A Claude Code orchestrator spa
 ??? failure "No planet appears when I start OpenCode"
     - Confirm the Event Horizon panel is open.
     - Confirm the plugin exists in `~/.config/opencode/plugins/`. If not, run **Connect** again.
-    - If you changed [`eventHorizon.port`](../configuration.md#eventhorizonport), **reconnect** so the plugin points at the right port.
 
 ??? failure "OpenCode 2 says \"Plugin must export a default definition with an id and an effect or setup function\""
     That plugin was written for OpenCode 1. Run **Connect** again so Event Horizon writes the OpenCode 2 plugin, then restart OpenCode. Any other plugin in `~/.config/opencode/plugins/` written for OpenCode 1 shows the same error.
@@ -66,7 +77,7 @@ An OpenCode agent can orchestrate or be a worker. A Claude Code orchestrator spa
     The first listing after OpenCode's background service starts can run before plugins finish loading. Run it again with `--print-logs`. A plugin OpenCode 2 rejected appears with `-` in the ID column; the Event Horizon plugin shows `event-horizon`.
 
 ??? failure "OpenCode agent shows \"/\" as its working directory"
-    OpenCode can report the filesystem root as its `cwd` when the project path resolves oddly. Event Horizon treats root-only paths as missing and injects the primary VS Code workspace folder instead — so [cooperation detection](../the-universe.md#ships-data-transfers-between-agents) still works. If you see this and ships still aren't spawning, confirm the agent is actually running inside your workspace folder.
+    OpenCode can report the filesystem root as its `cwd` when the project path resolves oddly. Event Horizon treats root-only paths as missing. If a single folder is open in all windows, it uses that folder instead, so [cooperation detection](../the-universe.md#ships-data-transfers-between-agents) still works. With several folders open it cannot know which one is meant: start OpenCode inside your project folder.
 
 ??? failure "Spawned OpenCode workers exit immediately"
     Earlier versions built the spawn command with the wrong CLI syntax. This is fixed in current releases — make sure the extension is up to date. Check the **Event Horizon — Agents** output channel for captured output.

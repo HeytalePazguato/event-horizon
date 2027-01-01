@@ -27,6 +27,12 @@ export type DeathSignal =
    */
   | 'activity';
 
+export interface TerminatedAgents {
+  has(agentId: string): boolean;
+  add(agentId: string): void;
+  delete(agentId: string): void;
+}
+
 export interface LifecycleDeps {
   /** True while the agent holds a `claimed` / `in_progress` plan task. */
   hasActiveTask: (agentId: string) => boolean;
@@ -39,6 +45,8 @@ export interface LifecycleDeps {
   isSpawnedNonInteractive: (agentId: string) => boolean;
   /** Quiet period after a turn-end signal before a non-interactive worker is retired. Default 15s. */
   graceMs?: number;
+  /** Holds the terminated agents, where they must outlive this object. */
+  terminated?: TerminatedAgents;
   setTimeout?: (fn: () => void, ms: number) => unknown;
   clearTimeout?: (handle: unknown) => void;
 }
@@ -65,13 +73,14 @@ export class AgentLifecycleManager {
   private readonly graceMs: number;
   private readonly setTimer: (fn: () => void, ms: number) => unknown;
   private readonly clearTimer: (handle: unknown) => void;
-  private readonly terminated = new Set<string>();
+  private readonly terminated: TerminatedAgents;
   private readonly heartbeatLost = new Set<string>();
   private readonly quietTimers = new Map<string, unknown>();
   private readonly listeners: Array<(agentId: string, reason: DeathSignal) => void> = [];
 
   constructor(deps: LifecycleDeps) {
     this.deps = deps;
+    this.terminated = deps.terminated ?? new Set<string>();
     this.graceMs = deps.graceMs ?? DEFAULT_GRACE_MS;
     // Resolve the globals lazily so fake timers installed after construction still apply.
     this.setTimer = deps.setTimeout ?? ((fn, ms) => setTimeout(fn, ms));
@@ -143,13 +152,15 @@ export class AgentLifecycleManager {
    * Terminate agents whose heartbeat is `lost` and whose process is not running.
    * Candidates are agents that reported `heartbeat-lost`; with `includeStale`
    * (explicit user purge) every tracked agent whose heartbeat is `stale` or
-   * `lost` is also a candidate. Returns the ids terminated by this call.
+   * `lost` is also a candidate. `among` leaves out all other agents. Returns
+   * the ids terminated by this call.
    */
-  purgeStale(options: { includeStale?: boolean } = {}): string[] {
+  purgeStale(options: { includeStale?: boolean; among?: string[] } = {}): string[] {
     const purged: string[] = [];
     const candidates = new Set(this.heartbeatLost);
     if (options.includeStale) for (const id of this.deps.knownAgentIds?.() ?? []) candidates.add(id);
     for (const agentId of candidates) {
+      if (options.among && !options.among.includes(agentId)) continue;
       if (this.terminated.has(agentId)) {
         this.heartbeatLost.delete(agentId);
         continue;

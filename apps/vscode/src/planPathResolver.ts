@@ -1,6 +1,9 @@
+import * as fs from 'fs';
 import * as fsp from 'fs/promises';
 import * as path from 'path';
-import { findWorktree, isInside, realProjectDir } from './projectRoot.js';
+import { readRegularFile, RefusedFileError, requireRegularFile } from './boundedFile.js';
+import { findWorktree, isInside, realPath, realProjectDir, sameRoot } from './projectRoot.js';
+import { writeGuarded } from './session/stateStore.js';
 
 export const MAX_PLAN_FILE_BYTES = 1_048_576;
 
@@ -92,11 +95,41 @@ export async function resolvePlanPath(
   return { ok: true, absPath: realFile };
 }
 
-/** Read a plan file previously validated by resolvePlanPath. */
+/**
+ * `resolvePlanPath` returned a real path. If the path has another real path now,
+ * the file or a folder above it was replaced by a link, which may lead anywhere.
+ */
+function requireNoLink(absPath: string): void {
+  if (!sameRoot(realPath(absPath), absPath)) throw new RefusedFileError(`Plan file was replaced by a link: ${absPath}`);
+}
+
+/** Read a plan file by the path from resolvePlanPath. RefusedFileError if it is not that file any more. */
 export async function readPlanFile(absPath: string): Promise<string> {
-  const stat = await fsp.stat(absPath);
-  if (stat.size > MAX_PLAN_FILE_BYTES) {
-    throw new Error(`Plan file too large (${stat.size} bytes; max ${MAX_PLAN_FILE_BYTES})`);
-  }
-  return fsp.readFile(absPath, 'utf8');
+  requireNoLink(absPath);
+  const data = await readRegularFile(absPath, MAX_PLAN_FILE_BYTES);
+  if (!data) throw new RefusedFileError(`Plan file not found: ${absPath}`);
+  // Again, because the file can be replaced between the check and the reading.
+  requireNoLink(absPath);
+  return data.toString('utf8');
+}
+
+/** Replace the content of a plan file in one step, with the same checks as readPlanFile. */
+export async function writePlanFile(absPath: string, text: string): Promise<void> {
+  const check = (): fs.Stats => {
+    requireNoLink(absPath);
+    const stat = fs.lstatSync(absPath, { throwIfNoEntry: false });
+    if (!stat) throw new RefusedFileError(`Plan file not found: ${absPath}`);
+    requireRegularFile(absPath, stat, MAX_PLAN_FILE_BYTES);
+    return stat;
+  };
+  check();
+  // The rename would also replace a file that is read-only.
+  await fsp.access(absPath, fs.constants.W_OK);
+  const temporaries = new Set<string>();
+  await writeGuarded(absPath, text, () => {
+    const { mode } = check();
+    // The new file takes the place of the old one, so it also gets its permissions.
+    for (const temporary of temporaries) fs.chmodSync(temporary, mode & 0o777);
+    return true;
+  }, temporaries);
 }

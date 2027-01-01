@@ -8,7 +8,7 @@ import * as fs from 'fs';
 import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
-import { spawnSync } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import {
   planStatusLine,
   setupStatusLine,
@@ -20,6 +20,7 @@ import {
   buildShBridge,
   buildPs1Bridge,
 } from '../setupStatusLine.js';
+import { writeCurlConfig } from '../hookScripts.js';
 
 const BRIDGE = 'sh "/home/u/.event-horizon/eh-statusline.sh"';
 
@@ -86,7 +87,7 @@ describe('bridgeCommand / helpers', () => {
 
   it('never interpolates the original command into the scripts', () => {
     const p = defaultStatusLinePaths('/home/me');
-    for (const script of [buildShBridge(28765, 't', p), buildPs1Bridge(28765, 't', p)]) {
+    for (const script of [buildShBridge(28765, p), buildPs1Bridge(28765, 't', p)]) {
       expect(script).not.toContain('echo injected');
     }
   });
@@ -108,6 +109,9 @@ describe('setupStatusLine / removeStatusLine (files)', () => {
     expect(isBridgeCommand(installed.statusLine.command)).toBe(true);
     expect(installed.statusLine.padding).toBe(1);
     expect(fs.readFileSync(paths.commandPath, 'utf8')).toBe('echo "a; b && $(c)"');
+    // Arguments of curl are visible in the process list, so the token is in a file.
+    expect(fs.readFileSync(paths.shPath, 'utf8')).not.toContain('Bearer');
+    expect(fs.readFileSync(path.join(paths.dir, 'eh-curl.conf'), 'utf8')).toContain('header = "Authorization: Bearer t"');
 
     expect(await removeStatusLine(paths)).toBe(true);
     expect(fs.readFileSync(paths.settingsPath, 'utf8')).toBe(before);
@@ -163,8 +167,21 @@ function hasCommand(cmd: string, args: string[]): boolean {
   return spawnSync(cmd, args, { encoding: 'utf8' }).status === 0;
 }
 
+/** Not spawnSync: that would block the server above, and the scripts stop waiting for it after a second. */
+function run(cmd: string, args: string[], env = process.env): Promise<{ stdout: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, { env, stdio: ['pipe', 'pipe', 'ignore'], timeout: 50_000 });
+    let stdout = '';
+    child.stdout.setEncoding('utf8').on('data', (text: string) => { stdout += text; });
+    child.on('error', reject);
+    child.on('close', () => resolve({ stdout }));
+    child.stdin.end(PAYLOAD);
+  });
+}
+
 async function waitForPost(): Promise<void> {
-  for (let i = 0; i < 40 && posted.length === 0; i++) await new Promise((r) => setTimeout(r, 50));
+  const deadline = Date.now() + 20_000;
+  while (posted.length === 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
 }
 
 const canRunSh = hasCommand('sh', ['-c', 'command -v curl >/dev/null']);
@@ -172,16 +189,18 @@ const canRunPs = process.platform === 'win32' && hasCommand('powershell', ['-NoP
 
 describe.skipIf(!canRunSh)('sh bridge (end to end)', () => {
   let home: string;
-  beforeEach(() => { posted = []; home = fs.mkdtempSync(path.join(os.tmpdir(), 'eh-slsh-')); });
-  afterEach(() => { fs.rmSync(home, { recursive: true, force: true }); });
+  beforeEach(() => { posted = []; home = fs.mkdtempSync(path.join(os.tmpdir(), 'eh slsh José-')); });
+  // Not rmSync, which fails silently on Windows when the path has non-ASCII letters.
+  afterEach(() => fs.promises.rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
 
   it('posts the payload and prints the original command output unchanged', async () => {
     const paths = defaultStatusLinePaths(home);
     fs.mkdirSync(paths.dir, { recursive: true });
     // An original with shell syntax that would break if it were spliced into the script.
     fs.writeFileSync(paths.commandPath, `read -r X; echo "orig:$X" && echo 'semi;colon'`, 'utf8');
-    fs.writeFileSync(paths.shPath, buildShBridge(port, 'tok', paths), 'utf8');
-    const r = spawnSync('sh', [paths.shPath], { input: PAYLOAD, encoding: 'utf8', env: { ...process.env, SHELL: '/bin/sh' } });
+    await writeCurlConfig(paths.dir, 'tok');
+    fs.writeFileSync(paths.shPath, buildShBridge(port, paths), 'utf8');
+    const r = await run('sh', [paths.shPath], { ...process.env, SHELL: '/bin/sh' });
     expect(r.stdout).toBe(`orig:${PAYLOAD}\nsemi;colon\n`);
     await waitForPost();
     expect(posted[0]).toEqual({ auth: 'Bearer tok', body: PAYLOAD });
@@ -190,8 +209,9 @@ describe.skipIf(!canRunSh)('sh bridge (end to end)', () => {
   it('prints a compact line when there is no original', async () => {
     const paths = defaultStatusLinePaths(home);
     fs.mkdirSync(paths.dir, { recursive: true });
-    fs.writeFileSync(paths.shPath, buildShBridge(port, 'tok', paths), 'utf8');
-    const r = spawnSync('sh', [paths.shPath], { input: PAYLOAD, encoding: 'utf8' });
+    await writeCurlConfig(paths.dir, 'tok');
+    fs.writeFileSync(paths.shPath, buildShBridge(port, paths), 'utf8');
+    const r = await run('sh', [paths.shPath]);
     expect(r.stdout.trim()).toBe('[Opus 5] ctx 42% · $1.23');
   }, 60_000);
 });
@@ -207,11 +227,11 @@ describe.skipIf(!canRunPs)('PowerShell bridge (end to end)', () => {
     fs.writeFileSync(paths.backupPath, JSON.stringify({ original: { command: 'x' }, bashPath: null }), 'utf8');
     fs.writeFileSync(paths.commandPath, `$t = $input | Out-String; Write-Output ('orig:' + $t.Trim()); Write-Output 'semi;colon'`, 'utf8');
     fs.writeFileSync(paths.ps1Path, '\uFEFF' + buildPs1Bridge(port, 'tok', paths), 'utf8');
-    const r = spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', paths.ps1Path], { input: PAYLOAD, encoding: 'utf8', timeout: 30_000 });
+    const r = await run('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', paths.ps1Path]);
     expect(r.stdout.replace(/\r/g, '')).toBe(`orig:${PAYLOAD}\nsemi;colon\n`);
     await waitForPost();
     expect(posted[0]).toEqual({ auth: 'Bearer tok', body: PAYLOAD });
-  }, 40_000);
+  }, 60_000);
 
   const gitBash = findGitBash();
   it.skipIf(!gitBash)('runs the original through Git Bash when Claude Code would', async () => {
@@ -220,17 +240,17 @@ describe.skipIf(!canRunPs)('PowerShell bridge (end to end)', () => {
     fs.writeFileSync(paths.backupPath, JSON.stringify({ original: { command: 'x' }, bashPath: gitBash }), 'utf8');
     fs.writeFileSync(paths.commandPath, `read -r X; echo "bash:$X" && echo 'semi;colon'`, 'utf8');
     fs.writeFileSync(paths.ps1Path, '\uFEFF' + buildPs1Bridge(port, 'tok', paths), 'utf8');
-    const r = spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', paths.ps1Path], { input: PAYLOAD, encoding: 'utf8', timeout: 30_000 });
+    const r = await run('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', paths.ps1Path]);
     expect(r.stdout.replace(/\r/g, '')).toBe(`bash:${PAYLOAD}\nsemi;colon\n`);
     await waitForPost();
     expect(posted[0].body).toBe(PAYLOAD);
-  }, 40_000);
+  }, 60_000);
 
-  it('prints a compact line when there is no original', () => {
+  it('prints a compact line when there is no original', async () => {
     const paths = defaultStatusLinePaths(home);
     fs.mkdirSync(paths.dir, { recursive: true });
     fs.writeFileSync(paths.ps1Path, '\uFEFF' + buildPs1Bridge(port, null, paths), 'utf8');
-    const r = spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', paths.ps1Path], { input: PAYLOAD, encoding: 'utf8', timeout: 30_000 });
+    const r = await run('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', paths.ps1Path]);
     expect(r.stdout.replace(/\r/g, '').trim()).toBe('[Opus 5] ctx 43% · $1.23');
-  }, 40_000);
+  }, 60_000);
 });

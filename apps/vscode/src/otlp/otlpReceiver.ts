@@ -164,6 +164,14 @@ export function parseOtlpMetrics(body: unknown): OtlpMetricSample[] {
   return samples;
 }
 
+export interface OtlpSessionTotals {
+  costUsd: number;
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheCreation: number;
+}
+
 /**
  * Turns delta and cumulative counter samples into cumulative per-session
  * totals. A series is one distinct attribute set (model, query_source,
@@ -174,11 +182,20 @@ export function parseOtlpMetrics(body: unknown): OtlpMetricSample[] {
 export class OtlpCostAccumulator {
   private readonly series = new Map<string, { sessionId: string; metric: OtlpMetricSample['metric']; model?: string; tokenType?: string; value: number }>();
   private readonly seenDeltaPoints = new Set<string>();
+  /** What was known of a session before its first sample here. */
+  private readonly earlier = new Map<string, OtlpSessionTotals | undefined>();
+  /** Sessions whose samples are totals, which contain everything earlier. */
+  private readonly cumulative = new Set<string>();
+
+  /** `readEarlier` gives the totals that an earlier accumulator reached. */
+  constructor(private readonly readEarlier: (sessionId: string) => OtlpSessionTotals | undefined = () => undefined) {}
 
   /** Ingest samples; returns the session ids whose totals changed. */
   ingest(samples: OtlpMetricSample[]): Set<string> {
     const changed = new Set<string>();
     for (const s of samples) {
+      if (!this.earlier.has(s.sessionId)) this.earlier.set(s.sessionId, this.readEarlier(s.sessionId));
+      if (s.temporality !== 'delta') this.cumulative.add(s.sessionId);
       const key = seriesKey(s);
       const existing = this.series.get(key);
       if (s.temporality === 'delta') {
@@ -200,14 +217,15 @@ export class OtlpCostAccumulator {
 
   /** Cumulative USD for a session across every model and attribution. */
   sessionCost(sessionId: string): number {
-    let total = 0;
+    let total = this.base(sessionId)?.costUsd ?? 0;
     for (const s of this.series.values()) if (s.sessionId === sessionId && s.metric === 'cost') total += s.value;
     return total;
   }
 
   /** Cumulative tokens for a session, split by token type. */
   sessionTokens(sessionId: string): { input: number; output: number; cacheRead: number; cacheCreation: number } {
-    const out = { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 };
+    const { input = 0, output = 0, cacheRead = 0, cacheCreation = 0 } = this.base(sessionId) ?? {};
+    const out = { input, output, cacheRead, cacheCreation };
     for (const s of this.series.values()) {
       if (s.sessionId !== sessionId || s.metric !== 'tokens') continue;
       if (s.tokenType === 'input' || s.tokenType === 'output' || s.tokenType === 'cacheRead' || s.tokenType === 'cacheCreation') {
@@ -215,6 +233,10 @@ export class OtlpCostAccumulator {
       }
     }
     return out;
+  }
+
+  private base(sessionId: string): OtlpSessionTotals | undefined {
+    return this.cumulative.has(sessionId) ? undefined : this.earlier.get(sessionId);
   }
 
   /** Most recent model seen for a session's cost, if any. */

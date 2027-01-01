@@ -3,21 +3,22 @@
 Every Event Horizon setting, grouped by area. Settings live under the **Event Horizon** section of VS Code Settings (++ctrl+comma++ → search "Event Horizon"), or you can edit `settings.json` directly.
 
 !!! tip "Workspace vs. user settings"
-    Most settings work at either the user level (all projects) or the workspace level (one project). Port and file-locking changes need an extension restart or a hook reinstall — noted per setting.
+    Most settings work at either the user level (all projects) or the workspace level (one project); exceptions are noted. File-locking changes need a hook reinstall, noted per setting.
+
+!!! info "Several windows"
+    All windows share [one session](windows-and-projects.md). Settings that act on the whole session count as set in the window that hosts it, so keep the same values in all your editors.
 
 ---
 
-## Connection
+## Connected Programs
 
-### eventHorizon.port
+Open the settings window of Event Horizon (the gear in the tab) and scroll to **Connected Programs**. This is not a VS Code setting: the list belongs to the [shared session](windows-and-projects.md) and is the same in all windows.
 
-**Type:** number &middot; **Default:** `28765` &middot; **Range:** 1024–65535
+- **The list** shows every program that may use the [MCP tools](mcp-tools.md), with its name, whether it signed in or uses a key, since when, and when it was last used. **Remove** ends its access at once. Programs that you refused are in the list too; remove one to be asked about it again.
+- **Ask About New Programs** is on by default. Off means that every new program is refused without a question. Programs in the list keep their access.
+- **Create Key** is for a program that cannot sign in through the browser. Enter its name, copy the key and put `Authorization: Bearer <key>` into the headers of its MCP settings, with the address `http://127.0.0.1:28765/mcp`. You see the key only once. The command **Event Horizon: Create Key for an MCP Program** does the same. Make one key for each program.
 
-Port for the local event server that receives agent hooks. The server binds to `127.0.0.1` only.
-
-**Requires an extension restart.** If you change this, you must also **reconnect every agent** so their hooks point at the new port.
-
-Change it if `28765` is already in use on your machine — see [Troubleshooting](troubleshooting.md#port-already-in-use).
+When a program signs in, allow it only if you have just started the sign-in and the browser shows the same code as the question.
 
 ---
 
@@ -33,7 +34,7 @@ Hard-block conflicting writes — an agent must acquire a lock before writing a 
 
 **Type:** boolean &middot; **Default:** `false`
 
-Give each spawned agent its own git worktree — a separate working copy of the repo on its own branch. Eliminates file conflicts entirely. Works with any git host. Disable if you don't want the extra branches. See [File Locking → Worktree isolation](file-locking.md#worktree-isolation).
+Give each spawned agent its own git worktree — a separate working copy of the repo on its own branch. Eliminates file conflicts entirely. Works with any git host. For workers that an orchestrator starts, the value of the window that hosts the [shared session](windows-and-projects.md) counts. Disable if you don't want the extra branches. See [File Locking → Worktree isolation](file-locking.md#worktree-isolation).
 
 ---
 
@@ -110,6 +111,14 @@ When an orchestrator [spawns a worker](orchestration.md#spawning-workers), how t
 - `background` — leave it in the background
 - `focus` — focus it immediately
 - `focus-on-interaction` — focus it only when the worker needs your input
+
+### eventHorizon.verifyCommands.ask
+
+**Type:** boolean &middot; **Default:** `true` &middot; **User settings only**
+
+Ask before a [verify command](orchestration.md#verify-commands) of a plan runs for the first time in a project. Turn it off only for unattended runs with plans that you trust: every agent can then run any command through a plan.
+
+The setting works only in your user settings. A value in the settings of a workspace is ignored, so a repository cannot turn the questions off. With several editors, the value of the editor that hosts the [shared session](windows-and-projects.md) counts.
 
 ### eventHorizon.roles.custom
 
@@ -241,7 +250,7 @@ See [Shared Knowledge & Project Graph](knowledge-graph.md#tuning-the-scan) for c
 
 **Type:** boolean &middot; **Default:** `true`
 
-Master switch for the workspace [project graph](knowledge-graph.md#the-project-graph). The graph is built only on user invocation — nothing runs in the background.
+Master switch for the [project graph](knowledge-graph.md#the-project-graph) of each project. The graph is built only on user invocation — nothing runs in the background.
 
 ### eventHorizon.projectGraph.maxFiles
 

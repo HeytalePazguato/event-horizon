@@ -29,10 +29,29 @@ export interface TaskState {
   startedAt: number;
 }
 
+export interface AgentStateSnapshot {
+  agents: AgentState[];
+  tasks: TaskState[];
+  taskIdCounter: number;
+}
+
+// JSON turns NaN and Infinity into null.
+function finite(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+function sameFields(a: object | undefined, b: object | undefined): boolean {
+  if (!a || !b) return a === b;
+  const x = a as Record<string, unknown>;
+  const y = b as Record<string, unknown>;
+  return Object.keys({ ...x, ...y }).every((k) => Object.is(x[k], y[k]));
+}
+
 export class AgentStateManager {
   private agents = new Map<string, AgentState>();
   private tasks = new Map<string, TaskState>();
   private taskIdCounter = 0;
+  private listeners: Array<() => void> = [];
 
   private nextTaskId(): string {
     return `task-${++this.taskIdCounter}`;
@@ -49,6 +68,24 @@ export class AgentStateManager {
   }
 
   apply(event: AgentEvent): void {
+    const { agentId, payload } = event;
+    const taskId = payload?.taskId as string | undefined;
+    const agentBefore = this.agents.get(agentId);
+    const taskBefore = taskId === undefined ? undefined : this.tasks.get(taskId);
+    const taskCount = this.tasks.size;
+    const counter = this.taskIdCounter;
+
+    this.applyEvent(event);
+
+    const changed =
+      this.tasks.size !== taskCount ||
+      this.taskIdCounter !== counter ||
+      !sameFields(agentBefore, this.agents.get(agentId)) ||
+      (taskId !== undefined && !sameFields(taskBefore, this.tasks.get(taskId)));
+    if (changed) this.emitChange();
+  }
+
+  private applyEvent(event: AgentEvent): void {
     const { agentId, agentName, agentType, type, timestamp, payload } = event;
 
     switch (type) {
@@ -182,4 +219,40 @@ export class AgentStateManager {
     return Array.from(this.tasks.values());
   }
 
+  serialize(): AgentStateSnapshot {
+    return {
+      agents: Array.from(this.agents.values(), (a) => ({ ...a })),
+      tasks: Array.from(this.tasks.values(), (t) => ({ ...t })),
+      taskIdCounter: this.taskIdCounter,
+    };
+  }
+
+  /** Replace all state. Does not fire onChange. */
+  restore(data: Partial<AgentStateSnapshot> | null | undefined): void {
+    this.agents.clear();
+    this.tasks.clear();
+    for (const a of data?.agents ?? []) {
+      this.agents.set(a.id, { ...a, currentTaskId: a.currentTaskId ?? null });
+    }
+    let highestId = 0;
+    for (const t of data?.tasks ?? []) {
+      this.tasks.set(t.id, {
+        ...t,
+        progress: finite(t.progress, 0),
+        complexity: finite(t.complexity, 1),
+        startedAt: finite(t.startedAt, 0),
+      });
+      const generated = /^task-(\d+)$/.exec(t.id);
+      if (generated) highestId = Math.max(highestId, Number(generated[1]));
+    }
+    this.taskIdCounter = finite(data?.taskIdCounter, highestId);
+  }
+
+  onChange(listener: () => void): void {
+    this.listeners.push(listener);
+  }
+
+  private emitChange(): void {
+    for (const fn of this.listeners) fn();
+  }
 }

@@ -8,12 +8,12 @@ import * as vscode from 'vscode';
 import * as fsp from 'fs/promises';
 import * as path from 'path';
 import * as os from 'os';
-import { getAuthToken, getEventServerPort } from './eventServer.js';
+import { getAuthToken } from './eventServer.js';
+import { WORKER_HEADER } from './mcpOAuth.js';
+import { EH_PORT, assertPortNotBusy, pointsAtEh } from './port.js';
+import { hookScriptsCurrent, reportCommand, runsHookScript, writeHookScripts } from './hookScripts.js';
 
-function getPort(): number {
-  return getEventServerPort();
-}
-
+const ehDir = (): string => path.join(os.homedir(), '.event-horizon');
 const HOOKS_FILE = path.join(os.homedir(), '.cursor', 'hooks.json');
 
 const EH_HOOK_EVENTS = [
@@ -48,23 +48,17 @@ const EH_HOOK_EVENTS = [
   'preCompact',
 ] as const;
 
-/** Build a curl command that POSTs stdin JSON to the EH /cursor endpoint. */
 function buildEhCommand(): string {
-  const token = getAuthToken();
-  const port = getPort();
-  const authHeader = token ? ` -H "Authorization: Bearer ${token}"` : '';
-  return `curl -s -X POST http://127.0.0.1:${port}/cursor -H "Content-Type: application/json"${authHeader} -d @- || true`;
+  return reportCommand(ehDir(), 'cursor');
 }
 
 /** True if a hook command is an Event Horizon hook (any version). */
 function isEhHook(cmd: string): boolean {
-  return cmd.includes('/cursor') && cmd.includes('127.0.0.1');
+  return runsHookScript(cmd) || pointsAtEh(cmd, 'cursor');
 }
 
 /** True if a hook command matches the current expected format exactly. */
 function isCurrentEhHook(cmd: string): boolean {
-  // Legacy hooks with ?token= are not current (v2.0.0 breaking change).
-  if (cmd.includes('?token=')) return false;
   return cmd === buildEhCommand();
 }
 
@@ -83,24 +77,23 @@ export async function isCursorHooksInstalled(): Promise<boolean> {
   }
 }
 
-/** Returns true if EH hooks exist but with a stale token or old format. */
+/** Returns true if EH hooks exist but one of them, or a script, is not what would be written now. */
 export async function hasStaleCursorHooks(): Promise<boolean> {
   try {
     const raw = await fsp.readFile(HOOKS_FILE, 'utf8');
     const config = JSON.parse(raw) as Record<string, unknown>;
     const hooks = (config.hooks ?? {}) as Record<string, unknown[]>;
     let hasAny = false;
-    let hasCurrent = false;
     for (const event of EH_HOOK_EVENTS) {
       const entries = (hooks[event] ?? []) as Array<Record<string, unknown>>;
       for (const h of entries) {
         if (typeof h.command === 'string' && isEhHook(h.command)) {
           hasAny = true;
-          if (isCurrentEhHook(h.command)) hasCurrent = true;
+          if (!isCurrentEhHook(h.command)) return true;
         }
       }
     }
-    return hasAny && !hasCurrent;
+    return hasAny && !(await hookScriptsCurrent(ehDir(), EH_PORT, getAuthToken()));
   } catch {
     return false;
   }
@@ -138,6 +131,8 @@ export async function removeCursorHooks(): Promise<void> {
  * Preserves user's existing hooks; replaces stale EH hooks with current ones.
  */
 export async function setupCursorHooks(): Promise<void> {
+  assertPortNotBusy();
+  await writeHookScripts(ehDir(), EH_PORT, getAuthToken());
   let config: Record<string, unknown> = { version: 1 };
   try {
     const raw = await fsp.readFile(HOOKS_FILE, 'utf8');
@@ -180,25 +175,31 @@ export async function setupCursorHooks(): Promise<void> {
 /**
  * Register Event Horizon as an MCP server in ~/.cursor/mcp.json.
  * Reads existing config, merges our entry without overwriting other servers.
+ *
+ * The header lets workers in without a sign-in: the variable exists only in
+ * their environment. Cursor's editor sends its name instead of a value, which
+ * the server ignores, and signs in.
  */
 export async function registerCursorMcpServer(): Promise<void> {
   const mcpJsonPath = path.join(os.homedir(), '.cursor', 'mcp.json');
-  const port = getPort();
   // v2.0.0: MCP URL no longer carries ?token=. Cursor's MCP client discovers
   // auth via RFC 9728 .well-known/oauth-protected-resource and obtains JWT
   // access tokens through OAuth 2.1 client_credentials flow.
-  const mcpUrl = `http://127.0.0.1:${port}/mcp`;
+  const mcpUrl = `http://127.0.0.1:${EH_PORT}/mcp`;
 
   let config: Record<string, unknown> = {};
   try {
     const raw = await fsp.readFile(mcpJsonPath, 'utf8');
     config = JSON.parse(raw);
-  } catch {
-    // File doesn't exist or is invalid — start fresh
+  } catch (err) {
+    // A file with an error still has the user's other servers in it.
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
   }
 
   const servers = (config.mcpServers ?? {}) as Record<string, unknown>;
-  servers['event-horizon'] = { url: mcpUrl };
+  const entry = { url: mcpUrl, headers: { [WORKER_HEADER]: '${env:EH_WORKER_KEY}' } };
+  if (JSON.stringify(servers['event-horizon']) === JSON.stringify(entry)) return;
+  servers['event-horizon'] = entry;
   config.mcpServers = servers;
 
   const dir = path.dirname(mcpJsonPath);

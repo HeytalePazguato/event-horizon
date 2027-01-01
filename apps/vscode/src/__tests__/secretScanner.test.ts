@@ -6,6 +6,7 @@ import {
   createGitignoreMatcher,
   shannonEntropy,
 } from '../secretScanner';
+import { runLimited } from './limitedProcess';
 
 // Fake credentials assembled at runtime so this file is not itself a secret trigger.
 const ANT = 'sk-' + 'ant-api03-' + 'AbCdEf0123456789_-XyZaBcDeFgHiJkLmNoPqRs';
@@ -114,6 +115,62 @@ describe('createGitignoreMatcher', () => {
     expect(f('C:\\other\\a.log')).toBe(false);
   });
 
+  it('gives the same answers as the regular expressions it replaced', () => {
+    const toRegExp = (pattern: string): RegExp => {
+      const source = pattern.replace(/^\//, '').replace(/\*\*\/|\*\*|\*|\?|[\\^$+.()|{}[\]]/g, (part) =>
+        ({ '**/': '(?:.*/)?', '**': '.*', '*': '[^/]*', '?': '[^/]' })[part] ?? `\\${part}`);
+      return new RegExp(`${pattern.includes('/') ? '^' : '(?:^|/)'}${source}$`);
+    };
+    const before = (text: string, file: string): boolean => {
+      const parts = file.split('/');
+      return parts.some((_, i) => {
+        const isFolder = i < parts.length - 1;
+        let ignored = false;
+        for (const line of text.split('\n')) {
+          const negate = line.startsWith('!');
+          const body = negate ? line.slice(1) : line;
+          if (body.endsWith('/') && !isFolder) continue;
+          if (toRegExp(body.replace(/\/$/, '')).test(parts.slice(0, i + 1).join('/'))) ignored = !negate;
+        }
+        return ignored;
+      });
+    };
+    const patterns = [
+      'node_modules', 'node_modules/', '/dist', '/dist/', 'dist/*', 'build/', 'out', '*.log', '*.py[cod]', '.env', '.env.*', '.env*', '*~', '#*#', '.#*',
+      '**/*.tmp', '**/build', '**/build/', 'docs/**', 'docs/**/*.pdf', 'packages/*/dist', 'packages/**/dist/', '/packages/*/src/*.js', 'a/**/b', 'a/**', '**/a/b',
+      'foo?.txt', '???', '*', '/*', '*/', '**', 'src/*.test.*', '*.min.*', 'test-*-output', '*-*-*', 'a**b', '***', '**/*', 'lib/**/**/x', '$tmp', 'x+y', '(old)',
+    ];
+    const files = [
+      'node_modules/x/index.js', 'packages/core/node_modules/y.js', 'dist/main.js', 'packages/core/dist/main.js', 'packages/core/dist', 'build', 'build/a.o', 'sub/build/a.o',
+      'out', 'layout', 'a.log', 'logs/a.log', 'a.log.txt', 'x.py[cod]', 'x.pyc', '.env', '.env.local', 'config/.env.production', 'notes~', '.#lock', 'deep/er/x.tmp',
+      'docs/a.md', 'docs/x/y/z.pdf', 'docs', 'packages/a/src/x.js', 'packages/a/src/x.ts', 'a/b', 'a/x/b', 'a/x/y/b/c', 'z/a/b', 'foo1.txt', 'foo.txt', 'foo/.txt', 'abc',
+      'src/a.test.ts', 'src/x/a.test.ts', 'jquery.min.js', 'test-1-output', 'test--output', 'axxb', 'ax/yb', 'lib/x', 'lib/a/b/x', '$tmp', 'x+y', 'xxy', '(old)', 'README.md',
+    ];
+    const texts = [...patterns, ...patterns.flatMap((p) => [`${p}\n!*.js`, `*\n!${p}`, `/packages\n!${p}\ndocs/`])];
+    const different = texts.flatMap((text) => {
+      const isIgnored = createGitignoreMatcher(text, root);
+      return files.filter((file) => isIgnored(`${root}/${file}`) !== before(text, file)).map((file) => [text, file]);
+    });
+    expect(different).toEqual([]);
+  });
+
+  it('answers soon for patterns with many repetitions', () => {
+    const output = runLimited(`
+      import { createGitignoreMatcher } from '../secretScanner';
+      const MB = 1024 * 1024;
+      const answers = [
+        ['*a*a*a*a*a*ax', 'a'.repeat(100)],
+        ['*a'.repeat(50) + 'x', 'a'.repeat(200)],
+        ['**/*a'.repeat(20) + 'x', 'a/'.repeat(100)],
+        [' '.repeat(MB - 1) + 'x', 'a'],
+        // Too many rules to check: counts as ignored.
+        ['*b\\n'.repeat(MB / 3), 'a/'.repeat(100)],
+      ].map(([text, file]) => createGitignoreMatcher(text, '/repo')('/repo/' + file));
+      console.log(answers.join());
+    `, []);
+    expect(output).toBe('false,false,false,false,true');
+  }, 60_000);
+
   it('integrates with isSecretPath', () => {
     const isIgnored = m('private/\n!private/ok.txt');
     expect(isSecretPath('/repo/private/a.txt', { isIgnored })).toBe(true);
@@ -122,6 +179,16 @@ describe('createGitignoreMatcher', () => {
 });
 
 describe('containsSecret', () => {
+  it('answers soon for long runs that only begin like a secret', () => {
+    const output = runLimited(`
+      import { containsSecret } from '../secretScanner';
+      const texts = ['sk-', 'eyJabcdef-', '=', 'eyJabcdef.'].map((part) => part.repeat(1_000_000 / part.length));
+      texts[2] += 'a';
+      console.log(texts.map((text) => containsSecret(text)).join());
+    `, []);
+    expect(output).toBe('false,false,false,true');
+  }, 60_000);
+
   it('flags known prefixes', () => {
     expect(containsSecret(`const k = "${ANT}";`)).toBe(true);
     expect(containsSecret('key=sk-' + 'proj1234567890abcdefghij12')).toBe(true);

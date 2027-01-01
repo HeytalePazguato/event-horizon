@@ -2,9 +2,11 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as crypto from 'crypto';
 import * as path from 'path';
+import { isInside, pathKey, realPath } from '../projectRoot.js';
 import type { GraphNode, GraphEdge, ProjectGraphStore } from './index.js';
 import type { TreeSitterExtractor } from './treeSitterExtractor.js';
 import { extractMarkdown } from './markdownExtractor.js';
+import { findPackages } from './moduleFiles.js';
 import { runResolution } from './resolution.js';
 
 type RationaleExtractFn = (
@@ -19,6 +21,7 @@ const CODE_EXTENSIONS = new Set([
   '.php', '.py', '.cs',
 ]);
 const MD_EXTENSIONS = new Set(['.md', '.mdx']);
+const isMarkdown = (file: string): boolean => MD_EXTENSIONS.has(path.extname(file).toLowerCase());
 
 /**
  * Filename patterns that mark a file as bundled / minified / auto-generated.
@@ -69,51 +72,52 @@ export interface ScanSummary {
     minified: number;
     /** File size exceeded the `projectGraph.maxFileSizeKb` cap. */
     tooLarge: number;
+    /** Not in the scanned folders, or in one that a full scan leaves out, such as a worktree. */
+    outsideProject: number;
   };
-  /** The primary directory the walker rooted at (workspaceFolders[0]) — surfaces wrong-folder bugs. undefined when no workspace was open. */
-  rootScanned?: string | undefined;
-  /** All directories the walker rooted at, in workspaceFolders order. Multi-root workspaces include every folder. */
+  /** All directories the walker rooted at. */
   rootsScanned?: string[];
-  /** Whether vscode.workspace.workspaceFolders was non-empty at scan time. */
-  workspaceFoldersAvailable?: boolean;
-  /** Phase 12 — counts from the post-scan resolution pass. */
+  /** What the resolution pass did after the scan. */
   resolution?: { merged: number; unresolved: number; totalRefs: number };
 }
 
+/** The project to scan and the graph that gets the result. */
+export interface ScanTarget {
+  root: string;
+  /** The folders to scan, usually only the root. */
+  folders: string[];
+  store: ProjectGraphStore;
+  /** Ends the scan when the graph is closed. */
+  signal?: AbortSignal;
+}
+
+const noSkips = (): NonNullable<ScanSummary['skipReasons']> => ({
+  hashMatch: 0, noExtractor: 0, notCommitted: 0, mdDisabled: 0, error: 0, minified: 0, tooLarge: 0, outsideProject: 0,
+});
+
+/** Keeps nothing of a project, so scans of several projects can run side by side. */
 export class ProjectGraphScanner {
-  private storeResolver: () => ProjectGraphStore | null;
   private extractors: {
     treeSitter: TreeSitterExtractor;
     markdown?: typeof extractMarkdown;
     comment?: RationaleExtractFn;
   };
-  private opts: { workspaceFolder: string; maxFiles: number; includeMarkdown: boolean };
+  private opts: { maxFiles: number; includeMarkdown: boolean };
 
-  /**
-   * @param storeOrResolver Either a concrete store (for tests) or a
-   *   `() => ProjectGraphStore | null` resolver (for the extension host
-   *   wired through `ProjectGraphLifecycle`). When the resolver returns
-   *   `null` the scanner returns a clean ScanSummary with an explanatory
-   *   `firstError` instead of crashing.
-   */
   constructor(
-    storeOrResolver: ProjectGraphStore | (() => ProjectGraphStore | null),
     extractors: {
       treeSitter: TreeSitterExtractor;
       markdown?: typeof extractMarkdown;
       comment?: RationaleExtractFn;
     },
-    opts: { workspaceFolder: string; maxFiles: number; includeMarkdown: boolean },
+    opts: { maxFiles: number; includeMarkdown: boolean },
   ) {
-    this.storeResolver =
-      typeof storeOrResolver === 'function'
-        ? storeOrResolver
-        : (): ProjectGraphStore | null => storeOrResolver;
     this.extractors = extractors;
     this.opts = opts;
   }
 
   async scanWorkspace(
+    { root, folders, store, signal }: ScanTarget,
     progress?: vscode.Progress<{ message?: string; increment?: number }>,
     opts?: { force?: boolean; clearFirst?: boolean },
   ): Promise<ScanSummary> {
@@ -123,64 +127,8 @@ export class ProjectGraphScanner {
     let nodesCreated = 0;
     let edgesCreated = 0;
     let firstError: string | undefined;
-    const skipReasons = {
-      hashMatch: 0,
-      noExtractor: 0,
-      notCommitted: 0,
-      mdDisabled: 0,
-      error: 0,
-      minified: 0,
-      tooLarge: 0,
-    };
-
-    // Resolve the workspace at scan time. If workspace.workspaceFolders is empty
-    // (the dev host window has no folder open, or VS Code launched on a single
-    // file), refuse to scan — falling back to process.cwd() lands on VS Code's
-    // own install directory in dev hosts and bundled extension dirs in packaged
-    // installs, indexing files that have nothing to do with the user's project.
-    //
-    // Multi-root workspaces: walk every folder, not just [0]. Otherwise users
-    // who add multiple folders to a single VS Code window only get the first
-    // folder indexed.
-    const roots = getWorkspaceRoots();
-    if (roots.length === 0) {
-      return {
-        filesProcessed: 0,
-        filesSkipped: 0,
-        nodesCreated: 0,
-        edgesCreated: 0,
-        durationMs: Date.now() - start,
-        filesMatched: 0,
-        skipReasons,
-        rootScanned: undefined,
-        rootsScanned: [],
-        workspaceFoldersAvailable: false,
-        firstError: 'No workspace folder open. Use File → Open Folder in this window before running /eh:optimize-context.',
-      } as ScanSummary;
-    }
-    const root = roots[0]!;
-
-    // Resolve the active per-project graph store. With the lifecycle in place
-    // this is non-null whenever workspaceFolders[0] is set, but we re-check
-    // here so an out-of-band lifecycle close (rare) still produces a clean
-    // error instead of a TypeError.
-    const store = this.storeResolver();
-    if (!store) {
-      return {
-        filesProcessed: 0,
-        filesSkipped: 0,
-        nodesCreated: 0,
-        edgesCreated: 0,
-        durationMs: Date.now() - start,
-        filesMatched: 0,
-        skipReasons,
-        rootScanned: root,
-        rootsScanned: roots,
-        workspaceFoldersAvailable: true,
-        firstError:
-          'Project graph DB not open for this workspace. Reload the window and re-run the build.',
-      } as ScanSummary;
-    }
+    const skipReasons = noSkips();
+    const roots = uniqueFolders(folders);
 
     if (opts?.clearFirst) {
       // Wipe all rows so a polluted graph (e.g. wrong workspace folder) gets reset.
@@ -192,7 +140,7 @@ export class ProjectGraphScanner {
     const cfgMaxKb = vscode.workspace.getConfiguration('eventHorizon').get<number>('projectGraph.maxFileSizeKb', DEFAULT_MAX_FILE_SIZE_KB);
     const maxFileSizeBytes = (cfgMaxKb && cfgMaxKb > 0 ? cfgMaxKb : DEFAULT_MAX_FILE_SIZE_KB) * 1024;
 
-    // Walk every workspace root, deduping files in case roots are nested
+    // Walk every folder, deduping files in case roots are nested
     // (e.g. one folder contains another) or duplicated.
     const allFiles: string[] = [];
     const seenFiles = new Set<string>();
@@ -204,6 +152,7 @@ export class ProjectGraphScanner {
         allFiles.push(fp);
       }
     }
+    signal?.throwIfAborted();
     const matched = allFiles.filter((p) => {
       const ext = path.extname(p).toLowerCase();
       const base = path.basename(p);
@@ -213,10 +162,13 @@ export class ProjectGraphScanner {
       return CODE_EXTENSIONS.has(ext) || MD_EXTENSIONS.has(ext);
     });
 
-    const capped = matched.slice(0, this.opts.maxFiles);
+    const capped = matched.slice(0, this.opts.maxFiles)
+      // Documents refer to code by name, so the code has to be there first.
+      .sort((a, b) => Number(isMarkdown(a)) - Number(isMarkdown(b)));
     const increment = capped.length > 0 ? 100 / capped.length : 0;
 
     for (const filePath of capped) {
+      signal?.throwIfAborted();
       const ext = path.extname(filePath).toLowerCase();
 
       if (MD_EXTENSIONS.has(ext) && !this.opts.includeMarkdown) {
@@ -264,7 +216,7 @@ export class ProjectGraphScanner {
           continue;
         }
 
-        const extracted = await this.runExtractor(store, filePath, ext, source);
+        const extracted = await this.runExtractor(store, root, filePath, ext, source);
         if (!extracted) {
           filesSkipped++;
           skipReasons.noExtractor++;
@@ -300,20 +252,14 @@ export class ProjectGraphScanner {
       }
     }
 
-    // Phase 12: post-scan resolution pass — merges INFERRED placeholder
-    // nodes into their EXTRACTED counterparts using qualified callee
-    // info + member_of/imports/extends edges. Runs once per workspace
-    // scan (not per-file) so it sees the full graph at the moment of
-    // resolution.
+    // Needs the whole graph, so it runs once after all files.
+    signal?.throwIfAborted();
     let resolution: { merged: number; unresolved: number; totalRefs: number } | undefined;
     try {
-      const store = this.storeResolver();
-      if (store) {
-        resolution = runResolution(store);
-        console.log(
-          `[Event Horizon] Resolution: merged ${resolution.merged} / ${resolution.totalRefs} placeholders, ${resolution.unresolved} remain unresolved`,
-        );
-      }
+      resolution = runResolution(store, await findPackages(root, store.getTrackedFiles()));
+      console.log(
+        `[Event Horizon] Resolution: merged ${resolution.merged} / ${resolution.totalRefs} placeholders, ${resolution.unresolved} remain unresolved`,
+      );
     } catch (err) {
       console.error('[Event Horizon] Resolution pass failed:', err);
     }
@@ -327,65 +273,58 @@ export class ProjectGraphScanner {
       filesMatched: capped.length,
       firstError,
       skipReasons,
-      rootScanned: root,
       rootsScanned: roots,
-      workspaceFoldersAvailable: true,
       resolution,
     } as ScanSummary;
   }
 
+  /** Updates single files. Relative paths count from the root. */
   async rescanFiles(
+    { root, folders, store, signal }: ScanTarget,
     paths: string[],
     opts?: { sinceMs?: number },
   ): Promise<ScanSummary> {
     const start = Date.now();
-    const emptyReasons = {
-      hashMatch: 0, noExtractor: 0, notCommitted: 0,
-      mdDisabled: 0, error: 0, minified: 0, tooLarge: 0,
-    };
+    const roots = uniqueFolders(folders);
+    const skipReasons = noSkips();
+    let filesProcessed = 0;
+    let filesSkipped = 0;
+    let nodesCreated = 0;
+    let edgesCreated = 0;
+    let firstError: string | undefined;
 
-    // Build effective set: explicit paths + sinceMs expansions.
-    const seen = new Set<string>(paths);
-    const effective = [...paths];
-
-    if (opts?.sinceMs !== undefined) {
-      // Walk every workspace root for multi-root workspaces; otherwise files
-      // outside folders[0] never get picked up by sinceMs expansion.
-      const roots = getWorkspaceRoots();
-      const seenWalked = new Set<string>();
-      for (const r of roots) {
-        const allFiles = await walkDir(r);
-        for (const fp of allFiles) {
-          if (seenWalked.has(fp)) continue;
-          seenWalked.add(fp);
-          if (seen.has(fp)) continue;
-          const ext = path.extname(fp).toLowerCase();
-          if (!CODE_EXTENSIONS.has(ext) && !MD_EXTENSIONS.has(ext)) continue;
-          if (SKIP_FILE_PATTERNS.some((re) => re.test(path.basename(fp)))) continue;
-          try {
-            if (fs.statSync(fp).mtimeMs > opts.sinceMs!) {
-              seen.add(fp);
-              effective.push(fp);
-            }
-          } catch { /* deleted between walkDir and stat */ }
-        }
+    // Windows paths can be spelled in several ways. The graph must not get a
+    // second copy of a file, so the spelling that it already has wins.
+    const tracked = new Map(store.getTrackedFiles().map((file) => [pathKey(file), file]));
+    const wanted = new Map<string, string>();
+    const want = (file: string): void => { wanted.set(pathKey(file), tracked.get(pathKey(file)) ?? file); };
+    for (const p of paths) {
+      const file = locate(path.resolve(root, p), roots);
+      if (file) {
+        want(file);
+      } else {
+        filesSkipped++;
+        skipReasons.outsideProject++;
       }
     }
 
-    if (effective.length === 0) {
-      return {
-        filesProcessed: 0, filesSkipped: 0, nodesCreated: 0, edgesCreated: 0,
-        durationMs: Date.now() - start, filesMatched: 0, skipReasons: emptyReasons,
-      } as ScanSummary;
+    if (opts?.sinceMs !== undefined) {
+      for (const file of (await Promise.all(roots.map(walkDir))).flat()) {
+        if (wanted.has(pathKey(file))) continue;
+        const ext = path.extname(file).toLowerCase();
+        if (!CODE_EXTENSIONS.has(ext) && !MD_EXTENSIONS.has(ext)) continue;
+        if (SKIP_FILE_PATTERNS.some((re) => re.test(path.basename(file)))) continue;
+        try {
+          if (fs.statSync(file).mtimeMs > opts.sinceMs) want(file);
+        } catch { /* deleted between walkDir and stat */ }
+      }
     }
 
-    const store = this.storeResolver();
-    if (!store) {
+    const filesMatched = wanted.size + skipReasons.outsideProject;
+    if (wanted.size === 0) {
       return {
-        filesProcessed: 0, filesSkipped: 0, nodesCreated: 0, edgesCreated: 0,
-        durationMs: Date.now() - start, filesMatched: effective.length,
-        skipReasons: emptyReasons,
-        firstError: 'Project graph DB not open for this workspace.',
+        filesProcessed, filesSkipped, nodesCreated, edgesCreated,
+        durationMs: Date.now() - start, filesMatched, skipReasons,
       } as ScanSummary;
     }
 
@@ -393,14 +332,8 @@ export class ProjectGraphScanner {
       .get<number>('projectGraph.maxFileSizeKb', DEFAULT_MAX_FILE_SIZE_KB);
     const maxFileSizeBytes = (cfgMaxKb && cfgMaxKb > 0 ? cfgMaxKb : DEFAULT_MAX_FILE_SIZE_KB) * 1024;
 
-    let filesProcessed = 0;
-    let filesSkipped = 0;
-    let nodesCreated = 0;
-    let edgesCreated = 0;
-    let firstError: string | undefined;
-    const skipReasons = { ...emptyReasons };
-
-    for (const filePath of effective) {
+    for (const filePath of wanted.values()) {
+      signal?.throwIfAborted();
       const ext = path.extname(filePath).toLowerCase();
       const base = path.basename(filePath);
 
@@ -452,7 +385,7 @@ export class ProjectGraphScanner {
         }
 
         const contentHash = crypto.createHash('sha256').update(source).digest('hex');
-        const extracted = await this.runExtractor(store, filePath, ext, source);
+        const extracted = await this.runExtractor(store, root, filePath, ext, source);
         if (!extracted) {
           filesSkipped++;
           skipReasons.noExtractor++;
@@ -479,31 +412,26 @@ export class ProjectGraphScanner {
       }
     }
 
+    signal?.throwIfAborted();
     let resolution: { merged: number; unresolved: number; totalRefs: number } | undefined;
     try {
-      const s = this.storeResolver();
-      if (s) resolution = runResolution(s);
+      resolution = runResolution(store, await findPackages(root, store.getTrackedFiles()));
     } catch (err) {
       console.error('[Event Horizon] Resolution pass failed:', err);
     }
 
     return {
       filesProcessed, filesSkipped, nodesCreated, edgesCreated,
-      durationMs: Date.now() - start, filesMatched: effective.length,
+      durationMs: Date.now() - start, filesMatched,
       firstError, skipReasons, resolution,
     } as ScanSummary;
   }
 
-  async scanFile(filePath: string): Promise<{ committed: boolean; reason?: string }> {
+  async scanFile({ root, store }: ScanTarget, filePath: string): Promise<{ committed: boolean; reason?: string }> {
     const ext = path.extname(filePath).toLowerCase();
 
     if (MD_EXTENSIONS.has(ext) && !this.opts.includeMarkdown) {
       return { committed: false, reason: 'markdown-disabled' };
-    }
-
-    const store = this.storeResolver();
-    if (!store) {
-      return { committed: false, reason: 'no-workspace' };
     }
 
     let source: string;
@@ -518,7 +446,7 @@ export class ProjectGraphScanner {
       return { committed: false, reason: 'unchanged' };
     }
 
-    const extracted = await this.runExtractor(store, filePath, ext, source);
+    const extracted = await this.runExtractor(store, root, filePath, ext, source);
     if (!extracted) {
       return { committed: false, reason: 'no-extractor' };
     }
@@ -530,12 +458,13 @@ export class ProjectGraphScanner {
 
   private async runExtractor(
     store: ProjectGraphStore,
+    root: string,
     filePath: string,
     ext: string,
     source: string,
   ): Promise<{ nodes: GraphNode[]; edges: GraphEdge[]; extractorName: string } | null> {
     const resolveByLabel = (label: string): GraphNode | null =>
-      store.searchNodes(label, { limit: 1 })[0] ?? null;
+      store.getNodesByLabel(label)[0] ?? null;
 
     if (CODE_EXTENSIONS.has(ext)) {
       const result = await this.extractors.treeSitter.extract(filePath, source);
@@ -545,11 +474,11 @@ export class ProjectGraphScanner {
 
     if (MD_EXTENSIONS.has(ext)) {
       if (this.extractors.markdown) {
-        const result = this.extractors.markdown(filePath, source, resolveByLabel, this.opts.workspaceFolder);
+        const result = this.extractors.markdown(filePath, source, resolveByLabel, root);
         return { nodes: result.nodes, edges: result.edges, extractorName: 'markdown' };
       }
       if (this.extractors.comment) {
-        const result = this.extractors.comment(filePath, source, resolveByLabel, this.opts.workspaceFolder);
+        const result = this.extractors.comment(filePath, source, resolveByLabel, root);
         return { nodes: result.nodes, edges: result.edges, extractorName: 'comment' };
       }
     }
@@ -579,24 +508,23 @@ const SKIP_DIRS = new Set([
   'target',
 ]);
 
-/**
- * Resolve every folder in `vscode.workspace.workspaceFolders` to an absolute
- * path, in workspace order. Empty strings and duplicates are dropped — but the
- * walker itself dedupes file results, so nested roots are also safe.
- */
-function getWorkspaceRoots(): string[] {
-  const folders = vscode.workspace.workspaceFolders ?? [];
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const f of folders) {
-    const fp = f?.uri?.fsPath;
-    if (!fp) continue;
-    const norm = path.resolve(fp);
-    if (seen.has(norm)) continue;
-    seen.add(norm);
-    out.push(norm);
+/** Absolute paths, each once. A nested folder may stay: the walker takes each file once. */
+function uniqueFolders(folders: string[]): string[] {
+  return [...new Map(folders.map((folder) => [pathKey(folder), path.resolve(folder)])).values()];
+}
+
+const isSkippedDir = (name: string): boolean => (name.startsWith('.') && name !== '.github') || SKIP_DIRS.has(name);
+
+/** The path as a full scan of the folders would find it, or null if it would not. */
+function locate(file: string, folders: string[]): string | null {
+  for (const candidate of [file, realPath(file)]) {
+    for (const folder of folders) {
+      if (!isInside(folder, candidate)) continue;
+      const relative = path.relative(folder, candidate);
+      if (!path.dirname(relative).split(path.sep).some((name) => name !== '.' && isSkippedDir(name))) return path.join(folder, relative);
+    }
   }
-  return out;
+  return null;
 }
 
 async function walkDir(root: string): Promise<string[]> {
@@ -610,12 +538,10 @@ async function walkDir(root: string): Promise<string[]> {
       return;
     }
     for (const entry of entries) {
-      if (entry.name.startsWith('.') && entry.name !== '.github') {
-        // skip dotfiles/dotdirs except .github (workflows)
-        continue;
-      }
+      // Also dotfiles, apart from .github with its workflows.
+      if (entry.name.startsWith('.') && entry.name !== '.github') continue;
       if (entry.isDirectory()) {
-        if (SKIP_DIRS.has(entry.name)) continue;
+        if (isSkippedDir(entry.name)) continue;
         await walk(path.join(dir, entry.name));
       } else if (entry.isFile()) {
         out.push(path.join(dir, entry.name));

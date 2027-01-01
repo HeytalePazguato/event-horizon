@@ -7,18 +7,32 @@
  */
 
 import type { EventHorizonDB, PersistedKnowledgeEntry } from './persistence.js';
-import type { KnowledgeEntry, KnowledgeScope, KnowledgeSource, KnowledgeTier } from './sharedKnowledge.js';
+import { pathKey } from './projectRoot.js';
+import type { KnowledgeAssignment, KnowledgeEntry, KnowledgeScope, KnowledgeSource, KnowledgeTier } from './sharedKnowledge.js';
 
 /** globalState key holding the legacy (pre-3.3.0) workspace knowledge blob. */
 export const LEGACY_KNOWLEDGE_KEY = 'sharedKnowledge';
 /** globalState flag set once the legacy blob has been imported into SQLite. */
 export const KNOWLEDGE_MIGRATED_FLAG = 'knowledgeMigratedToSqlite';
 
-/** Minimal slice of vscode.Memento used by the migration (keeps this module vscode-free). */
-export interface KnowledgeMemento {
-  get<T>(key: string): T | undefined;
-  update(key: string, value: unknown): PromiseLike<void> | void;
+/** In place of a project root: every agent receives the entry. */
+export const ALL_PROJECTS = 'all';
+/** In place of a project root: no agent receives the entry. */
+export const UNASSIGNED = 'unassigned';
+
+/** The project of a workspace entry: a root, `ALL_PROJECTS` or `UNASSIGNED`. */
+export function projectOf({ assignment, projectRoot }: Pick<KnowledgeEntry, 'assignment' | 'projectRoot'>): string {
+  if (assignment === 'all') return ALL_PROJECTS;
+  return assignment === 'project' && projectRoot ? projectRoot : UNASSIGNED;
 }
+
+/** The same text for every spelling of a project. Roots are absolute, so none looks like the other two. */
+export function bucketOf(project: string): string {
+  if (project === UNASSIGNED) return '';
+  return project === ALL_PROJECTS ? '*' : pathKey(project);
+}
+
+const ASSIGNMENTS: readonly unknown[] = ['project', 'all', 'unassigned'] satisfies KnowledgeAssignment[];
 
 /** A cache entry tagged with the plan it belongs to (undefined for workspace scope). */
 export interface StoredKnowledgeEntry {
@@ -32,15 +46,20 @@ const DEFAULT_PLAN_ID = '_default';
 export class KnowledgeStore {
   constructor(private readonly db: EventHorizonDB) {}
 
-  /** Stable row id — one row per (scope, plan, key), matching the cache's upsert semantics. */
-  static rowId(scope: KnowledgeScope, key: string, planId?: string): string {
-    return scope === 'workspace' ? `workspace::${key}` : `plan:${planId ?? DEFAULT_PLAN_ID}:${key}`;
+  /**
+   * Stable row id — one row per (project, key) or (plan, key), matching the cache's
+   * upsert semantics. Unassigned entries have the ids of versions without projects.
+   */
+  static rowId(entry: Pick<KnowledgeEntry, 'scope' | 'key' | 'assignment' | 'projectRoot'>, planId = DEFAULT_PLAN_ID): string {
+    if (entry.scope === 'plan') return `plan:${planId}:${entry.key}`;
+    const bucket = bucketOf(projectOf(entry)).replace(/%/g, '%25').replace(/:/g, '%3A');
+    return `workspace:${bucket}:${entry.key}`;
   }
 
   upsert(entry: KnowledgeEntry, planId?: string): void {
     const pid = entry.scope === 'plan' ? (planId ?? DEFAULT_PLAN_ID) : undefined;
     this.db.insertKnowledge({
-      id: KnowledgeStore.rowId(entry.scope, entry.key, pid),
+      id: KnowledgeStore.rowId(entry, pid),
       key: entry.key,
       value: entry.value,
       scope: entry.scope,
@@ -53,11 +72,13 @@ export class KnowledgeStore {
       validUntil: entry.validUntil,
       tier: entry.tier,
       source: entry.source,
+      projectRoot: entry.projectRoot,
+      assignment: entry.assignment,
     });
   }
 
-  delete(scope: KnowledgeScope, key: string, planId?: string): void {
-    this.db.deleteKnowledge(KnowledgeStore.rowId(scope, key, planId));
+  delete(entry: KnowledgeEntry, planId?: string): void {
+    this.db.deleteKnowledge(KnowledgeStore.rowId(entry, planId));
   }
 
   /** Load entries. Expired entries are filtered unless includeExpired is set. */
@@ -73,12 +94,12 @@ export class KnowledgeStore {
   importEntries(entries: KnowledgeEntry[], planId?: string): number {
     const current = new Map<string, number>();
     for (const { entry, planId: pid } of this.load({ includeExpired: true })) {
-      current.set(KnowledgeStore.rowId(entry.scope, entry.key, pid), entry.updatedAt);
+      current.set(KnowledgeStore.rowId(entry, pid), entry.updatedAt);
     }
     let imported = 0;
     for (const entry of entries) {
       if (!entry || typeof entry.key !== 'string' || typeof entry.value !== 'string') continue;
-      const id = KnowledgeStore.rowId(entry.scope, entry.key, planId);
+      const id = KnowledgeStore.rowId(entry, planId);
       const existing = current.get(id);
       if (existing !== undefined && existing >= entry.updatedAt) continue;
       this.upsert(entry, planId);
@@ -86,19 +107,6 @@ export class KnowledgeStore {
     }
     return imported;
   }
-}
-
-/**
- * One-time import of the legacy globalState knowledge blob into SQLite.
- * Sets the migrated flag afterwards so it never re-runs. Returns the number of
- * entries imported, or null if the migration had already run.
- */
-export function migrateLegacyKnowledgeOnce(store: KnowledgeStore, memento: KnowledgeMemento): number | null {
-  if (memento.get<boolean>(KNOWLEDGE_MIGRATED_FLAG)) return null;
-  const legacy = memento.get<KnowledgeEntry[]>(LEGACY_KNOWLEDGE_KEY);
-  const imported = Array.isArray(legacy) ? store.importEntries(legacy) : 0;
-  void memento.update(KNOWLEDGE_MIGRATED_FLAG, true);
-  return imported;
 }
 
 function fromRow(row: PersistedKnowledgeEntry): StoredKnowledgeEntry {
@@ -114,6 +122,8 @@ function fromRow(row: PersistedKnowledgeEntry): StoredKnowledgeEntry {
     validUntil: row.validUntil,
     tier: row.tier as KnowledgeTier | undefined,
     source: row.source as KnowledgeSource | undefined,
+    ...(row.projectRoot && { projectRoot: row.projectRoot }),
+    ...(ASSIGNMENTS.includes(row.assignment) && { assignment: row.assignment as KnowledgeAssignment }),
   };
   return { entry, planId: row.scope === 'plan' ? row.planId : undefined };
 }

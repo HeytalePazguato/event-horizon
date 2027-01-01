@@ -3,7 +3,7 @@
  * Part of the CommandCenterState store (Phase E — Store Split).
  */
 
-import type { VisualSettings, VisualAgentType, SkillInfo, MarketplaceEntry } from './types.js';
+import type { McpClient, VerifyApproval, VisualSettings, VisualAgentType, SkillInfo, MarketplaceEntry } from './types.js';
 import { DEFAULT_VISUAL_SETTINGS, DEFAULT_MARKETPLACES } from './types.js';
 
 export interface SettingsSlice {
@@ -28,12 +28,19 @@ export interface SettingsSlice {
   setAchievementsEnabled: (enabled: boolean) => void;
   animationSpeed: number;
   setAnimationSpeed: (speed: number) => void;
-  eventServerPort: number;
-  setEventServerPort: (port: number) => void;
   fileLockingEnabled: boolean;
   setFileLockingEnabled: (enabled: boolean) => void;
   worktreeIsolation: boolean;
   setWorktreeIsolation: (enabled: boolean) => void;
+  /** Ask before a verify command of a plan runs for the first time in a project. */
+  askBeforeVerify: boolean;
+  setAskBeforeVerify: (enabled: boolean) => void;
+  /** Verify commands that run without a question. */
+  verifyApprovals: VerifyApproval[];
+  setVerifyApprovals: (approvals: VerifyApproval[]) => void;
+  mcpClients: McpClient[];
+  askAboutClients: boolean;
+  setMcpClients: (clients: McpClient[], ask: boolean) => void;
   fileLocks: Record<string, { agentId: string; agentName: string; acquiredAt: number }>;
   setFileLocks: (locks: Record<string, { agentId: string; agentName: string; acquiredAt: number }>) => void;
   skills: SkillInfo[];
@@ -91,12 +98,17 @@ export function createSettingsSlice(set: SetFn): SettingsSlice {
     setAchievementsEnabled: (enabled) => set(() => ({ achievementsEnabled: enabled })),
     animationSpeed: 1.0,
     setAnimationSpeed: (speed) => set(() => ({ animationSpeed: Math.max(0.25, Math.min(3.0, speed)) })),
-    eventServerPort: 28765,
-    setEventServerPort: (port) => set(() => ({ eventServerPort: Math.max(1024, Math.min(65535, port)) })),
     fileLockingEnabled: false,
     setFileLockingEnabled: (enabled) => set(() => ({ fileLockingEnabled: enabled })),
     worktreeIsolation: false,
     setWorktreeIsolation: (enabled) => set(() => ({ worktreeIsolation: enabled })),
+    askBeforeVerify: true,
+    setAskBeforeVerify: (enabled) => set(() => ({ askBeforeVerify: enabled })),
+    verifyApprovals: [],
+    setVerifyApprovals: (approvals) => set(() => ({ verifyApprovals: approvals })),
+    mcpClients: [],
+    askAboutClients: true,
+    setMcpClients: (clients, ask) => set(() => ({ mcpClients: clients, askAboutClients: ask })),
     fileLocks: {},
     setFileLocks: (locks) => set(() => ({ fileLocks: locks })),
     skills: [],

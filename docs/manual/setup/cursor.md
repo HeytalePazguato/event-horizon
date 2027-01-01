@@ -11,7 +11,7 @@ Cursor connects to Event Horizon with strong support — hooks, MCP tools, spawn
 3. Choose **Cursor** and click **Install**.
 
 !!! tip "Auto-detection"
-    If `cursor` is on your `PATH` and not yet connected, Event Horizon offers one-click setup on activation. Disable with [`eventHorizon.autoDetect.enabled`](../configuration.md#eventhorizonautodetectenabled).
+    If `cursor` or `cursor-agent` is on your `PATH` and not yet connected, Event Horizon offers one-click setup on activation. Disable with [`eventHorizon.autoDetect.enabled`](../configuration.md#eventhorizonautodetectenabled).
 
 !!! info "Running Event Horizon inside Cursor"
     Cursor is VS Code-compatible, so the Event Horizon extension itself installs and runs inside Cursor — via the [Open VSX registry](../getting-started.md#1-install-the-extension). You can both *run* Event Horizon in Cursor and *connect* Cursor's agent to it.
@@ -29,6 +29,18 @@ The hooks send event payloads to `http://127.0.0.1:28765/cursor`. Hooks are re-c
 
 ---
 
+## Allow the sign-in
+
+The [MCP tools](../mcp-tools.md) need your permission once. Open the MCP settings of Cursor and connect **event-horizon**. Workers that Event Horizon starts need no sign-in.
+
+1. Your browser opens a page with a code of four characters.
+2. The editor window that you used last asks whether the program may connect. If you do not see the question, click the bell in the lower right corner.
+3. If the code is the same, choose **Allow**.
+
+You are asked again only if you sign in again, for example after 30 days without use. See all connected programs, and remove them, under [Connected Programs](../configuration.md#connected-programs).
+
+---
+
 ## Capabilities
 
 | Feature | Supported |
@@ -36,12 +48,43 @@ The hooks send event payloads to `http://127.0.0.1:28765/cursor`. Hooks are re-c
 | Hooks (live event stream) | ✅ |
 | MCP tools | ✅ |
 | File locking | ⚠️ Not supported |
-| Spawnable by an orchestrator | ✅ |
+| Spawnable by an orchestrator | ✅ With the [Cursor agent CLI](#spawn-cursor-workers) |
 | Token tracking | ✅ Full |
 
-Cursor agents can orchestrate and be spawned as workers. They **cannot hold file locks**, though — so if you run Cursor agents on a shared working tree alongside others, prefer [worktree isolation](../file-locking.md#worktree-isolation) to keep them from colliding.
+Cursor agents can orchestrate, and be spawned as workers if the agent CLI is installed. They **cannot hold file locks**, though — so if you run Cursor agents on a shared working tree alongside others, prefer [worktree isolation](../file-locking.md#worktree-isolation) to keep them from colliding.
 
 Cursor appears as a **volcanic planet** in the Universe.
+
+---
+
+## Spawn Cursor workers
+
+Workers run in the Cursor agent CLI, `cursor-agent`. It is a separate program: the `cursor` command only opens the editor, so Event Horizon never uses it for a worker.
+
+1. Install the CLI:
+
+    === "Windows (PowerShell)"
+
+        ```powershell
+        irm 'https://cursor.com/install?win32=true' | iex
+        ```
+
+    === "macOS / Linux"
+
+        ```bash
+        curl https://cursor.com/install -fsS | bash
+        ```
+
+2. Sign in to Cursor with `cursor-agent login`.
+
+Workers need no sign-in to Event Horizon. Each gets a key of its own in its environment, which ends with the worker. The entry `event-horizon` in `~/.cursor/mcp.json` has a header that names this variable. Event Horizon adds the header when it starts a Cursor worker, so leave it there. If you start `cursor-agent` yourself, run `cursor-agent mcp login event-horizon` once in each project folder.
+
+Event Horizon finds the CLI on your `PATH` and in the folder of the installer (`%LOCALAPPDATA%\cursor-agent` on Windows, `~/.local/bin` on macOS and Linux). The installer also creates the name `agent`, which Event Horizon does not use because other programs have it too.
+
+!!! warning "Workers run without asking"
+    Nobody can answer questions in a worker, so Event Horizon starts the CLI with `--force`. It then runs every tool and shell command that your Cursor permissions do not deny. MCP servers that a repository brings along in `.cursor/mcp.json` are not approved by this.
+
+If a team administrator has turned off **Run Everything**, the CLI refuses to start as a worker.
 
 ---
 
@@ -57,11 +100,12 @@ Cursor appears as a **volcanic planet** in the Universe.
 
 ??? failure "No planet appears"
     - Confirm the Event Horizon panel is open.
-    - If you changed [`eventHorizon.port`](../configuration.md#eventhorizonport), **reconnect** so the hook points at the right port.
     - Re-run **Connect** to rewrite the hook configuration.
 
-??? failure "Spawned Cursor workers fail on Windows"
-    Windows paths with spaces and `.cmd` shims have historically been a source of spawn failures. These are fixed in current releases — make sure the extension is up to date, and check the **Event Horizon — Agents** output channel for captured output.
+??? failure "Cursor workers do not start"
+    - **Only the Cursor editor is installed**: install the [agent CLI](#spawn-cursor-workers).
+    - **cursor-agent starts the Grok CLI**: `cursor-agent update --channel grok` replaced the Cursor CLI, and Event Horizon cannot start workers with its replacement. To go back, run `cursor-agent update --channel cursor`.
+    - **The worker ends at once**: run `cursor-agent login`, then check the **Event Horizon — Agents** output channel.
 
 ??? failure "Cursor agents colliding on files with other agents"
     Cursor can't hold file locks, so [`eventHorizon.fileLockingEnabled`](../configuration.md#eventhorizonfilelockingenabled) won't protect Cursor agents. Turn on [`eventHorizon.worktreeIsolation`](../configuration.md#eventhorizonworktreeisolation) instead — each agent works in its own git worktree.

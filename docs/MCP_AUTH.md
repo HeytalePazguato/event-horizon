@@ -15,7 +15,7 @@ Internal hooks continue to authenticate with the startup token directly via `Aut
 
 ## Auth flow for MCP clients (authorization_code + PKCE + refresh_token)
 
-This is the flow Claude Code, Cursor, and the MCP TypeScript SDK use by default. Since EH is localhost-only and has no human user to prompt, the `/oauth/authorize` endpoint auto-approves every valid request and redirects immediately — there's no visible consent screen.
+This is the flow Claude Code, Cursor, and the MCP TypeScript SDK use by default. Before `/oauth/authorize` gives a code, the user allows the sign-in in the editor. See [Who may connect](#who-may-connect).
 
 ```
 ┌──────────────┐                                   ┌─────────────────┐
@@ -46,7 +46,7 @@ This is the flow Claude Code, Cursor, and the MCP TypeScript SDK use by default.
        │   { redirect_uris: ["http://localhost:PORT/cb"],   │
        │     client_name, grant_types, ... }                │
        │ ──────────────────────────────────────────────>    │
-       │ 201 { client_id, client_secret, redirect_uris,     │
+       │ 201 { client_id, redirect_uris,                    │
        │       grant_types, response_types, ... }           │
        │ <──────────────────────────────────────────────    │
        │                                                    │
@@ -62,7 +62,14 @@ This is the flow Claude Code, Cursor, and the MCP TypeScript SDK use by default.
        │   &code_challenge_method=S256                      │
        │ ──────────────────────────────────────────────>    │
        │                                                    │
-       │ (auto-approved, no consent UI)                     │
+       │ 200 page with a four-character code                │
+       │ <──────────────────────────────────────────────    │
+       │                                                    │
+       │ (the editor asks the user and shows the same code; │
+       │  the page repeats the request until the answer)    │
+       │                                                    │
+       │ GET /oauth/authorize?...  (the same address)       │
+       │ ──────────────────────────────────────────────>    │
        │                                                    │
        │ 302 Location: http://localhost:PORT/cb?            │
        │              code=<one-time code>&state=<...>      │
@@ -100,6 +107,59 @@ This is the flow Claude Code, Cursor, and the MCP TypeScript SDK use by default.
        │ <──────────────────────────────────────────────    │
 ```
 
+## Who may connect
+
+### The question
+
+Each new sign-in causes one question in the editor: the program's name, a code of four characters and the address that gets the result. The browser page shows the same code. The name comes from the program itself and proves nothing, so allow a program only if you have just started its sign-in and the codes are equal.
+
+- **Allow** lets this one sign-in through. The program then appears in the list of connected programs and renews its access by itself.
+- **Refuse** is remembered for this client. It is not asked about again until you remove it from the list.
+- **Stop Asking** refuses this and every other new program until you turn the questions on again in the settings window of Event Horizon.
+
+The question appears in the editor window that you used last. If that is not known, it appears in the window that hosts the session. Only one question is open at a time, at most five sign-ins wait, and after three without a permission within ten minutes no new question appears until the first of them is ten minutes old.
+
+The browser page waits for the answer for ten minutes. An answer that comes later still counts for ten minutes if the page is open: reload it. If the program has stopped waiting, start its sign-in again. This asks once more.
+
+### Why every sign-in asks again
+
+A permission is bound to one sign-in: client ID, redirect address, state and PKCE challenge. Only the program that made the challenge can exchange the code. A name or a client ID is not a secret. Another user of the computer can register with any name, and can see the client ID in the address that a browser is started with. If one of these were enough, that user could take over an earlier permission.
+
+This asks seldom, because a program that is signed in renews its access with its refresh token, which only it has. Each renewal is valid for another 30 days. A program asks again when it was not used for 30 days, when you signed it out or removed it, or when it forgot its tokens.
+
+PKCE works only with `S256`. With `plain`, the address of the sign-in would contain the secret of the exchange.
+
+### Keys for programs that cannot sign in
+
+Create a key with **Create Key** in the settings window of Event Horizon, or with the command **Event Horizon: Create Key for an MCP Program**. You see it once. Put it into the MCP settings of the program:
+
+```json
+{
+  "url": "http://127.0.0.1:28765/mcp",
+  "headers": { "Authorization": "Bearer eh_key_..." }
+}
+```
+
+Make one key for each program. Event Horizon stores only a SHA-256 hash of it. Keys work for `/mcp` only and have no end date. Keep a key out of files that you share or commit.
+
+### The list
+
+**Connected Programs** in the settings window of Event Horizon shows each program with its name, its kind (signed in, key or refused), since when, and its last use to the minute. **Remove** ends the access at once, including access and refresh tokens that were already given out. The list is part of the shared session: it is the same in all windows and survives a reload and a change of the host window.
+
+### Workers that Event Horizon starts
+
+A worker needs no sign-in and causes no question. It gets a key of its own in the environment variable `EH_WORKER_KEY`, and its CLI sends it in the header `X-Event-Horizon-Worker`. The key is an HMAC over the ID of the worker, made with the startup token. It counts only for `/mcp` and only while the worker is in the session's list of running workers, so it ends with the worker.
+
+The key is in no file, command line or log. The MCP entries contain only the name of the variable:
+
+| CLI | Where the entry is |
+|-----|--------------------|
+| Claude Code | `~/.event-horizon/claude-worker-mcp.json`, passed with `--mcp-config` |
+| OpenCode | The environment variable `OPENCODE_CONFIG_CONTENT` of the worker. If you use this variable yourself and it is not plain JSON, the worker uses the sign-in of OpenCode instead. |
+| Cursor | `~/.cursor/mcp.json`. The editor of Cursor uses the same entry. It has no key, so it signs in as usual. |
+
+Workers are not in the list of connected programs. To end the access of one, stop it.
+
 ## Alternate flow: client_credentials (for scripts & CLI)
 
 For non-browser callers — scripts, curl, custom agents — skipping the redirect dance is fine: any caller that already knows the startup token can bypass `/oauth/authorize` entirely.
@@ -121,26 +181,27 @@ Use the returned JWT as the `Authorization: Bearer` header on `/mcp`. `client_cr
 | GET    | `/.well-known/oauth-protected-resource`          | Public                                              | Resource server metadata. Declares `authorization_servers`, `logo_uri`.      | RFC 9728          |
 | GET    | `/.well-known/oauth-authorization-server`        | Public                                              | Authorization server metadata. Declares endpoints, grants, PKCE methods.     | RFC 8414          |
 | GET    | `/logo.png`                                      | Public                                              | Event Horizon icon — referenced from `logo_uri` in RFC 9728 metadata.        | —                 |
-| POST   | `/oauth/register`                                | Open (RFC 7591 default)                             | Dynamic Client Registration — returns `client_id`/`client_secret`.           | RFC 7591          |
-| GET    | `/oauth/authorize`                               | Public (auto-approved for localhost)                | Authorization endpoint. Validates PKCE params, issues code, redirects.       | RFC 6749 §3.1     |
+| POST   | `/oauth/register`                                | Open (RFC 7591 default)                             | Dynamic Client Registration — returns a `client_id`, never a secret.         | RFC 7591          |
+| GET    | `/oauth/authorize`                               | The user's answer in the editor                     | Authorization endpoint. Validates PKCE params, asks the user, issues code, redirects. | RFC 6749 §3.1     |
 | POST   | `/oauth/token`                                   | Body credentials (client_secret or PKCE verifier)   | Token endpoint. Supports `authorization_code`, `refresh_token`, `client_credentials`. | RFC 6749 §3.2 |
-| POST   | `/mcp`                                           | `Authorization: Bearer <JWT access token>`          | MCP JSON-RPC 2.0 endpoint. 401 responses include `WWW-Authenticate`.         | MCP 2025-06-18    |
+| POST   | `/mcp`                                           | `Authorization: Bearer <JWT access token or key>`, or `X-Event-Horizon-Worker: <key of a worker>` | MCP JSON-RPC 2.0 endpoint. Refresh tokens are refused. 401 responses include `WWW-Authenticate`.         | MCP 2025-06-18    |
 | POST   | `/claude`, `/copilot`, `/opencode`, `/cursor`    | `Authorization: Bearer <startup-token>`             | Agent hook ingestion. Internal use.                                          | —                 |
 | POST   | `/events`                                        | `Authorization: Bearer <startup-token>`             | Raw AgentEvent ingestion.                                                    | —                 |
 | POST   | `/lock`, `/lock/status`                          | `Authorization: Bearer <startup-token>`             | File-lock coordination.                                                      | —                 |
 | WS     | `/ws`                                            | `Authorization: Bearer <startup-token>`             | Event broadcast stream.                                                      | —                 |
 
+Every route, WebSockets included, answers `403` to a request with a foreign `Host` or `Origin` header, before anything else is checked. `Host` must be `127.0.0.1`, `localhost` or `[::1]` with the port of the server. An `Origin` is not needed; if there is one, it must be `http://` and one of these addresses.
+
 ## Internal callers (hooks, spawners, webview)
 
 Internal callers already possess the startup token (it's written into their generated config files at install time) and therefore send it directly as `Authorization: Bearer <startup-token>` without running the OAuth flow. This keeps hook-script complexity minimal — no token refresh, no client registration, just a static bearer header.
 
-- **Claude Code hooks** (`~/.claude/settings.json`) — curl with `-H "Authorization: Bearer $TOKEN"`.
-- **OpenCode plugin** (`~/.config/opencode/plugins/event-horizon.ts`) — `fetch` with the `Authorization` header set to `"Bearer " + AUTH_TOKEN`.
-- **Copilot hooks** (`~/.event-horizon/copilot-hooks.json`) — curl with `-H "Authorization: Bearer <token>"`.
-- **Cursor hooks** (`~/.cursor/hooks.json`) — curl with `-H "Authorization: Bearer <token>"`.
+- **Claude Code hooks**: scripts in `~/.event-horizon`. They give curl the header through `eh-curl.conf`, so the token is not in the process list; the PowerShell scripts contain it.
+- **OpenCode plugin** (`~/.config/opencode/plugins/event-horizon.ts`) reads the header from `~/.event-horizon/eh-curl.conf` for each request, so the plugin file does not contain the token.
+- **Copilot and Cursor hooks**: the same scripts.
 - **Spawned agents** — inherit `EH_AUTH_TOKEN` via env var; their own hooks carry the Bearer header.
 
-Each install regenerates these files with the current startup token, so a VS Code reload (which rotates the startup token) invalidates prior configs. The stale-detection in each setup module identifies legacy `?token=` configs or mismatched tokens and triggers regeneration.
+The token stays the same across reloads and takeovers, because it is part of the shared session. The stale-detection in each setup module identifies legacy `?token=` configs or mismatched tokens and triggers regeneration.
 
 ## Migration for existing users
 
@@ -155,22 +216,26 @@ If you skip step 2, hooks from v1.x will return `401 Unauthorized` on every requ
 ## Security model
 
 - **Transport**: server binds to `127.0.0.1` only. Not reachable from the network.
-- **Startup token**: 192-bit random hex, rotated on every extension activation. Stored in globalState so reconnecting agents can stay authenticated across VS Code reloads until the extension truly restarts.
-- **JWT signing**: HS256 with the startup token as the HMAC secret. Tokens are invalidated when the extension restarts (new startup token → old JWTs fail signature check).
-- **JWT lifetimes**: access tokens 1 hour, refresh tokens 30 days. Both are invalidated on extension restart regardless of their nominal expiry.
-- **PKCE**: required on the `authorization_code` flow. S256 and plain are both supported; S256 is the default for every MCP client we've seen.
+- **Startup token**: 192-bit random hex, created by the first host and kept in the session state in `~/.event-horizon`. Every later host uses it. Version 3.5.0 replaces tokens of earlier versions once.
+- **JWT signing**: HS256 with the startup token as the HMAC secret.
+- **JWT lifetimes**: access tokens 1 hour, refresh tokens 30 days. They stay valid across reloads and takeovers until they expire or the user removes the program.
+- **PKCE**: required on the `authorization_code` flow, only with S256.
 - **Auth codes**: one-time, 60-second TTL, held in-memory with a 256-entry cap. Consumed (deleted) on first use; replay returns `invalid_grant`.
-- **DCR is open** (RFC 7591 §1.5 default). The real security boundary is the `127.0.0.1` socket binding — any process capable of reaching the port can already read `~/.claude.json`, spawn commands as the user, and so on. An additional gate on DCR would have added no meaningful defense against a local attacker while breaking legit MCP clients that have no way to obtain the startup token.
+- **Registration is open** (RFC 7591 §1.5 default). Any program that reaches the port can register a client, so the answer contains no secret. All registered clients are public clients (`token_endpoint_auth_method: none`). The startup token is never returned by any endpoint; `client_credentials` works only for callers that already know it.
 - **Constant-time comparisons**: secret, token, and PKCE comparisons all use `crypto.timingSafeEqual` to prevent timing side-channels.
-- **Auto-approval**: `/oauth/authorize` does not show a consent screen. This is appropriate for a localhost-only server with no multi-user scenario — the user who controls the local machine is the only authorization principal, and they authorized the extension install.
-- **Redirect URI safety**: `javascript:`, `data:`, and `vbscript:` schemes are rejected at `/oauth/authorize` even for localhost.
+- **Web pages**: a page in the browser cannot use the server. Every request with a foreign `Host` or `Origin` gets `403`. This also covers DNS rebinding, where a foreign page makes its own host name point to `127.0.0.1`.
+- **Redirect addresses**: a code is sent only to `http://127.0.0.1`, `http://localhost` or `http://[::1]` with any port, to Cursor's own handler (`cursor://anysphere.cursor-mcp/oauth/...`), or to exactly `https://vscode.dev/redirect` or `https://insiders.vscode.dev/redirect`. VS Code needs these two websites in remote windows and as a fallback; they pass the code on to the editor. Registration leaves out all other addresses and fails with `invalid_redirect_uri` if none remains.
+- **Other users of the same computer**: binding to `127.0.0.1` keeps the network out, but not other accounts. Such an account can start a sign-in and cause a question, under any name. It gets no access unless you allow it, so compare the code. It can also use up the limits, so that your own sign-in has to wait; a key works meanwhile.
+- **Scripts with the startup token**: tokens from `client_credentials` need no question and are not in the list, because such a caller already has the token of your session.
+- **Clients of earlier versions**: access that was given without a question has ended. The client signs in once more and causes a question. Its old `client_id` stays valid, but has no name to show. If it tries to renew its old access, it gets `invalid_client`, so that it registers again with its name.
 
 ## Why two different auth paths?
 
 | Caller                           | Auth                                                      | Why                                                                                     |
 |----------------------------------|-----------------------------------------------------------|-----------------------------------------------------------------------------------------|
 | First-party hooks (Claude Code, OpenCode, Copilot, Cursor) | `Authorization: Bearer <startup-token>`                   | Already configured with the startup token at install time. Running an OAuth flow from a shell hook adds token-refresh complexity for no security gain. |
-| Standard MCP clients (default)   | OAuth 2.1 authorization_code + PKCE + refresh_token → JWT | MCP spec default. Clients discover the server via RFC 9728, register via DCR, and run the full browser-redirect flow (auto-approved for localhost). |
+| Standard MCP clients (default)   | OAuth 2.1 authorization_code + PKCE + refresh_token → JWT | MCP spec default. Clients discover the server via RFC 9728, register via DCR, and run the full browser-redirect flow. The user allows each sign-in. |
+| Programs without OAuth           | `Authorization: Bearer <key>`                             | The user makes a key for the program and pastes it into its settings.                   |
 | CLI / scripts / automation       | OAuth 2.1 client_credentials → JWT                        | Skips the browser redirect. Any caller that already knows the startup token can trade it for a JWT at `/oauth/token` without DCR. |
 
-All three paths ultimately validate knowledge of the startup token, just through different schemes. A third-party MCP client cannot skip the OAuth flow because `/mcp` rejects the raw startup token; conversely, hook scripts don't need OAuth because they send payloads to `/claude`, `/opencode`, etc., not `/mcp`.
+Hooks and scripts prove that they know the startup token. A standard MCP client does not: it gets a token signed by the server after the user has allowed it, or uses a key that the user made. A third-party MCP client cannot skip the OAuth flow because `/mcp` rejects the raw startup token; conversely, hook scripts don't need OAuth because they send payloads to `/claude`, `/opencode`, etc., not `/mcp`.

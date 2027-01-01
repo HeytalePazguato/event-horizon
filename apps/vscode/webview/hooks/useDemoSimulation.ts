@@ -67,8 +67,8 @@ const DEMO_ROLE_ASSIGNMENTS = [
 
 /** Workspace knowledge entries (set once on demo start). */
 const DEMO_KNOWLEDGE_WORKSPACE = [
-  { key: 'tech-stack', value: 'TypeScript, Express, PostgreSQL, Vitest', scope: 'workspace' as const, author: 'user', authorId: 'user', createdAt: Date.now() - 60000, updatedAt: Date.now() - 60000 },
-  { key: 'conventions', value: 'camelCase for variables, PascalCase for types, kebab-case for files', scope: 'workspace' as const, author: 'user', authorId: 'user', createdAt: Date.now() - 55000, updatedAt: Date.now() - 55000 },
+  { key: 'tech-stack', value: 'TypeScript, Express, PostgreSQL, Vitest', scope: 'workspace' as const, author: 'user', authorId: 'user', createdAt: Date.now() - 60000, updatedAt: Date.now() - 60000, assignment: 'all' as const },
+  { key: 'conventions', value: 'camelCase for variables, PascalCase for types, kebab-case for files', scope: 'workspace' as const, author: 'user', authorId: 'user', createdAt: Date.now() - 55000, updatedAt: Date.now() - 55000, assignment: 'all' as const },
 ];
 
 /** Heartbeat statuses for demo agents. */

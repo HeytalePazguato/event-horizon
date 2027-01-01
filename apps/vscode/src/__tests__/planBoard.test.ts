@@ -39,7 +39,7 @@ describe('PlanBoardManager inline plans', () => {
     manager.restore([old]);
     const loaded = manager.loadPlan(md, 'inline');
     expect(loaded.id).toBe('inline-fix-the-login');
-    expect(manager.getPlan('inline')).toBe(old);
+    expect(manager.getPlan('inline')).toEqual(old);
     expect(manager.getAllPlans()).toHaveLength(2);
   });
 
@@ -810,7 +810,7 @@ describe('Plan MCP tools', () => {
     const agentStateManager = new AgentStateManager();
     const fileActivityTracker = new FileActivityTracker();
     planBoardManager = new PlanBoardManager();
-    mcp = new McpServer({ lockManager, agentStateManager, fileActivityTracker, planBoardManager, messageQueue: new MessageQueue(), roleManager: new RoleManager(), agentProfiler: new AgentProfiler(), sharedKnowledge: new SharedKnowledgeStore() });
+    mcp = new McpServer({ lockManager, agentStateManager, fileActivityTracker, planBoardManager, messageQueue: new MessageQueue(), roleManager: new RoleManager(), agentProfiler: new AgentProfiler(), sharedKnowledge: new SharedKnowledgeStore(), permitVerify: async () => ({ allowed: true }) });
   });
 
   function rpc(method: string, params?: Record<string, unknown>, id: number | string = 1) {
@@ -1184,5 +1184,151 @@ describe('PlanBoardManager revision tracking', () => {
     mgr.claimTask('1.1', 'a', undefined, b2.id);
     mgr.updateTask('1.1', 'a', 'done', undefined, undefined, b2.id);
     expect(b2.status).toBe('active');
+  });
+});
+
+describe('PlanBoardManager synchronization', () => {
+  const md = '# Sync\n- [ ] 1.1 A\n- [ ] 1.2 B\n  - depends: 1.1';
+  const calls: Array<string | null> = [];
+  let mgr: PlanBoardManager;
+  beforeEach(() => {
+    mgr = new PlanBoardManager();
+    calls.length = 0;
+    mgr.onChange((_boards, id) => { calls.push(id); });
+  });
+
+  it('reports a self-write hash once and without a plan to write back', () => {
+    const b = mgr.loadPlan(md, 'sync.md');
+    mgr.drainPatch();
+    calls.length = 0;
+    mgr.setSelfWriteHash(b.id, 'abc');
+    mgr.setSelfWriteHash(b.id, 'abc');
+    mgr.setSelfWriteHash('unknown', 'abc');
+    expect(calls).toEqual([null]);
+    expect(mgr.drainPatch()?.set.map((p) => p.lastSelfWriteHash)).toEqual(['abc']);
+  });
+
+  it('a reload that changes nothing is silent, unless it changes the active plan', () => {
+    const a = mgr.loadPlan(md, 'a.md');
+    mgr.loadPlan(md, 'b.md');
+    calls.length = 0;
+    mgr.applyFileChange(a.id, md, null);
+    mgr.loadPlan(md, 'b.md');
+    expect(calls).toEqual([]);
+    mgr.drainPatch();
+    mgr.loadPlan(md, 'a.md');
+    expect(calls).toEqual([a.id]);
+    expect(mgr.drainPatch()).toEqual({ remove: [], set: [], activePlanId: a.id });
+  });
+
+  it('restore detaches from its input and tolerates missing data', () => {
+    mgr.loadPlan(md, 'sync.md');
+    const saved = mgr.serialize();
+    const old = { id: 'old', name: 'Old', status: 'active' } as unknown as (typeof saved)[number];
+    const input = [...saved, old];
+    const before = structuredClone(input);
+    mgr.restore(input, 'old');
+    mgr.claimTask('1.1', 'a', undefined, 'sync');
+    expect(input).toEqual(before);
+    expect(mgr.getPlan()).toMatchObject({ id: 'old', tasks: [], revision: 1 });
+    mgr.restore(saved, 'gone');
+    expect(mgr.getActivePlanId()).toBe('sync');
+    mgr.restore(undefined);
+    expect(mgr.getAllPlans()).toEqual([]);
+    expect(mgr.drainPatch()).toBeNull();
+  });
+
+  it('patches reproduce plan order, replaced plans and restoreAndNotify', () => {
+    const replica = new PlanBoardManager();
+    const sync = () => {
+      const patch = mgr.drainPatch();
+      if (patch) replica.applyPatch(structuredClone(patch));
+      expect(replica.serialize()).toEqual(mgr.serialize());
+      expect(replica.getActivePlanId()).toBe(mgr.getActivePlanId());
+      expect(replica.drainPatch()).toBeNull();
+      expect(mgr.drainPatch()).toBeNull();
+    };
+    for (const n of ['a', 'b', 'c']) mgr.loadPlan(md, `${n}.md`);
+    sync();
+    mgr.deletePlan('a');
+    mgr.loadPlan(md, 'a.md');
+    sync();
+    expect(replica.getAllPlans().map((p) => p.id)).toEqual(['b', 'c', 'a']);
+    mgr.archivePlan('a');
+    sync();
+    mgr.restoreAndNotify([mgr.serialize()[1]]);
+    sync();
+    expect(replica.getAllPlans()).toHaveLength(1);
+    mgr.clear();
+    sync();
+  });
+
+  it('bookkeeping does not grow when nobody drains', () => {
+    for (let i = 0; i < 200; i++) {
+      mgr.loadPlan(md, `p${i}.md`);
+      mgr.deletePlan(`p${i}`);
+    }
+    expect(mgr.drainPatch()).toBeNull();
+  });
+});
+
+describe('verification and retry reach other windows', () => {
+  it('reports the outcome of a verify command as one plan change', () => {
+    const manager = new PlanBoardManager();
+    const plan = manager.loadPlan('# P\n- [ ] 1.1 A', 'inline');
+    manager.drainPatch();
+    const changed: Array<string | null> = [];
+    manager.onChange((_boards, id) => changed.push(id));
+    const before = plan.revision;
+
+    expect(manager.setVerification(plan.id, '1.1', 'failed', { agentId: 'a', agentName: 'a', text: 'exit 1' })).toBe(true);
+
+    expect(changed).toEqual([plan.id]);
+    expect(manager.getPlan(plan.id)!.revision).toBe(before + 1);
+    const task = manager.drainPatch()!.set[0].tasks[0];
+    expect(task.verificationStatus).toBe('failed');
+    expect(task.notes.at(-1)).toMatchObject({ agentId: 'a', text: 'exit 1' });
+    expect(manager.setVerification(plan.id, '9.9', 'passed')).toBe(false);
+  });
+
+  it('has the new model tier and the cleared verification when listeners run', () => {
+    const manager = new PlanBoardManager();
+    const plan = manager.loadPlan('# P\n- [ ] 1.1 A\n  <!-- model: haiku -->', 'inline');
+    manager.claimTask('1.1', 'a', undefined, plan.id);
+    manager.updateTask('1.1', 'a', 'failed', undefined, undefined, plan.id);
+    manager.setVerification(plan.id, '1.1', 'failed');
+    const seen: unknown[] = [];
+    manager.onChange((boards) => {
+      const task = boards.get(plan.id)!.tasks[0];
+      seen.push([task.status, task.modelTier, task.verificationStatus]);
+    });
+
+    expect(manager.retryTask('1.1', plan.id, () => 'sonnet').success).toBe(true);
+    expect(seen).toEqual([['pending', 'sonnet', null]]);
+  });
+});
+
+describe('releaseTasksOf', () => {
+  it('gives back the unfinished tasks of one agent in all plans', () => {
+    const manager = new PlanBoardManager();
+    const a = manager.loadPlan('# A\n- [ ] 1.1 A\n- [ ] 1.2 B\n- [ ] 1.3 C\n- [ ] 1.4 D\n- [ ] 1.5 E\n- [ ] 1.6 F', 'inline', 'orchestrator').id;
+    const b = manager.loadPlan('# B\n- [ ] 2.1 A', 'inline', 'orchestrator').id;
+    for (const id of ['1.1', '1.2', '1.3', '1.5']) manager.claimTask(id, 'w', 'W', a);
+    manager.claimTask('1.4', 'other', 'Other', a);
+    manager.claimTask('2.1', 'w', 'W', b);
+    manager.updateTask('1.2', 'w', 'blocked', undefined, 'W', a);
+    manager.updateTask('1.3', 'w', 'done', undefined, 'W', a);
+    manager.cancelTask(a, '1.5', 'orchestrator', 'obsolete');
+    const changed: Array<string | null> = [];
+    manager.onChange((_boards, id) => changed.push(id));
+
+    expect(manager.releaseTasksOf('w', 'window closed')).toEqual(['1.1', '1.2', '2.1']);
+    expect(changed).toEqual([a, b]);
+    expect(manager.getPlan(a)!.tasks.map((t) => [t.status, t.assignee])).toEqual([
+      ['pending', null], ['pending', null], ['done', 'w'], ['claimed', 'other'], ['cancelling', 'w'], ['pending', null],
+    ]);
+    expect(manager.getPlan(a)!.tasks[0]).toMatchObject({ assigneeName: null, claimedAt: null, notes: [{ text: 'window closed' }] });
+    expect(manager.claimTask('1.1', 'next', 'Next', a).success).toBe(true);
+    expect(manager.releaseTasksOf('w', 'again')).toEqual([]);
   });
 });

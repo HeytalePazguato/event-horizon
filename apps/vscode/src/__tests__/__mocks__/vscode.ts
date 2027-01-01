@@ -54,3 +54,5 @@ export const Uri = {
   file: (path: string) => ({ fsPath: path, scheme: 'file' }),
   parse: (str: string) => ({ fsPath: str, scheme: 'file' }),
 };
+
+export enum TerminalExitReason { Unknown = 0, Shutdown = 1, Process = 2, User = 3, Extension = 4 }

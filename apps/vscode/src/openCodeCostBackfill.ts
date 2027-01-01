@@ -147,7 +147,7 @@ export async function backfillSessionCost(
 
   for (const url of messageEndpoints(serverUrl, sessionId)) {
     try {
-      const response = await doFetch(url, { method: 'GET', headers });
+      const response = await doFetch(url, { method: 'GET', headers, redirect: 'error' });
       if (!response.ok) continue;
 
       const totals = sumSessionMessages(await response.json());

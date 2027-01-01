@@ -147,6 +147,20 @@ describe('EventHorizonDB', () => {
     });
   });
 
+  it('finds the folder in which an agent worked at a time', () => {
+    const add = (id: string, agentId: string, timestamp: number, payload: Record<string, unknown>) =>
+      db.insertEvent({ id, agentId, agentName: agentId, agentType: 'claude-code', type: 'tool.call', timestamp, payload });
+    add('1', 'a', 10, { cwd: '/work/one' });
+    add('2', 'a', 20, { cwd: '/' });
+    add('3', 'a', 30, {});
+    add('4', 'a', 40, { cwd: '/work/two' });
+    add('5', 'b', 10, { cwd: 5 });
+    const at = (agentId: string, time: number) => ({ agentId, at: time });
+    expect(db.findAgentFolders([at('a', 35), at('a', 45), at('a', 5), at('b', 50), at('c', 50)]))
+      .toEqual(['/work/one', '/work/two', '/work/one', null, null]);
+    expect(db.findAgentFolders([])).toEqual([]);
+  });
+
   // ── Knowledge CRUD ─────────────────────────────────────────────────────
 
   describe('knowledge CRUD', () => {
@@ -406,6 +420,113 @@ describe('EventHorizonDB', () => {
       expect(db.pruneCostLedger(30 * DAY)).toBe(1);
       expect(db.queryCostByAgent('agent-1').map((r) => r.id)).toEqual(['new']);
       expect(db.pruneCostLedger(30 * DAY)).toBe(0);
+    });
+  });
+
+  describe('merging another database', () => {
+    let other: EventHorizonDB;
+    beforeEach(async () => { other = await EventHorizonDB.create(); });
+    afterEach(() => other.close());
+
+    const session = (eventCount: number): AgentSession => ({
+      agentId: 'a', agentType: 'x', sessionStart: 1, totalTokensIn: 0, totalTokensOut: 0, totalCostUsd: 0, eventCount,
+    });
+    const costEntry = (costUsd: number, timestamp: number): CostLedgerRow =>
+      ({ id: 'a|a|otel', agentId: 'a', source: 'otel', costUsd, timestamp });
+
+    it('copies events in several steps, skips known ones and can be repeated', async () => {
+      other.atomically(() => {
+        for (let i = 0; i < 2500; i++) other.insertEvent(makeEvent({ id: `e${i}` }));
+      });
+      db.insertEvent(makeEvent({ id: 'e7', agentId: 'kept' }));
+      db.insertEvent(makeEvent({ id: 'own' }));
+      db.save();
+
+      expect(await db.copyEventsFrom(other)).toBe(2499);
+      expect(db.isDirty()).toBe(true);
+      expect(await db.copyEventsFrom(other)).toBe(0);
+      expect(db.getEventCount()).toBe(2501);
+      expect(db.queryEvents({ agentId: 'kept' })).toHaveLength(1);
+    });
+
+    it('goes on when the target is used and saved between two steps', async () => {
+      other.atomically(() => {
+        for (let i = 0; i < 2500; i++) other.insertEvent(makeEvent({ id: `e${i}` }));
+      });
+      const copied = db.copyEventsFrom(other);
+      db.insertEvent(makeEvent({ id: 'own' }));
+      db.save();
+      expect(await copied).toBe(2500);
+      expect(db.getEventCount()).toBe(2501);
+    });
+
+    it('keeps the session with more events and the newer cost entry', () => {
+      db.upsertSession(session(3));
+      db.mergeSessions([session(2)]);
+      expect(db.getSessions()[0].eventCount).toBe(3);
+      db.mergeSessions([session(4)]);
+      expect(db.getSessions()[0].eventCount).toBe(4);
+
+      db.upsertCostEntry(costEntry(5, 10));
+      db.mergeCostEntries([costEntry(9, 9)]);
+      expect(db.getCostEntries()[0].costUsd).toBe(5);
+      db.mergeCostEntries([costEntry(4, 11)]);
+      expect(db.getCostEntries()).toHaveLength(1);
+      expect(db.getCostEntries()[0].costUsd).toBe(4);
+    });
+
+    it('takes back all changes when the work fails', () => {
+      expect(() => db.atomically(() => {
+        db.upsertCostEntry(costEntry(1, 1));
+        throw new Error('no');
+      })).toThrow('no');
+      expect(db.getCostEntries()).toEqual([]);
+    });
+
+    it('refuses a damaged database when asked to verify it', async () => {
+      other.insertEvent(makeEvent());
+      const data = other.save();
+      await expect(EventHorizonDB.create(data, { verify: true }).then((d) => d.close())).resolves.toBeUndefined();
+      data.fill(7, 4096);
+      await expect(EventHorizonDB.create(data, { verify: true })).rejects.toThrow();
+    });
+  });
+
+  describe('search', () => {
+    const ids = (events: AgentEvent[]): string[] => events.map((e) => e.id);
+    const add = (id: string, timestamp: number, payload: Record<string, unknown>, workspace?: string): void => {
+      db.insertEvent(makeEvent({ id, timestamp, payload }), workspace);
+    };
+
+    it('looks through all events, not only the newest', () => {
+      add('old', 1, { command: 'needle' });
+      for (let i = 0; i < 200; i++) add(`new-${i}`, 10 + i, { command: 'hay' });
+      expect(ids(db.searchEvents('needle', 5))).toEqual(['old']);
+    });
+
+    it('wants all words in any order and case, and takes signs as they are', () => {
+      add('both', 1, { command: 'Run TESTS 100% of a_b' });
+      add('one', 2, { command: 'run 1000 of aXb' });
+      expect(ids(db.searchEvents('tests run'))).toEqual(['both']);
+      expect(ids(db.searchEvents('100%'))).toEqual(['both']);
+      expect(ids(db.searchEvents('a_b'))).toEqual(['both']);
+    });
+
+    it('finds the path of a Windows file', () => {
+      add('file', 1, { filePath: 'C:\\Work\\shop\\index.ts' });
+      expect(ids(db.searchEvents('C:\\Work\\shop'))).toEqual(['file']);
+    });
+
+    it('applies the folders before the limit, and knows the folders of the rest', () => {
+      add('a', 1, { x: 'needle' }, '/a');
+      add('none', 2, { x: 'needle' });
+      for (let i = 0; i < 10; i++) add(`b${i}`, 3 + i, { x: 'needle' }, '/b');
+      expect(ids(db.searchEvents('needle', { workspaces: ['/a'], limit: 1 }))).toEqual(['a']);
+      expect(ids(db.searchEvents('needle', { workspaces: [null], limit: 1 }))).toEqual(['none']);
+      expect(db.searchEvents('needle', { workspaces: [] })).toEqual([]);
+      expect(db.eventWorkspaces()).toEqual(['/a', '/b', null]);
+      expect(db.searchWorkspaces('needle', { workspaces: ['/b', null] }).sort()).toEqual(['/b', null].sort());
+      expect(db.searchWorkspaces('nothing')).toEqual([]);
     });
   });
 

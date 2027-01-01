@@ -18,10 +18,19 @@ export interface LockResult {
   reason?: string;
 }
 
+/** Expiry is absolute, so a lock restored in another process ends at the same moment. */
+type StoredLock = FileLock & { expiresAt: number };
+
+export interface LockManagerState {
+  enabled: boolean;
+  locks: Array<{ path: string } & StoredLock>;
+}
+
 export class LockManager {
-  private locks = new Map<string, FileLock>();
+  private locks = new Map<string, StoredLock>();
+  private listeners: Array<() => void> = [];
   private enabled = false;
-  private ownershipRule: ((normPath: string) => string | null) | null = null;
+  private ownershipRule: ((normPath: string, filePath: string) => string | null) | null = null;
   private readonly ttlMs: number;
   private waitResolvers = new Map<string, Array<() => void>>();
 
@@ -30,12 +39,14 @@ export class LockManager {
   }
 
   setEnabled(enabled: boolean): void {
+    const changed = enabled !== this.enabled || (!enabled && this.locks.size > 0);
     this.enabled = enabled;
     if (!enabled) this.locks.clear();
+    if (changed) this.emitChange();
   }
 
-  /** Set a rule mapping a normalized path to its sole permitted owner agentId (or null). */
-  setOwnershipRule(rule: ((normPath: string) => string | null) | null): void {
+  /** Set a rule mapping a path, given normalized and as the agent reported it, to its sole permitted owner agentId (or null). */
+  setOwnershipRule(rule: ((normPath: string, filePath: string) => string | null) | null): void {
     this.ownershipRule = rule;
   }
 
@@ -48,7 +59,7 @@ export class LockManager {
     if (!this.enabled) return { allowed: true };
     this.pruneExpired();
     const norm = this.normalize(filePath);
-    const ruleOwner = this.ownershipRule ? this.ownershipRule(norm) : null;
+    const ruleOwner = this.ownershipRule ? this.ownershipRule(norm, filePath) : null;
     if (ruleOwner && ruleOwner !== agentId) {
       return {
         allowed: false,
@@ -63,7 +74,11 @@ export class LockManager {
       return { allowed: false, owner: existing.agentName, ownerAgent: existing.agentId, reason: existing.reason };
     }
 
-    this.locks.set(norm, { agentId, agentName, reason, acquiredAt: Date.now() });
+    const acquiredAt = Date.now();
+    this.locks.set(norm, { agentId, agentName, reason, acquiredAt, expiresAt: acquiredAt + this.ttlMs });
+    const changed = !existing || existing.acquiredAt !== acquiredAt
+      || existing.agentName !== agentName || existing.reason !== reason;
+    if (changed) this.emitChange();
     return { allowed: true };
   }
 
@@ -87,6 +102,7 @@ export class LockManager {
     if (existing && existing.agentId === agentId) {
       this.locks.delete(norm);
       this.notifyWaiters(norm);
+      this.emitChange();
     }
   }
 
@@ -100,6 +116,7 @@ export class LockManager {
       }
     }
     for (const path of released) this.notifyWaiters(path);
+    if (released.length > 0) this.emitChange();
   }
 
   /** Wait until a file's lock is released, then acquire it. */
@@ -141,7 +158,34 @@ export class LockManager {
   /** Get all active locks (for UI display). */
   getActiveLocks(): Array<{ path: string } & FileLock> {
     this.pruneExpired();
-    return [...this.locks.entries()].map(([p, l]) => ({ path: p, ...l }));
+    return [...this.locks.entries()].map(([p, { agentId, agentName, reason, acquiredAt }]) => (
+      { path: p, agentId, agentName, reason, acquiredAt }
+    ));
+  }
+
+  /** Waiters are pending requests of this process and are not included. */
+  serialize(): LockManagerState {
+    return {
+      enabled: this.enabled,
+      locks: Array.from(this.locks, ([path, lock]) => ({ path, ...lock })),
+    };
+  }
+
+  /** Replace all state. Does not fire onChange. */
+  restore(data: Partial<LockManagerState> | null | undefined): void {
+    this.enabled = data?.enabled ?? false;
+    this.locks.clear();
+    for (const { path, ...lock } of data?.locks ?? []) {
+      this.locks.set(path, { ...lock, expiresAt: lock.expiresAt ?? lock.acquiredAt + this.ttlMs });
+    }
+  }
+
+  onChange(listener: () => void): void {
+    this.listeners.push(listener);
+  }
+
+  private emitChange(): void {
+    for (const fn of this.listeners) fn();
   }
 
   /** Public path normalization (same as used for lock keys). */
@@ -157,12 +201,13 @@ export class LockManager {
     const now = Date.now();
     const expired: string[] = [];
     for (const [path, lock] of this.locks) {
-      if (now - lock.acquiredAt > this.ttlMs) expired.push(path);
+      if (now > lock.expiresAt) expired.push(path);
     }
     for (const path of expired) {
       this.locks.delete(path);
       this.notifyWaiters(path);
     }
+    if (expired.length > 0) this.emitChange();
   }
 
   private notifyWaiters(normalizedPath: string): void {

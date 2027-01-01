@@ -5,7 +5,10 @@
  */
 
 import * as cp from 'child_process';
+import * as fs from 'fs';
 import * as path from 'path';
+import { launch, resolveCommand, safeSearchEnv } from './programs.js';
+import { sameRoot } from './projectRoot.js';
 
 export interface WorktreeInfo {
   agentId: string;
@@ -13,10 +16,14 @@ export interface WorktreeInfo {
   branch: string;
   path: string;
   createdAt: number;
+  planId?: string;
+  /** Its worker has ended; the next one for the task goes on in it. */
+  released?: boolean;
 }
 
 export class WorktreeManager {
   private worktrees = new Map<string, WorktreeInfo>();
+  private listeners: Array<() => void> = [];
 
   private key(agentId: string, taskId: string): string {
     return `${agentId}::${taskId}`;
@@ -25,9 +32,16 @@ export class WorktreeManager {
   /**
    * Create a git worktree for an agent+task pair.
    * Runs: git worktree add .eh-worktrees/<agentId>-<taskId> -b eh/<taskId>
-   * Returns the absolute path to the worktree.
+   * Returns the absolute path to the worktree. A released worktree of the same
+   * task is used again, because its branch cannot be checked out twice.
    */
-  async create(agentId: string, taskId: string, cwd: string): Promise<{ path: string; branch: string }> {
+  async create(agentId: string, taskId: string, cwd: string, planId?: string): Promise<{ path: string; branch: string; reused: boolean }> {
+    for (const [key, old] of this.worktrees) {
+      if (!old.released || old.taskId !== taskId || old.planId !== planId) continue;
+      if (!sameRoot(path.resolve(old.path, '..', '..'), cwd) || !fs.existsSync(old.path)) continue;
+      this.move(key, { ...old, agentId, released: false });
+      return { path: old.path, branch: old.branch, reused: true };
+    }
     const sanitizedAgent = agentId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 30);
     const sanitizedTask = taskId.replace(/[^a-zA-Z0-9_.-]/g, '_').slice(0, 40);
     const worktreeDir = `.eh-worktrees/${sanitizedAgent}-${sanitizedTask}`;
@@ -42,10 +56,32 @@ export class WorktreeManager {
       branch,
       path: absolutePath,
       createdAt: Date.now(),
+      ...(planId && { planId }),
     };
     this.worktrees.set(this.key(agentId, taskId), info);
+    this.emitChange();
 
-    return { path: absolutePath, branch };
+    return { path: absolutePath, branch, reused: false };
+  }
+
+  /** Gives a worktree to another agent. */
+  assign(agentId: string, taskId: string, newAgentId: string): void {
+    const key = this.key(agentId, taskId);
+    const info = this.worktrees.get(key);
+    if (info) this.move(key, { ...info, agentId: newAgentId });
+  }
+
+  /** The agent no longer works in its worktrees. They stay on disk with all changes. */
+  release(agentId: string): void {
+    for (const [key, info] of [...this.worktrees]) {
+      if (info.agentId === agentId && !info.released) this.move(key, { ...info, released: true });
+    }
+  }
+
+  private move(key: string, info: WorktreeInfo): void {
+    this.worktrees.delete(key);
+    this.worktrees.set(this.key(info.agentId, info.taskId), info);
+    this.emitChange();
   }
 
   /**
@@ -76,7 +112,7 @@ export class WorktreeManager {
       // Branch not found or not merged
     }
 
-    this.worktrees.delete(k);
+    if (this.worktrees.delete(k)) this.emitChange();
   }
 
   /** List all tracked worktrees. */
@@ -89,10 +125,32 @@ export class WorktreeManager {
     return this.worktrees.get(this.key(agentId, taskId));
   }
 
-  /** Execute a git command safely using execFile (no shell interpolation). */
+  serialize(): WorktreeInfo[] {
+    return Array.from(this.worktrees.values(), (w) => ({ ...w }));
+  }
+
+  /** Replace all state. Does not fire onChange and does not touch git. */
+  restore(data: WorktreeInfo[] | null | undefined): void {
+    this.worktrees.clear();
+    for (const w of data ?? []) this.worktrees.set(this.key(w.agentId, w.taskId), { ...w });
+  }
+
+  onChange(listener: () => void): void {
+    this.listeners.push(listener);
+  }
+
+  private emitChange(): void {
+    for (const fn of this.listeners) fn();
+  }
+
+  /** Runs git without a shell, and never a program of that name in `cwd`. */
   private execGit(args: string[], cwd: string): Promise<string> {
     return new Promise((resolve, reject) => {
-      cp.execFile('git', args, { cwd, timeout: 30_000 }, (err, stdout) => {
+      const git = resolveCommand('git', cwd);
+      if (!git) throw new Error('git is not available in PATH');
+      const { bin, args: all, verbatimArgs } = launch(git, args);
+      const env = { ...process.env, ...git.env, ...safeSearchEnv() };
+      cp.execFile(bin, all, { cwd, env, timeout: 30_000, windowsVerbatimArguments: verbatimArgs }, (err, stdout) => {
         if (err) reject(err);
         else resolve(stdout.trim());
       });

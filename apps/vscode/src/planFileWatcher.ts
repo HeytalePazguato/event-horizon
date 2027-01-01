@@ -55,12 +55,9 @@ export class PlanFileWatcher {
     };
     handle.onDidChange(schedule);
     handle.onDidCreate(schedule);
-    handle.onDidDelete(() => {
-      if (this.entries.get(planId) !== entry) return;
-      if (entry.timer) { clearTimeout(entry.timer); entry.timer = null; }
-      entry.generation++;
-      this.deps.onMissing(planId);
-    });
+    // Programs that save in one step replace the file, which can look like a
+    // deletion. Reading it a little later tells whether it is gone.
+    handle.onDidDelete(schedule);
   }
 
   unwatch(planId: string): void {

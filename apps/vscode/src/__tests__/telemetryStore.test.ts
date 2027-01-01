@@ -139,4 +139,36 @@ describe('TelemetryStore', () => {
     stores.push(reloaded);
     expect(reloaded.queryRollups()[0].costUsd).toBeCloseTo(1.25);
   });
+
+  it('adds the totals and log rows of another store, and keeps the newest logs', async () => {
+    const a = await TelemetryStore.create(undefined, { maxLogRows: 3 });
+    stores.push(a);
+    const b = await store();
+    a.enqueueMetrics([cost(1, T0)]);
+    a.enqueueLogs([log('a1', T0 + 1), log('a3', T0 + 3)]);
+    b.enqueueMetrics([cost(2, T0), cost(4, T0 + ROLLUP_BUCKET_MS)]);
+    b.enqueueLogs([log('b0', T0), log('b2', T0 + 2), log('b4', T0 + 4)]);
+
+    a.mergeFrom(b);
+
+    expect(a.queryRollups().map((r) => r.costUsd)).toEqual([3, 4]);
+    expect(b.queryRollups().map((r) => r.costUsd)).toEqual([2, 4]);
+    expect(a.isDirty()).toBe(true);
+    expect(a.countLogs()).toBe(3);
+    // A later cap removes the oldest row, which is a3 after a1, b0 and b2 are gone.
+    a.enqueueLogs([log('a5', T0 + 5), log('a6', T0 + 6)]);
+    a.flush();
+    expect(a.prune(0, T0 + 5)).toBe(2); // the rollup of T0 and b4
+  });
+
+  it('changes nothing when the step before the commit fails', async () => {
+    const a = await store();
+    const b = await store();
+    a.enqueueMetrics([cost(1, T0)]);
+    b.enqueueMetrics([cost(2, T0)]);
+    expect(() => a.mergeFrom(b, () => { throw new Error('no'); })).toThrow('no');
+    expect(a.queryRollups()[0].costUsd).toBe(1);
+    a.mergeFrom(b);
+    expect(a.queryRollups()[0].costUsd).toBe(3);
+  });
 });

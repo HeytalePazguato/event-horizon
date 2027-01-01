@@ -22,11 +22,12 @@ import type {
   GraphTag,
   RelationType,
 } from './index.js';
+import { findModule } from './graphPaths.js';
 import type { ProjectGraphStore } from './store.js';
 
 const MAX_VISITED = 10_000;
 const DEFAULT_NEIGHBOR_LIMIT = 50;
-const DEFAULT_BFS_DEPTH = 2;
+const DEFAULT_BFS_DEPTH = 1;
 const DEFAULT_PATH_MAX_DEPTH = 6;
 
 export type Direction = 'in' | 'out' | 'both';
@@ -46,11 +47,24 @@ export interface SearchOpts {
   type?: GraphNodeType;
   tag?: GraphTag;
   limit?: number;
+  /** Without placeholders, such as the functions of libraries. */
+  onlyKnown?: boolean;
 }
 
 export interface NeighborEntry {
   node: GraphNode;
   edge: GraphEdge;
+  /** Whether the edge comes `in` from the node or goes `out` to it. */
+  direction: 'in' | 'out';
+}
+
+/** A function at the other end of calls. */
+export interface CallEntry {
+  node: GraphNode;
+  /** Where the calls are. */
+  lines: number[];
+  /** The target was found by its name alone. */
+  isGuess: boolean;
 }
 
 export interface ExplainResult {
@@ -87,15 +101,11 @@ export class GraphQueryEngine {
   }
 
   callers(nodeId: string, depth: number = DEFAULT_BFS_DEPTH): GraphNode[] {
-    const store = this.storeResolver();
-    if (!store) return [];
-    return this.bfsCalls(store, nodeId, depth, 'in');
+    return this.callLevels(nodeId, depth, 'in').flat().map(({ node }) => node);
   }
 
   callees(nodeId: string, depth: number = DEFAULT_BFS_DEPTH): GraphNode[] {
-    const store = this.storeResolver();
-    if (!store) return [];
-    return this.bfsCalls(store, nodeId, depth, 'out');
+    return this.callLevels(nodeId, depth, 'out').flat().map(({ node }) => node);
   }
 
   neighbors(nodeId: string, opts: NeighborsOpts = {}): NeighborEntry[] {
@@ -118,7 +128,7 @@ export class GraphQueryEngine {
         const otherId = dir === 'in' ? edge.sourceId : edge.targetId;
         const node = fetchNode(otherId);
         if (!node) continue;
-        entries.push({ node, edge });
+        entries.push({ node, edge, direction: dir });
         if (entries.length >= limit) return true;
       }
       return false;
@@ -180,15 +190,7 @@ export class GraphQueryEngine {
   search(query: string, opts: SearchOpts = {}): GraphNode[] {
     const store = this.storeResolver();
     if (!store) return [];
-    const results = store.searchNodes(query, {
-      type: opts.type,
-      tag: opts.tag,
-      limit: opts.limit,
-    });
-    let filtered = results;
-    if (opts.type) filtered = filtered.filter((n) => n.type === opts.type);
-    if (opts.tag) filtered = filtered.filter((n) => n.tag === opts.tag);
-    return filtered;
+    return store.searchNodes(query, opts);
   }
 
   explain(nodeId: string): ExplainResult | null {
@@ -203,13 +205,13 @@ export class GraphQueryEngine {
     const inEntries: NeighborEntry[] = [];
     for (const edge of inEdges) {
       const other = store.getNodeById(edge.sourceId);
-      if (other) inEntries.push({ node: other, edge });
+      if (other) inEntries.push({ node: other, edge, direction: 'in' });
     }
 
     const outEntries: NeighborEntry[] = [];
     for (const edge of outEdges) {
       const other = store.getNodeById(edge.targetId);
-      if (other) outEntries.push({ node: other, edge });
+      if (other) outEntries.push({ node: other, edge, direction: 'out' });
     }
 
     const rationale: GraphNode[] = [];
@@ -228,7 +230,8 @@ export class GraphQueryEngine {
   recentActivity(filePath: string, sinceMs: number): RecentActivityResult {
     const store = this.storeResolver();
     if (!store) return { agents: [], activities: [] };
-    const moduleNodeId = `module:${filePath}`;
+    const moduleNodeId = findModule(store, filePath)?.id;
+    if (!moduleNodeId) return { agents: [], activities: [] };
     const touched = store.getEdges({
       targetId: moduleNodeId,
       relationType: 'touched',
@@ -265,48 +268,38 @@ export class GraphQueryEngine {
     };
   }
 
-  // ── Internals ────────────────────────────────────────────────────────────
-
-  private bfsCalls(
-    store: ProjectGraphStore,
-    startId: string,
-    depth: number,
-    direction: 'in' | 'out',
-  ): GraphNode[] {
-    if (depth <= 0) return [];
-
+  /** The functions that call a node (`in`) or that it calls (`out`), by their distance. */
+  callLevels(startId: string, depth: number, direction: 'in' | 'out'): CallEntry[][] {
+    const store = this.storeResolver();
+    if (!store) return [];
     const visited = new Set<string>([startId]);
-    const result: GraphNode[] = [];
+    const levels: CallEntry[][] = [];
     let frontier: string[] = [startId];
 
-    for (let level = 0; level < depth; level++) {
-      const next: string[] = [];
+    while (levels.length < depth && frontier.length > 0 && visited.size < MAX_VISITED) {
+      const found = new Map<string, CallEntry>();
       for (const id of frontier) {
-        if (visited.size >= MAX_VISITED) return result;
-
-        const edges =
-          direction === 'in'
-            ? store.getEdges({ targetId: id, relationType: 'calls' })
-            : store.getEdges({ sourceId: id, relationType: 'calls' });
-
-        for (const edge of edges) {
-          const neighborId = direction === 'in' ? edge.sourceId : edge.targetId;
-          if (visited.has(neighborId)) continue;
-          visited.add(neighborId);
-
-          const node = store.getNodeById(neighborId);
-          if (node) result.push(node);
-          next.push(neighborId);
-
-          if (visited.size >= MAX_VISITED) return result;
+        for (const edge of this.fetchEdges(store, id, direction, ['calls'])) {
+          const otherId = direction === 'in' ? edge.sourceId : edge.targetId;
+          const line = parseInt(edge.sourceLocation ?? '', 10);
+          const known = found.get(otherId);
+          if (known) {
+            if (line) known.lines.push(line);
+            known.isGuess &&= edge.tag === 'INFERRED';
+          } else if (!visited.has(otherId) && visited.size < MAX_VISITED) {
+            visited.add(otherId);
+            const node = store.getNodeById(otherId);
+            if (node) found.set(otherId, { node, lines: line ? [line] : [], isGuess: edge.tag === 'INFERRED' });
+          }
         }
       }
-      frontier = next;
-      if (frontier.length === 0) break;
+      if (found.size > 0) levels.push([...found.values()]);
+      frontier = [...found.keys()];
     }
-
-    return result;
+    return levels;
   }
+
+  // ── Internals ────────────────────────────────────────────────────────────
 
   private fetchEdges(
     store: ProjectGraphStore,
@@ -314,7 +307,7 @@ export class GraphQueryEngine {
     direction: 'in' | 'out',
     relationTypes?: RelationType[],
   ): GraphEdge[] {
-    const baseOpts = direction === 'in' ? { targetId: nodeId } : { sourceId: nodeId };
+    const baseOpts = { limit: Number.MAX_SAFE_INTEGER, ...(direction === 'in' ? { targetId: nodeId } : { sourceId: nodeId }) };
     if (relationTypes && relationTypes.length > 0) {
       const all: GraphEdge[] = [];
       for (const rt of relationTypes) {
