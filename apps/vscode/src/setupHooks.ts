@@ -7,6 +7,7 @@ import * as vscode from 'vscode';
 import * as fsp from 'fs/promises';
 import * as path from 'path';
 import * as os from 'os';
+import { accessHeaders, endAccess, writeMcpEntry, type AccessReason } from './agentAccess.js';
 import { getAuthToken } from './eventServer.js';
 import { EH_PORT, assertPortNotBusy, pointsAtEh } from './port.js';
 import {
@@ -286,33 +287,24 @@ export async function setupClaudeCodeHooks(): Promise<void> {
   await setupStatusLine({ port: EH_PORT, token: getAuthToken(), mode: statusLineMode });
 }
 
+const claudeJson = (): string => path.join(os.homedir(), '.claude.json');
+
 /**
  * Register Event Horizon as an MCP server in ~/.claude.json (global only).
  * Also cleans up any stale project-level .claude.json entries to prevent conflicts.
  */
-export async function registerMcpServer(): Promise<void> {
-  const claudeJsonPath = path.join(os.homedir(), '.claude.json');
-  // v2.0.0: MCP URL no longer carries ?token=. Claude Code discovers auth via
-  // RFC 9728 .well-known/oauth-protected-resource and obtains JWT access
-  // tokens through OAuth 2.1 client_credentials flow.
-  const mcpUrl = `http://127.0.0.1:${EH_PORT}/mcp`;
-
-  let config: Record<string, unknown> = {};
-  try {
-    const raw = await fsp.readFile(claudeJsonPath, 'utf8');
-    config = JSON.parse(raw);
-  } catch {
-    // File doesn't exist or is invalid — start fresh
-  }
-
-  const servers = (config.mcpServers ?? {}) as Record<string, unknown>;
-  servers['event-horizon'] = { type: 'http', url: mcpUrl };
-  config.mcpServers = servers;
-
-  await fsp.writeFile(claudeJsonPath, JSON.stringify(config, null, 2), 'utf8');
-
+export async function registerMcpServer(reason: AccessReason = 'refresh'): Promise<void> {
+  const headers = await accessHeaders('claude-code', reason);
+  await writeMcpEntry(claudeJson(), 'mcpServers', {
+    type: 'http', url: `http://127.0.0.1:${EH_PORT}/mcp`, ...(headers.Authorization && { headers }),
+  });
   // Clean up project-level .claude.json entries that may have stale tokens
   void cleanupProjectMcpEntries();
+}
+
+export async function unregisterMcpServer(): Promise<void> {
+  await endAccess('claude-code');
+  await writeMcpEntry(claudeJson(), 'mcpServers', null);
 }
 
 /** Remove event-horizon MCP entries from project-level .claude.json files to prevent stale token conflicts. */
@@ -344,7 +336,7 @@ export async function runSetupClaudeCodeHooks(): Promise<void> {
   try {
     await setupClaudeCodeHooks();
     // Also register MCP server for tool-based coordination
-    await registerMcpServer();
+    await registerMcpServer('connect');
     void vscode.window.showInformationMessage(
       'Event Horizon: Claude Code hooks + MCP tools installed! Start a Claude Code session to see your agent appear.',
     );

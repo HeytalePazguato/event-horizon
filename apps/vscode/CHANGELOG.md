@@ -7,7 +7,7 @@ All notable changes to the Event Horizon VS Code extension will be documented in
 ### After updating
 - **Reload every open editor window once.** All windows must run this version.
 - **Restart OpenCode and running Claude Code sessions once.** They still hold the old access token.
-- **Sign in once with each program that uses the MCP tools**: `/mcp` in Claude Code, `opencode mcp auth event-horizon` for OpenCode, the MCP settings in Cursor. Your editor then asks. Compare the code with the one in the browser and choose Allow. For a program that cannot sign in, create a key and add `Authorization: Bearer <key>` to its MCP headers.
+- **Agents that you connected need no sign-in.** Claude Code, OpenCode, Cursor and Copilot get a key by themselves. Any other program that uses the MCP tools signs in once: the browser shows a code, and you type it into the field at the top of your editor. For a program that cannot sign in, create a key and add `Authorization: Bearer <key>` to its MCP headers.
 - **Turn off `eventHorizon.verifyCommands.ask`** if your agents run unattended. Otherwise the first use of each verify command waits for your answer.
 - **Build project graphs again** with `/eh:optimize-context`, once per project. Older graphs still open, but their calls and imports are incomplete.
 
@@ -19,6 +19,8 @@ All notable changes to the Event Horizon VS Code extension will be documented in
 - **"Connected Programs" in the settings window** lists all programs and keys. Remove ends access at once.
 
 ### Changed
+- **Connecting an agent gives it the MCP tools without a sign-in.** The key is in the agent's user settings, which only you can read; do not share or commit that file. Disconnecting the agent removes the key and the MCP entry.
+- **Copilot no longer needs an entry in `.vscode/mcp.json`** from VS Code 1.101 on. Event Horizon removes the one it added to your open projects.
 - **Claude Code, OpenCode and Cursor workers need no MCP sign-in.** Each gets its own key, which ends with the worker.
 - **Your data is now in `~/.event-horizon`, for all editors together.** On the first start the data of each editor is added once. The old files stay untouched.
 - **Agents of other workspaces can read and message, not change.** Projects are in the same workspace when one window has both open. Workers and agents that a plan's orchestrator assigned may work in its plan. This prevents mistakes; it is not protection against a hostile program.
@@ -44,6 +46,8 @@ All notable changes to the Event Horizon VS Code extension will be documented in
 
 ### Fixed
 - **A second window no longer saves over plans or rewrites hook files on its own.** Only the window that hosts the session saves plans and data. Another window changes hook files only when you connect or remove an agent there.
+- **`claude --resume` no longer shows an extra agent.** Claude Code uses a temporary session until you pick one, and Event Horizon counted it.
+- **The tab names an agent after its project**, also while it works in a subfolder.
 - **Event search looks through all saved events**, not only the newest 50, and `eh_file_activity` respects `sinceMs`.
 - **The project graph links imports to files and method calls to the right class** in TypeScript, JavaScript, Python and PHP. C# method calls are linked too. A rescan of a file no longer loses the calls from other files.
 - **Recent activity in the project graph was empty on Windows.**
@@ -58,7 +62,7 @@ All notable changes to the Event Horizon VS Code extension will be documented in
 - **Prompts reach agents unchanged.** Quotes, percent signs, line breaks and leading dashes in a prompt no longer cut it off, run a command or count as an option.
 - **A session that only looks like a worker no longer gets the worker's rights.** It has to name the worker's task.
 - **A plan file that was missing and came back unchanged** no longer stays marked as missing.
-- **Setup no longer replaces a `~/.claude/settings.json` or Cursor `mcp.json` that it cannot read.** It shows an error instead.
+- **Setup no longer replaces a settings file of Claude Code, OpenCode, Cursor or VS Code that it cannot read.** It shows an error instead.
 
 ### Security
 - **Open security findings are fixed.** Dependabot updates are taken too. Overrides pin `minimatch` to 11.0.33 or later, `ws` to 8.23.4 or later, and `cross-spawn` to 7.1.2 or later. `pnpm audit` reports no known vulnerabilities.
@@ -66,7 +70,7 @@ All notable changes to the Event Horizon VS Code extension will be documented in
 - **The access token is renewed once with this update**, because other users of the same computer may have read the old one.
 - **Event Horizon asks before a verify command of a plan runs for the first time in a project**: run once, always allow this exact command, or refuse. A changed command asks again. You can take permissions back in the settings window. Workspace settings cannot turn the question off.
 - **Verify commands no longer receive tokens, keys and passwords** from environment variables with usual names.
-- **A program that signs in to the MCP tools needs your permission.** Before, every program was approved without asking. Workers that Event Horizon starts are not asked about.
+- **A program that signs in to the MCP tools needs your permission.** You type the code from the browser into your editor, so repeated requests cannot make you allow one by mistake. Before, every program was approved without asking.
 - **MCP registration no longer returns the access token**, and refresh tokens no longer work as access tokens. Scripts that know the token can still use `client_credentials`.
 - **Web pages cannot use the local server.** Requests with a foreign `Host` or `Origin` get `403` on every route. Access through a forwarded port with another number is refused too.
 - **Sign-in codes go only to known addresses**: a loopback address, Cursor's own handler, and the redirect pages of vscode.dev and insiders.vscode.dev. PKCE `plain` is no longer accepted.

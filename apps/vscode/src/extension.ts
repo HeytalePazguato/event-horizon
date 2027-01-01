@@ -18,6 +18,9 @@ import { HostMemory } from './hostMemory';
 import type { McpServerDeps } from './mcpServer';
 import { vscodeWatchFactory } from './planFileWatcher';
 import { setupCopilotOutputChannel } from './copilotChannel';
+import { setAgentKeySource } from './agentAccess';
+import { provideCopilotMcp } from './copilotMcp';
+import { isCopilotHooksInstalled } from './setupCopilotHooks';
 import { runSetupClaudeCodeHooks } from './setupHooks';
 import { readTelemetryBackup } from './setupTelemetryEnv';
 import { getInstalledSkills, createSkillWatcher } from './skillScanner';
@@ -31,7 +34,7 @@ import { FileReadCache } from './fileReadCache';
 import { CostTracker } from './costTracker';
 import { NO_VERIFY_APPROVALS, VerifyApprovals } from './verifyApprovals';
 import { askAboutVerifyCommand, mustAskBeforeVerify } from './verifyQuestion';
-import { CREATE_KEY, McpClients, NO_MCP_CLIENTS } from './mcpClients';
+import { AGENT_KEY, CREATE_KEY, END_AGENT, McpClients, NO_MCP_CLIENTS } from './mcpClients';
 import { askAboutClient, createClientKey, tellLateAnswer } from './mcpClientQuestion';
 import { mayCache as mayCacheFile } from './secretScanner';
 import { createProjectIgnore } from './projectIgnore';
@@ -448,6 +451,12 @@ function connectMcpClients(context: vscode.ExtensionContext, shared: SharedSessi
     tellLate: tellLateAnswer,
   });
   setMcpAccess(clients);
+  setAgentKeySource({
+    get: async (agent, reason) => await shared.request(AGENT_KEY, { agent, reason }) as string | null,
+    end: async (agent) => { await shared.request(END_AGENT, agent); },
+  });
+  const copilot = provideCopilotMcp(isCopilotHooksInstalled);
+  if (copilot) context.subscriptions.push(copilot);
   const noteFocus = (): void => { if (vscode.window.state.focused) clients.noteFocus(); };
   shared.coordinator.onRoleChange((role) => {
     if (role !== 'host') clients.reset();
@@ -604,6 +613,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('eventHorizon.purgeTelemetry', () => purgeTelemetry(shared)),
     vscode.commands.registerCommand('eventHorizon.purgeStaleAgents', () => purgeStaleAgents(shared)),
     { dispose: () => spawnRegistry.dispose() },
+    { dispose: () => setAgentKeySource(null) },
   );
 
   showWelcome(context);

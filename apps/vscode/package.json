@@ -58,6 +58,12 @@
     "onStartupFinished"
   ],
   "contributes": {
+    "mcpServerDefinitionProviders": [
+      {
+        "id": "eventHorizon.mcp",
+        "label": "Event Horizon"
+      }
+    ],
     "commands": [
       {
         "command": "eventHorizon.open",

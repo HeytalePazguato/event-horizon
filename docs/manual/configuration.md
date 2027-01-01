@@ -14,11 +14,11 @@ Every Event Horizon setting, grouped by area. Settings live under the **Event Ho
 
 Open the settings window of Event Horizon (the gear in the tab) and scroll to **Connected Programs**. This is not a VS Code setting: the list belongs to the [shared session](windows-and-projects.md) and is the same in all windows.
 
-- **The list** shows every program that may use the [MCP tools](mcp-tools.md), with its name, whether it signed in or uses a key, since when, and when it was last used. **Remove** ends its access at once. Programs that you refused are in the list too; remove one to be asked about it again.
+- **The list** shows every program that may use the [MCP tools](mcp-tools.md), with its name, whether it is an agent that you connected, signed in or uses a key, since when, and when it was last used. **Remove** ends its access at once. Programs that you refused are in the list too; remove one to be asked about it again. Agents that you connect in Event Horizon get their access without a sign-in. If you remove it, it stays removed until you connect the agent again.
 - **Ask About New Programs** is on by default. Off means that every new program is refused without a question. Programs in the list keep their access.
 - **Create Key** is for a program that cannot sign in through the browser. Enter its name, copy the key and put `Authorization: Bearer <key>` into the headers of its MCP settings, with the address `http://127.0.0.1:28765/mcp`. You see the key only once. The command **Event Horizon: Create Key for an MCP Program** does the same. Make one key for each program.
 
-When a program signs in, allow it only if you have just started the sign-in and the browser shows the same code as the question.
+When another program signs in, the browser shows a code. Type it into the field at the top of your editor window, and only if you have just started the sign-in. The code does not belong in the terminal. After three wrong codes the program is not connected.
 
 ---
 

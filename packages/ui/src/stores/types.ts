@@ -62,7 +62,7 @@ export interface VerifyApproval {
 /** A program that may use the MCP tools, or that the user has refused. */
 export interface McpClient {
   id: string;
-  kind: 'login' | 'key' | 'refused';
+  kind: 'agent' | 'login' | 'key' | 'refused';
   name: string;
   since: number;
   lastUsed: number | null;

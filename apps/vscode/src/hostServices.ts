@@ -53,6 +53,7 @@ import type { SharedManagers } from './session/slices';
 import { DATABASE_FILE, readIfPresent, removeQuietly, TELEMETRY_FILE, UNSAVED_FILE, writeGuardedSync } from './session/stateStore';
 import type { SharedMessage, WebviewBus } from './session/webviewBus';
 import { WindowRegistry } from './session/windowRegistry';
+import type { AccessReason } from './agentAccess';
 import { setupClaudeCodeHooks, isClaudeCodeHooksInstalled, registerMcpServer, ensureLockScripts } from './setupHooks';
 import { setupCopilotHooks, isCopilotHooksInstalled, registerCopilotMcpServer } from './setupCopilotHooks';
 import { setupCursorHooks, isCursorHooksInstalled, registerCursorMcpServer } from './setupCursorHooks';
@@ -78,7 +79,7 @@ export interface HostServer {
 }
 
 export interface HookSetup {
-  agents: Array<{ type: DetectedAgentType; isInstalled(): Promise<boolean>; install(): Promise<void> }>;
+  agents: Array<{ type: DetectedAgentType; isInstalled(): Promise<boolean>; install(reason: AccessReason): Promise<void> }>;
   writeLockScripts(): Promise<void>;
   writeSkills(): Promise<void>;
   /** Agents on this computer that have no Event Horizon hooks yet. */
@@ -132,6 +133,8 @@ export interface HostServices extends Required<Pick<EventServerCallbacks, 'onOtl
   onPlanLoaded(planId: string, sourceFile: string): void;
   onPlanClosed(planId: string): void;
   /** Ends agents that no longer respond, all or those of `among`, and returns their IDs. */
+  /** The open folder that contains `cwd`, else `cwd` itself. */
+  projectRootFor(cwd: string | undefined): string | undefined;
   purgeStaleAgents(among?: string[]): string[];
   /** The updates that are otherwise sent at intervals, for a tab that opens. Tabs that are open get what has changed. */
   periodicUpdates(): SharedMessage[];
@@ -198,10 +201,10 @@ async function nudgeRunningAgents(): Promise<void> {
 export function userHookSetup(): HookSetup {
   return {
     agents: [
-      { type: 'claude-code', isInstalled: isClaudeCodeHooksInstalled, install: async () => { await setupClaudeCodeHooks(); await registerMcpServer(); } },
-      { type: 'opencode', isInstalled: isOpenCodeHooksInstalled, install: async () => { await setupOpenCodeHooks(); await registerOpenCodeMcpServer(); } },
-      { type: 'copilot', isInstalled: isCopilotHooksInstalled, install: async () => { await setupCopilotHooks(); await registerCopilotMcpServer(); } },
-      { type: 'cursor', isInstalled: isCursorHooksInstalled, install: async () => { await setupCursorHooks(); await registerCursorMcpServer(); } },
+      { type: 'claude-code', isInstalled: isClaudeCodeHooksInstalled, install: async (reason) => { await setupClaudeCodeHooks(); await registerMcpServer(reason); } },
+      { type: 'opencode', isInstalled: isOpenCodeHooksInstalled, install: async (reason) => { await setupOpenCodeHooks(); await registerOpenCodeMcpServer(reason); } },
+      { type: 'copilot', isInstalled: isCopilotHooksInstalled, install: async (reason) => { await setupCopilotHooks(); await registerCopilotMcpServer(reason); } },
+      { type: 'cursor', isInstalled: isCursorHooksInstalled, install: async (reason) => { await setupCursorHooks(); await registerCursorMcpServer(reason); } },
     ],
     writeLockScripts: ensureLockScripts,
     writeSkills: ensureBundledSkills,
@@ -838,6 +841,10 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
       applyLifecycleClassification(lifecycle, event);
     }
 
+    // `claude --resume` loads its instructions under a session ID that it drops
+    // when the user picks a session. Real sessions report more than messages.
+    if (event.agentType === 'claude-code' && event.type === 'message.receive' && !agents.getAgent(event.agentId)) return;
+
     tokens.onEvent(event);
     storeEvent(event, true);
 
@@ -859,7 +866,7 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
     metrics.process(event);
     applyCost(event);
     agents.apply(event);
-    bus.sendEvent(event);
+    bus.sendEvent(forTabs(event));
     server.broadcast(event);
 
     notifyOrchestratorsOfFailure(event, plans.getAllPlans(), messages, { recent: failureNotices });
@@ -895,7 +902,7 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
     metrics.process(event);
     applyCost(event);
     agents.apply(event);
-    bus.sendEvent(event);
+    bus.sendEvent(forTabs(event));
 
     if (event.type === 'agent.idle') {
       locks.releaseAll(event.agentId);
@@ -984,6 +991,13 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
    * Addresses contain the name of the project, so all agents of a repository must
    * get the same one wherever they work in it. The deepest folder wins.
    */
+  /** The tabs name an agent after its folder. That is its project, also while it works in a subfolder. */
+  function forTabs(event: AgentEvent): AgentEvent {
+    const cwd = event.payload?.cwd as string | undefined;
+    const project = projectRootFor(cwd);
+    return project === cwd ? event : { ...event, payload: { ...event.payload, cwd: project } };
+  }
+
   function projectRootFor(cwd: string | undefined): string | undefined {
     if (!cwd) return cwd;
     let best: string | undefined;
@@ -1373,7 +1387,9 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
     const installed = await Promise.all(hooks.agents.map((agent) => agent.isInstalled()));
     for (const [i, agent] of hooks.agents.entries()) {
       if (run.stopping) return;
-      if (installed[i]) await agent.install();
+      if (!installed[i]) continue;
+      // A settings file with an error must not keep the other agents from their update.
+      await agent.install('refresh').catch((err: unknown) => console.warn(`[Event Horizon] Could not update the setup of ${agent.type}:`, err));
     }
     if (run.stopping) return;
     // The search blocks the editor while it runs programs, and one offer per window is enough.
@@ -1402,7 +1418,7 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
       if (!picks || picks.length === 0) return;
       for (const { agent } of picks) {
         try {
-          await hooks.agents.find((a) => a.type === agent.type)?.install();
+          await hooks.agents.find((a) => a.type === agent.type)?.install('connect');
         } catch (err) {
           void vscode.window.showWarningMessage(`Event Horizon: failed to configure ${agent.name} — ${String(err)}`);
         }
@@ -1765,6 +1781,7 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
     onStatusLine,
     onPlanLoaded,
     onPlanClosed,
+    projectRootFor,
     purgeStaleAgents: (among) => (current ? lifecycle.purgeStale({ includeStale: true, among }) : []),
     periodicUpdates,
     graphs,

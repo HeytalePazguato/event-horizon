@@ -8,6 +8,7 @@ import * as vscode from 'vscode';
 import * as fsp from 'fs/promises';
 import * as path from 'path';
 import * as os from 'os';
+import { accessHeaders, endAccess, writeMcpEntry, type AccessReason } from './agentAccess.js';
 import { getAuthToken } from './eventServer.js';
 import { WORKER_HEADER } from './mcpOAuth.js';
 import { EH_PORT, assertPortNotBusy, pointsAtEh } from './port.js';
@@ -172,39 +173,24 @@ export async function setupCursorHooks(): Promise<void> {
   await fsp.writeFile(HOOKS_FILE, JSON.stringify(config, null, 2), 'utf8');
 }
 
+const mcpJson = (): string => path.join(os.homedir(), '.cursor', 'mcp.json');
+
 /**
- * Register Event Horizon as an MCP server in ~/.cursor/mcp.json.
- * Reads existing config, merges our entry without overwriting other servers.
- *
- * The header lets workers in without a sign-in: the variable exists only in
- * their environment. Cursor's editor sends its name instead of a value, which
- * the server ignores, and signs in.
+ * Register Event Horizon as an MCP server in ~/.cursor/mcp.json, without
+ * changing other servers. The editor and the workers share this entry. The
+ * worker header names a variable that exists only in the environment of a
+ * worker; the editor sends its name instead, which the server ignores.
  */
-export async function registerCursorMcpServer(): Promise<void> {
-  const mcpJsonPath = path.join(os.homedir(), '.cursor', 'mcp.json');
-  // v2.0.0: MCP URL no longer carries ?token=. Cursor's MCP client discovers
-  // auth via RFC 9728 .well-known/oauth-protected-resource and obtains JWT
-  // access tokens through OAuth 2.1 client_credentials flow.
-  const mcpUrl = `http://127.0.0.1:${EH_PORT}/mcp`;
+export async function registerCursorMcpServer(reason: AccessReason = 'refresh'): Promise<void> {
+  await writeMcpEntry(mcpJson(), 'mcpServers', {
+    url: `http://127.0.0.1:${EH_PORT}/mcp`,
+    headers: { ...await accessHeaders('cursor', reason), [WORKER_HEADER]: '${env:EH_WORKER_KEY}' },
+  });
+}
 
-  let config: Record<string, unknown> = {};
-  try {
-    const raw = await fsp.readFile(mcpJsonPath, 'utf8');
-    config = JSON.parse(raw);
-  } catch (err) {
-    // A file with an error still has the user's other servers in it.
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-  }
-
-  const servers = (config.mcpServers ?? {}) as Record<string, unknown>;
-  const entry = { url: mcpUrl, headers: { [WORKER_HEADER]: '${env:EH_WORKER_KEY}' } };
-  if (JSON.stringify(servers['event-horizon']) === JSON.stringify(entry)) return;
-  servers['event-horizon'] = entry;
-  config.mcpServers = servers;
-
-  const dir = path.dirname(mcpJsonPath);
-  await fsp.mkdir(dir, { recursive: true });
-  await fsp.writeFile(mcpJsonPath, JSON.stringify(config, null, 2), 'utf8');
+export async function unregisterCursorMcpServer(): Promise<void> {
+  await endAccess('cursor');
+  await writeMcpEntry(mcpJson(), 'mcpServers', null);
 }
 
 // ── Cursor Agent Definitions ────────────────────────────────────────────────
@@ -245,7 +231,7 @@ export async function syncCursorAgents(): Promise<void> {
 export async function runSetupCursorHooks(): Promise<void> {
   try {
     await setupCursorHooks();
-    await registerCursorMcpServer();
+    await registerCursorMcpServer('connect');
     await syncCursorAgents();
     void vscode.window.showInformationMessage(
       'Event Horizon: Cursor hooks + MCP tools installed! Start a Cursor agent session to see your agent appear.',

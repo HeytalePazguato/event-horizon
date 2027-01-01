@@ -5,6 +5,8 @@ interface Page {
   status: number;
   title: string;
   text: string[];
+  /** Numbered, above the text. */
+  steps?: string[];
 }
 
 const LIST = 'In the editor, open Event Horizon, then its settings, and look at "Connected Programs".';
@@ -12,11 +14,15 @@ const LIST = 'In the editor, open Event Horizon, then its settings, and look at 
 const PAGES: Record<Exclude<SignInOutcome, 'allowed' | 'denied'>, Page> = {
   waiting: {
     status: 200,
-    title: 'Answer the question in your editor',
+    title: 'Type this code in your editor',
+    steps: [
+      'Go back to your editor (VS Code, Cursor or similar). A field for the code is open at the top of the window that you used last.',
+      'Type the code below into that field and press Enter.',
+      'This page then finishes by itself.',
+    ],
     text: [
-      'Event Horizon asks in your editor whether this program may connect. Allow it only if the question shows the code above.',
-      'No question? Click the bell in the lower right corner of the editor window that you used last. If an older question is open there, answer it first.',
-      'This page continues by itself.',
+      'The code does not belong in the terminal, even if the program shows an input line there.',
+      'No field in any editor window? Then it was closed. Start the sign-in again in the program.',
     ],
   },
   late: {
@@ -47,7 +53,7 @@ const PAGES: Record<Exclude<SignInOutcome, 'allowed' | 'denied'>, Page> = {
 const escape = (text: string): string => text.replace(/[&<>"']/g, (char) => `&#${char.charCodeAt(0)};`);
 
 export function signInPage({ outcome, name, code }: SignInResult & { outcome: keyof typeof PAGES }): { status: number; html: string; headers: Record<string, string> } {
-  const { status, title, text } = PAGES[outcome];
+  const { status, title, text, steps } = PAGES[outcome];
   const waiting = outcome === 'waiting';
   const html = `<!DOCTYPE html>
 <html lang="en">
@@ -63,7 +69,7 @@ body { font: 16px/1.5 system-ui, sans-serif; max-width: 34em; margin: 12vh auto;
 <body>
 <h1>${title}</h1>
 <p>Program: ${escape(name || 'without a name')}</p>
-${waiting ? `<p class="code">${code}</p>\n` : ''}${text.map((line) => `<p>${escape(line)}</p>`).join('\n')}
+${steps ? `<ol>${steps.map((step) => `<li>${escape(step)}</li>`).join('')}</ol>\n` : ''}${waiting ? `<p class="code">${code}</p>\n` : ''}${text.map((line) => `<p>${escape(line)}</p>`).join('\n')}
 </body>
 </html>`;
   return {

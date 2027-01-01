@@ -187,7 +187,7 @@ export const VerifyApprovalList: FC<{
   );
 };
 
-const CLIENT_KINDS: Record<McpClient['kind'], string> = { login: 'signed in', key: 'key', refused: 'refused' };
+const CLIENT_KINDS: Record<McpClient['kind'], string> = { agent: 'connected agent', login: 'signed in', key: 'key', refused: 'refused' };
 
 const timeText = (time: number): string => new Date(time).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 
@@ -236,7 +236,9 @@ export const McpClientList: FC<McpClientListProps> = ({ clients, ask, onRemove, 
     </div>
     <div style={{ ...rowStyle, display: 'block' }}>
       <div style={{ maxHeight: 160, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 4 }}>
-        {clients.length === 0 && <div style={{ color: '#6a8a7a', fontSize: 9 }}>No program is connected.</div>}
+        {clients.length === 0 && <div style={{ color: '#6a8a7a', fontSize: 9, lineHeight: 1.5 }}>
+          No program is connected. Agents that you connect in Event Horizon appear here by themselves. For any other program, start its sign-in; the browser then shows what to do.
+        </div>}
         {clients.map(({ id, kind, name, since, lastUsed }) => (
           <div key={id} style={{ display: 'flex', alignItems: 'flex-start', gap: 6 }}>
             <div style={{ flex: 1, minWidth: 0 }}>
