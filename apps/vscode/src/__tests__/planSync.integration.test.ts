@@ -99,7 +99,7 @@ describe('plan file sync: end to end + token cost', () => {
   }
 
   beforeEach(async () => {
-    tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'eh-sync-int-')));
+    tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'eh-sync-int-')));
     fs.mkdirSync(path.join(tmp, 'docs'));
     planPath = path.join(tmp, 'docs', 'plan.md');
     fs.writeFileSync(planPath, generatePlan());
@@ -326,7 +326,7 @@ describe('plan file sync: end to end + token cost', () => {
   });
 
   it('syncs the plan of a project that is not open, apart from the plan of the open one', async () => {
-    const other = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'eh-sync-other-')));
+    const other = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'eh-sync-other-')));
     try {
       const otherPlan = path.join(other, 'docs', 'plan.md');
       fs.mkdirSync(path.join(other, 'docs'));

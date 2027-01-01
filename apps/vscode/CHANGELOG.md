@@ -4,6 +4,9 @@ All notable changes to the Event Horizon VS Code extension will be documented in
 
 ## [Unreleased]
 
+### Added
+- **Agent reports are no longer lost when Event Horizon is not reachable.** Hooks of Claude Code, Cursor, Copilot and OpenCode store them in `~/.event-horizon/outbox`, for at most 7 days and 50 MB. Event Horizon reads them when it is back.
+
 ### Changed
 - **Tools without `plan_id` use the agent's own plan.** That is the plan where it holds a task, then one it orchestrates, then the latest of its project. If there is none, the tool returns an error that lists the available plans. Before, it used the most recently loaded plan, even one of another project.
 - **`eh_verify_task` runs in the plan's project folder**, not in the first folder of the window.
@@ -18,9 +21,13 @@ All notable changes to the Event Horizon VS Code extension will be documented in
 - **Plans loaded from `content` replaced each other.** Each one now gets its own ID, based on its title.
 - **Plan notes added in the Knowledge tab were not saved to the plan.** They are now saved to the plan the tab shows.
 - **An agent could become orchestrator of another project's plan** when that was the only active plan.
+- **Plan edits through a linked folder were not recognised.** An agent that is not the orchestrator could change a plan file that way.
+- **Up to a minute of events and costs was lost when the editor closed.** They are now saved at shutdown.
+- **Claude Code status updates could get lost on a busy computer** (macOS, Linux).
 
 ### Security
 - **Open security findings are fixed.** Dependabot updates are taken too. Overrides pin `minimatch` to 11.0.33 or later, `ws` to 8.23.4 or later, and `cross-spawn` to 7.1.2 or later. `pnpm audit` reports no known vulnerabilities.
+- **The access token is no longer visible in the process list.** Hook scripts and the status line read it from a file that only you can read.
 
 ### Dependencies
 - TypeScript 6.0 (`^6.0.3`) in every package, and vite 8.4 (`^8.4.6`).

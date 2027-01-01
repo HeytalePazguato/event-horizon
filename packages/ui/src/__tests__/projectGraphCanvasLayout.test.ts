@@ -3,10 +3,9 @@
  *
  * Covers two behaviours that broke in v3.0.0 and got rebuilt in Phase 11:
  *
- *  1. **Barnes-Hut layout completes within a budget at scale.** The old
+ *  1. **The Barnes-Hut layout scales.** The old
  *     hand-rolled O(n²) loop blew past 30 s on 3,000 nodes. d3-force's
- *     quadtree gets us to O(n log n); 3,000 nodes should land in well
- *     under 2 s on any developer machine.
+ *     quadtree gets us to O(n log n), so the time per node hardly grows.
  *
  *  2. **Final positions don't overlap.** d3-force's `forceCollide` owns
  *     positions now (replacing the AABB resolver that fought the springs).
@@ -77,35 +76,26 @@ describe('convexHull', () => {
 });
 
 describe('layoutNodes (Barnes-Hut)', () => {
-  it('lays out 200 chain-connected nodes in well under 2 seconds', () => {
-    const N = 200;
-    const nodes = makeNodes(N);
-    const edges = makeChainEdges(N);
-
-    const t0 = performance.now();
-    const positions = layoutNodes(nodes, edges, 1200, 800);
-    const elapsed = performance.now() - t0;
-
-    expect(positions.size).toBe(N);
-    expect(elapsed).toBeLessThan(2000);
-  });
-
-  it('lays out 1000 nodes within a generous CI budget', { timeout: 15000 }, () => {
-    // Slower CI runners (single-vCPU GitHub-hosted Linux, Windows, etc.)
-    // miss the local 2 s window. 8 s budget gives headroom while still
-    // catching a real regression. Per-test timeout is set explicitly to
-    // 15 s — vitest's default 5 s would kill the test before our budget
-    // assertion can run, hiding any "passed but slow" regression.
-    const N = 1000;
-    const nodes = makeNodes(N);
-    const edges = makeChainEdges(N);
-
-    const t0 = performance.now();
-    const positions = layoutNodes(nodes, edges, 1600, 1200);
-    const elapsed = performance.now() - t0;
-
-    expect(positions.size).toBe(N);
-    expect(elapsed).toBeLessThan(8000);
+  it('takes little longer per node for a larger graph', { timeout: 60_000 }, () => {
+    const layoutTime = (n: number): number => {
+      const nodes = makeNodes(n);
+      const edges = makeChainEdges(n);
+      const start = performance.now();
+      const positions = layoutNodes(nodes, edges, 1600, 1200);
+      const elapsed = performance.now() - start;
+      expect(positions.size).toBe(n);
+      return elapsed;
+    };
+    // Compared with each other, because a fixed limit fails on a busy CI runner.
+    // The sizes take turns, and the best round counts.
+    let small = Infinity;
+    let large = Infinity;
+    for (let round = 0; round < 3; round++) {
+      small = Math.min(small, layoutTime(200));
+      large = Math.min(large, layoutTime(1000));
+    }
+    // Five times the nodes: about 7 times the work with a quadtree, 25 times when every pair is compared.
+    expect(large).toBeLessThan(small * 15);
   });
 
   it('does not produce coincident node positions', () => {
