@@ -145,12 +145,30 @@ async function createWindow(windowId: string, { editor = windowId, state = {}, o
     legacySource: () => collectLegacySource((key) => state[key], storageDir),
     applySettings: () => {},
     blockedRetryMs: 100,
+    workerReturnMs: 500,
+  });
+  /** IDs of the workers that were started in this window, without any real program. */
+  const startedWorkers: string[] = [];
+  server.spawnRegistry.register({
+    type: 'claude-code',
+    isAvailable: async () => true,
+    stop: async () => {},
+    spawn: async (opts) => {
+      const agentId = `worker-${windowId}-${startedWorkers.length + 1}`;
+      startedWorkers.push(agentId);
+      server.spawnRegistry.trackAgent(agentId, {
+        type: 'claude-code', terminalName: agentId, terminal: vscode.window.createTerminal({ name: agentId }),
+        role: 'worker', taskId: opts.taskId ?? '', spawnedAt: Date.now(),
+        cwd: opts.cwd, planId: opts.planId, spawnedBy: opts.spawnedBy, request: opts.request,
+      });
+      return { agentId, type: 'claude-code', status: 'spawned', message: 'ok' };
+    },
   });
   server.setMcpOnEvent(session.services.onAgentEvent);
   serveTabs(bus, managers, session.services);
 
   const window = {
-    session, managers, server, bus, shown, update, storageDir, folder,
+    session, managers, server, bus, shown, update, storageDir, folder, startedWorkers,
     get role() { return session.coordinator.role; },
     async reaches(role: string) {
       await until(() => window.role === role, `${windowId} becomes ${role} (is ${window.role}, ${session.coordinator.blockedDetail})`);
@@ -487,6 +505,90 @@ describe('a session of several windows', () => {
     await until(() => host.session.registry.allFolders().includes('/other'), 'the new folder');
     await replica.session.stop();
     await until(() => host.session.registry.all().length === 1, 'the window has left');
+  });
+});
+
+// ── Workers ─────────────────────────────────────────────────────────────────
+
+describe('workers', () => {
+  async function callTool(window: Window, name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const { body } = await post('/oauth/token', { grant_type: 'client_credentials', client_id: 'x', client_secret: tokenOf(window) }, '');
+    const answer = await post('/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }, body.access_token);
+    const { result } = answer.body as unknown as { result: { content: Array<{ text: string }> } };
+    return JSON.parse(result.content[0].text) as Record<string, unknown>;
+  }
+
+  const loadPlan = (host: Window): string => host.managers.plans.loadPlan(PLAN, 'inline', 'orchestrator', host.folder).id;
+  const spawnArgs = (planId: string, cwd: string, taskId = '1.1') =>
+    ({ agent_id: 'orchestrator', agent_type: 'claude-code', prompt: 'go', plan_id: planId, task_id: taskId, cwd });
+  const listed = (window: Window): string[] => [...window.managers.workers.getSpawnedAgents().keys()];
+  const taskOf = (window: Window, planId: string, id = '1.1') => window.managers.plans.getPlan(planId)!.tasks.find((t) => t.id === id)!;
+
+  it('starts in the window of its project and is stopped from the host', async () => {
+    const host = await startHost();
+    const replica = await startReplica();
+    const planId = loadPlan(host);
+    expect(await callTool(host, 'eh_spawn_agent', spawnArgs(planId, replica.folder))).toMatchObject({ status: 'spawned', agentId: 'worker-b-1' });
+    expect([host.startedWorkers, replica.startedWorkers]).toEqual([[], ['worker-b-1']]);
+    for (const window of [host, replica]) expect(window.managers.workers.getSpawnedAgent('worker-b-1')).toMatchObject({ windowId: 'b' });
+    await callTool(host, 'eh_spawn_agent', spawnArgs(planId, host.folder, '1.2'));
+    expect(listed(host)).toEqual(['worker-b-1', 'worker-a-1']);
+
+    expect(await callTool(host, 'eh_stop_agent', { agent_id: 'orchestrator', target_agent_id: 'worker-b-1' })).toMatchObject({ stopped: true });
+    expect(replica.managers.workers.getTerminal('worker-b-1')).toBeUndefined();
+    await callTool(host, 'eh_spawn_agent', spawnArgs(planId, replica.folder));
+    expect(await callTool(host, 'eh_stop_all_workers', { agent_id: 'orchestrator' })).toMatchObject({ stopped: 2, stubborn: [] });
+    expect([listed(host), listed(replica)]).toEqual([[], []]);
+  });
+
+  it.each(['close', 'crash'] as const)('keeps its task when the host changes by a %s, and those of the closed window are released', async (end) => {
+    const host = await startHost();
+    const replicas = [await startReplica('b'), await startReplica('c')];
+    const planId = loadPlan(host);
+    await callTool(host, 'eh_spawn_agent', spawnArgs(planId, replicas[0].folder));
+    await callTool(host, 'eh_spawn_agent', spawnArgs(planId, host.folder, '1.2'));
+    await callTool(host, 'eh_claim_task', { agent_id: 'worker-b-1', task_id: '1.1', plan_id: planId });
+    // A session with an ID of its own, as Claude Code has.
+    await callTool(host, 'eh_claim_task', { agent_id: 'session-a', task_id: '1.2', plan_id: planId });
+    host.managers.locks.setEnabled(true);
+    host.managers.locks.acquire('/file', 'session-a', 'A');
+    await settled(host, ...replicas);
+    await (end === 'close' ? host.session.stop() : host.crash());
+
+    await until(() => replicas.some((w) => w.role === 'host'), 'another window takes over');
+    const next = replicas.find((w) => w.role === 'host')!;
+    expect(taskOf(next, planId, '1.2').assignee).toBe('session-a');
+    await until(() => !listed(next).includes('worker-a-1'), 'the worker of the closed window ends');
+    expect(taskOf(next, planId, '1.2')).toMatchObject({ status: 'pending', assignee: null });
+    expect(next.managers.locks.getActiveLocks()).toEqual([]);
+    expect(next.managers.messages.getUnread('orchestrator', { kind: 'system' }).messages.filter((m) => JSON.stringify(m).includes('can be claimed again: 1.2'))).toHaveLength(1);
+    expect(await callTool(next, 'eh_claim_task', { agent_id: 'agent-2', task_id: '1.2', plan_id: planId })).toMatchObject({ claimed: true });
+
+    expect(listed(next)).toEqual(['worker-b-1']);
+    expect(taskOf(next, planId)).toMatchObject({ status: 'claimed', assignee: 'worker-b-1' });
+    expect(await callTool(next, 'eh_stop_agent', { agent_id: 'orchestrator', target_agent_id: 'worker-b-1' })).toMatchObject({ stopped: true });
+    expect(replicas[0].managers.workers.getTerminal('worker-b-1')).toBeUndefined();
+  });
+
+  it.each([
+    ['before another window knows the worker', false],
+    ['after the other windows know it', true],
+  ])('is not started twice when the host ends without an answer, %s', async (_when, confirmed) => {
+    const host = await startHost();
+    const replicas = [await startReplica('b'), await startReplica('c')];
+    const planId = loadPlan(host);
+    await settled(host, ...replicas);
+    const args = spawnArgs(planId, replicas[0].folder);
+    host.server.setCommitBarrier(async () => {
+      if (confirmed) await host.session.coordinator.hostLink!.commit();
+      void host.crash();
+    });
+    await expect(callTool(host, 'eh_spawn_agent', args)).rejects.toThrow();
+    await until(() => replicas.some((w) => w.role === 'host'), 'another window takes over');
+    const next = replicas.find((w) => w.role === 'host')!;
+    expect(await callTool(next, 'eh_spawn_agent', args)).toMatchObject({ status: 'spawned', agentId: 'worker-b-1' });
+    expect(listed(next)).toEqual(['worker-b-1']);
+    expect(replicas.flatMap((w) => w.startedWorkers)).toEqual(['worker-b-1']);
   });
 });
 

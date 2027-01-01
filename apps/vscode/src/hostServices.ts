@@ -38,11 +38,12 @@ import { EventHorizonDB } from './persistence';
 import { PlanEditAuthority } from './planEditAuthority';
 import { PlanFileWatcher, type WatchFactory } from './planFileWatcher';
 import { PlanWriteBack } from './planWriteBack';
-import { resolveProjectRoot } from './projectRoot';
-import { ProjectEventBridge, type GraphSink } from './projectGraph/eventBridge';
+import { resolveFormerRoot, resolveProjectRoot, sameRoot } from './projectRoot';
+import { ProjectEventBridge, syncKnowledge, type GraphSink } from './projectGraph/eventBridge';
 import { ProjectGraphLifecycle } from './projectGraph/lifecycle';
 import { extractMarkdown } from './projectGraph/markdownExtractor';
 import { ProjectGraphScanner } from './projectGraph/scanner';
+import type { ProjectGraphStore } from './projectGraph/store';
 import { treeSitterExtractor } from './projectGraph/treeSitterExtractor';
 import { readEntries, type EventJournal, type JournalEntry } from './session/eventJournal';
 import { agentTypeFromId } from './session/legacyState';
@@ -56,6 +57,7 @@ import { setupCursorHooks, isCursorHooksInstalled, registerCursorMcpServer } fro
 import { setupOpenCodeHooks, isOpenCodeHooksInstalled, registerOpenCodeMcpServer } from './setupOpenCodeHooks';
 import type { TelemetryBackup } from './setupTelemetryEnv';
 import type { KnowledgeEntry } from './sharedKnowledge';
+import type { SpawnedAgentInfo } from './spawnRegistry';
 import { TranscriptWatcher } from './transcriptWatcher';
 import { Watchdog } from './watchdog';
 
@@ -142,6 +144,8 @@ export interface HostServices extends Required<Pick<EventServerCallbacks, 'onOtl
   readonly graphs: ProjectGraphLifecycle;
   /** The project that the tab of a window shows: that of its first folder. */
   projectOfWindow(windowId: string): Promise<string | null>;
+  /** The projects of the folders of all windows, each once. */
+  openProjects(): Promise<string[]>;
   /** Reports that windows have other folders, or that graphs can be opened now. */
   onProjectsChange(listener: () => void): void;
   /** Null while stopped, until it is open, and without persistence. */
@@ -252,6 +256,8 @@ const MAX_UNSAVED_SIZE = 8 * 1024 * 1024;
 const PRUNE_DELAY_MS = 60_000;
 const TELEMETRY_DRAIN_INTERVAL_MS = 5_000;
 const TELEMETRY_SAVE_INTERVAL_MS = 120_000;
+/** In a large history, 200 entries take half a second, in which no agent would get an answer. */
+const ENTRIES_PER_SEARCH = 20;
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** After a restart, workers need time to report before they count as lost. */
 const CANCEL_SWEEP_GRACE_MS = 5 * 60_000;
@@ -309,7 +315,11 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
   const crossAgentCorrelator = new CrossAgentCorrelator();
   const planEditAuthority = new PlanEditAuthority((p) => locks.normalizePath(p));
   // For the life of the window, because open tabs listen to it. Stop() saves after `current` is gone.
-  const graphs = new ProjectGraphLifecycle({ mayOpen: () => current?.storesEvents ?? false, mayWrite: isHost });
+  const graphs = new ProjectGraphLifecycle({
+    mayOpen: () => current?.storesEvents ?? false,
+    mayWrite: isHost,
+    onOpen: (root, store) => showKnowledge(root, store),
+  });
   const graphScanner = new ProjectGraphScanner(
     { treeSitter: treeSitterExtractor, markdown: extractMarkdown },
     { maxFiles: 5000, includeMarkdown: true },
@@ -516,14 +526,40 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
     forgetAgent(agentId);
   });
 
-  workers.onAgentExit((agentId, info, reason) => {
+  workers.onAgentExit((agentId, info, reason, sessions) => {
     if (!current) return;
-    const agent = agents.getAgent(agentId);
-    signalWithOrigin(agentId, reason, {
-      agentName: agent?.name ?? info.terminalName,
-      agentType: (agent?.type ?? info.type) as AgentType,
-    });
+    const ids = [agentId, ...sessions];
+    // First, while the plans still name the worker.
+    if (reason === 'window-closed') releaseTasks(ids, info);
+    for (const id of ids) {
+      const agent = agents.getAgent(id);
+      signalWithOrigin(id, reason === 'window-closed' ? 'terminal-closed' : reason, {
+        agentName: agent?.name ?? info.terminalName,
+        agentType: (agent?.type ?? info.type) as AgentType,
+      });
+    }
   });
+
+  /** Gives back the tasks of a worker that ended with its window, and tells the orchestrators of the plans. */
+  function releaseTasks(ids: string[], { terminalName, planId }: SpawnedAgentInfo): void {
+    const unfinished = plans.getAllPlans().flatMap((plan) => plan.tasks
+      .filter((t) => t.assignee && ids.includes(t.assignee))
+      .map((task) => ({ plan, task })));
+    for (const id of ids) plans.releaseTasksOf(id, `Released by Event Horizon: the window of its worker ${terminalName} was closed.`);
+    const tasksByPlan = new Map<string, string[]>(planId ? [[planId, []]] : []);
+    for (const { plan, task } of unfinished) {
+      if (task.assignee === null) tasksByPlan.set(plan.id, [...(tasksByPlan.get(plan.id) ?? []), task.id]);
+    }
+    for (const [id, tasks] of tasksByPlan) {
+      const plan = plans.getPlan(id);
+      if (!plan?.orchestratorAgentId || plan.status !== 'active' || ids.includes(plan.orchestratorAgentId)) continue;
+      sendFromEH(plan.orchestratorAgentId,
+        `The worker "${terminalName}" (${ids.join(', ')}) of plan ${plan.name} has ended, because its editor window was closed. `
+        + (tasks.length > 0
+          ? `Its unfinished tasks can be claimed again: ${tasks.join(', ')}. Start another worker for them, and check the working tree for leftover changes.`
+          : 'It held no unfinished task.'));
+    }
+  }
 
   /** Runs once for every terminated agent. Its address stays, because an agent that was wrongly purged must remain reachable. */
   function forgetAgent(agentId: string): void {
@@ -1019,7 +1055,7 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
 
   function focusTerminal(agentId: string): void {
     if (setting('spawnTerminalFocus', 'focus-on-interaction') !== 'focus-on-interaction') return;
-    workers.findTerminalForAgent(agentId)?.show(true); // leaves the keyboard focus where it is
+    void workers.showTerminal(agentId, true).catch(() => { /* its window has just closed */ }); // leaves the keyboard focus where it is
   }
 
   /**
@@ -1238,6 +1274,7 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
     // No event needs the hook files to be up to date, so only stop() waits for them.
     track(refreshHooks(run)).catch((err: unknown) => console.warn('[Event Horizon] Could not update the hooks:', err));
     if (run.storesEvents) await openPersistence(run);
+    assignOldKnowledge();
     if (!run.stopping && setting('knowledge.autoDiscover', true)) attempt('import instruction files', () => startInstructionImport(run));
   }
 
@@ -1457,12 +1494,12 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
     // entries, a row that it lacks was deleted after the last save.
     if (memory.facts.has('knowledgeComplete')) {
       const held = knowledge.serialize();
-      const ids = new Set(held.workspace.map((e) => KnowledgeStore.rowId('workspace', e.key)));
+      const ids = new Set(held.workspace.map((e) => KnowledgeStore.rowId(e)));
       for (const [planId, entries] of held.plans) {
-        for (const e of entries) ids.add(KnowledgeStore.rowId('plan', e.key, planId));
+        for (const e of entries) ids.add(KnowledgeStore.rowId(e, planId));
       }
       for (const { entry, planId } of store.load({ includeExpired: true })) {
-        if (!ids.has(KnowledgeStore.rowId(entry.scope, entry.key, planId))) store.delete(entry.scope, entry.key, planId);
+        if (!ids.has(KnowledgeStore.rowId(entry, planId))) store.delete(entry, planId);
       }
     }
     run.knowledgeStore = store;
@@ -1470,7 +1507,63 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
     memory.facts.set('knowledgeComplete', 'yes');
   }
 
+  // ── Knowledge of versions that stored no project ──
+
+  let assigning: Promise<void> = Promise.resolve();
+
+  /**
+   * Finds the projects of such entries in the background, after the start and
+   * after each merge of an editor's old data. Does nothing when there are none.
+   */
+  function assignOldKnowledge(): void {
+    assigning = track(assigning.then(async () => {
+      const run = current;
+      // Only the saved events tell where most authors worked. Without them the entries wait.
+      if (!run || (run.storesEvents && !run.database)) return;
+      const old = knowledge.oldEntries().filter((entry) => entry.source !== 'auto' && entry.authorId !== 'user');
+      const saved: Array<string | null> = [];
+      while (run.database && saved.length < old.length) {
+        const some = old.slice(saved.length, saved.length + ENTRIES_PER_SEARCH);
+        saved.push(...run.database.findAgentFolders(some.map(({ authorId, updatedAt }) => ({ agentId: authorId, at: updatedAt }))));
+        await new Promise((resolve) => setImmediate(resolve));
+        if (run.stopping) return;
+      }
+      const folders = deps.folders();
+      const roots = new Map<string, Promise<string | null>>();
+      const rootOf = (folder: string | null | undefined): Promise<string | null> => {
+        if (!folder) return Promise.resolve(null);
+        const root = roots.get(folder) ?? resolveFormerRoot(folder, folders);
+        roots.set(folder, root);
+        return root;
+      };
+      const projects = new Map(await Promise.all(old.map(async (entry, i) =>
+        [entry, (await rootOf(saved[i])) ?? (await rootOf(agents.getAgent(entry.authorId)?.cwd))] as const)));
+      if (run.stopping) return;
+      // An entry that came meanwhile waits for the next call.
+      knowledge.assignOldEntries((entry) => (entry.authorId === 'user' ? null : projects.get(entry)));
+      for (const root of graphs.openRoots()) {
+        const store = graphs.getStore(root);
+        if (store) showKnowledge(root, store);
+      }
+    })).catch((err: unknown) => console.warn('[Event Horizon] Could not assign the knowledge of older versions to projects:', err));
+  }
+
   // ── Project graphs ──
+
+  /** Lets a graph that was opened or built contain the entries of its project, and no others. */
+  function showKnowledge(root: string, store: ProjectGraphStore): void {
+    // Until then, entries can be missing because the database was not read yet.
+    if (!memory.facts.has('knowledgeComplete')) return;
+    const { workspace, plans: ofPlans } = knowledge.serialize();
+    const entries = [
+      ...workspace.map((entry) => ({ entry, project: entry.projectRoot })),
+      // Versions before 3.5.0 did not store the project with the entry.
+      ...ofPlans.flatMap(([planId, notes]) =>
+        notes.map((entry) => ({ entry, project: entry.projectRoot ?? plans.getPlan(planId)?.projectRoot }))),
+    ];
+    attempt('update the knowledge in a project graph', () =>
+      syncKnowledge(store, root, entries.flatMap(({ entry, project }) => (project && sameRoot(project, root) ? [entry] : []))));
+  }
 
   /** Project roots by folder, because finding one reads the disk. */
   const projectRoots = new Map<string, Promise<string | null>>();
@@ -1498,6 +1591,12 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
     return firstProject([folders?.[0]]);
   }
 
+  async function openProjects(): Promise<string[]> {
+    const folders = deps.windows ? deps.windows.all().flatMap((w) => w.folders) : deps.folders();
+    const roots = await Promise.all(folders.map(projectOf));
+    return [...new Map(roots.flatMap((root) => (root ? [[pathKey(root), root] as const] : []))).values()];
+  }
+
   function projectsChanged(): void {
     projectRoots.clear();
     for (const listener of projectListeners) listener();
@@ -1507,7 +1606,7 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
     graphs,
     // A folder that cannot be a project, such as the root of the disk, tells nothing.
     projectOfEvent: (event) => firstProject([event.payload?.cwd as string | undefined, agents.getAgent(event.agentId)?.cwd, onlyFolder()]),
-    projectOfEntry: (entry) => firstProject([agents.getAgent(entry.authorId)?.cwd, onlyFolder()]),
+    projectOfEntry: async (entry) => entry.projectRoot ?? null,
   });
 
   /** Lets graphs be opened when they are needed. Only the tool `eh_build_graph` creates one. */
@@ -1590,6 +1689,8 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
     current.dir = dir;
     current.databaseFile?.moveTo(dir);
     current.telemetryFile?.moveTo(dir);
+    // The data of an editor was added before.
+    assignOldKnowledge();
   }
 
   return {
@@ -1606,6 +1707,7 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
     periodicUpdates,
     graphs,
     projectOfWindow,
+    openProjects,
     onProjectsChange: (listener) => { projectListeners.push(listener); },
     get database() { return current?.database ?? null; },
     get telemetry() { return current?.telemetry ?? null; },

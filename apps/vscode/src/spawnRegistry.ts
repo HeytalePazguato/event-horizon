@@ -10,6 +10,9 @@
 
 import * as vscode from 'vscode';
 import * as cp from 'child_process';
+import { createHash, randomUUID } from 'crypto';
+import * as fs from 'fs';
+import { isInside, realPath, sameRoot } from './projectRoot.js';
 
 // ── Interfaces ─────────────────────────────────────────────────────────────
 
@@ -29,6 +32,17 @@ export interface SpawnOpts {
    * orchestrated work.
    */
   interactive?: boolean;
+  /** The agent that asked for the worker. */
+  spawnedBy?: string;
+  /** Set by the registry. */
+  request?: SpawnRequest;
+}
+
+/** Names one request for a worker, so that repeating it does not start a second one. */
+export interface SpawnRequest {
+  id: string;
+  /** Equal for equal requests of one agent. */
+  key: string;
 }
 
 export interface SpawnResult {
@@ -49,7 +63,10 @@ export interface SpawnBackend {
 }
 
 /** Why a spawned agent left the registry. */
-export type SpawnExitReason = 'process-exit' | 'terminal-closed';
+export type SpawnExitReason = 'process-exit' | 'terminal-closed' | 'window-closed';
+
+/** `sessions` are the linked session UUIDs, under which the worker may have reported itself. */
+export type SpawnExitListener = (agentId: string, info: SpawnedAgentInfo, reason: SpawnExitReason, sessions: string[]) => void;
 
 export interface SpawnedAgentInfo {
   type: string;
@@ -64,10 +81,56 @@ export interface SpawnedAgentInfo {
   pid?: number;
   /** True when spawned in interactive REPL mode — excluded from the silence watchdog. */
   interactive?: boolean;
+  /** Window with the terminal. */
+  windowId?: string;
+  /** When that window left the session; it may still return. */
+  windowLeftAt?: number;
+  cwd?: string;
+  planId?: string;
+  spawnedBy?: string;
+  /** Present until the agent that sent it has surely got the answer. */
+  request?: SpawnRequest;
 }
 
 /** The part of a spawn record that other windows can use. */
-type SharedSpawnInfo = Omit<SpawnedAgentInfo, 'terminal' | 'process'>;
+export type SharedSpawnInfo = Omit<SpawnedAgentInfo, 'terminal' | 'process'>;
+
+/** What runs in one window. */
+export interface WorkerReport {
+  workers: Array<[string, SharedSpawnInfo]>;
+  /** Requests whose terminal is not open yet. */
+  opening: SpawnRequest[];
+}
+
+export interface StopResult {
+  stopped: boolean;
+  message: string;
+}
+
+/** What is known about a session that may be a worker. */
+export interface SessionHints {
+  type?: string;
+  cwd?: string;
+  planId?: string;
+  taskId?: string;
+}
+
+/** The windows of the shared session. Each worker runs in one of them, and the host keeps the list. */
+export interface WorkerWindows {
+  /** This window. */
+  readonly windowId: string;
+  /** This window keeps the list of all workers. */
+  readonly keepsList: boolean;
+  /** Tells the window that keeps the list what runs here. */
+  report(): void;
+  /** The window for a worker in this folder. */
+  windowFor(cwd: string | undefined): Promise<string>;
+  /** An equal request that an earlier host may have left without an answer. */
+  takeUnanswered(key: string): { windowId: string; id: string } | null;
+  open(windowId: string, type: string, opts: SpawnOpts): Promise<SpawnResult>;
+  stop(windowId: string, agentId: string): Promise<StopResult>;
+  show(windowId: string, agentId: string, preserveFocus: boolean): Promise<boolean>;
+}
 
 export interface SpawnRegistryState {
   agents: Array<[string, SharedSpawnInfo]>;
@@ -80,6 +143,28 @@ function withoutHandles(info: SpawnedAgentInfo): SharedSpawnInfo {
   delete shared.terminal;
   delete shared.process;
   return shared;
+}
+
+function requestKey(type: string, opts: SpawnOpts): string {
+  const { prompt, role, cwd, model, planId, taskId, isolation, interactive, spawnedBy } = opts;
+  const fields = [type, prompt, role, cwd, model, planId, taskId, isolation, interactive, spawnedBy];
+  return createHash('sha256').update(JSON.stringify(fields)).digest('hex');
+}
+
+/** What a spawn record takes over from the options. */
+function originOf({ planId, spawnedBy, request }: SpawnOpts, cwd: string | undefined): Partial<SpawnedAgentInfo> {
+  return { ...(cwd && { cwd }), ...(planId && { planId }), ...(spawnedBy && { spawnedBy }), ...(request && { request }) };
+}
+
+/** The editor closes the terminal because its window closes. */
+function endsWithWindow(terminal: vscode.Terminal | undefined): boolean {
+  const status = terminal?.exitStatus;
+  return status !== undefined && status.reason === vscode.TerminalExitReason.Shutdown;
+}
+
+function overlap(a: string, b: string): boolean {
+  const [x, y] = [realPath(a), realPath(b)];
+  return sameRoot(x, y) || isInside(x, y) || isInside(y, x);
 }
 
 // ── Cross-platform command resolution ───────────────────────────────────────
@@ -408,7 +493,13 @@ export async function killChildProcess(child: cp.ChildProcess, timeoutMs = 3000)
 
 export class SpawnRegistry {
   private backends = new Map<string, SpawnBackend>();
-  private spawnedAgents = new Map<string, SpawnedAgentInfo>();
+  /** The workers of all windows, as the host knows them. */
+  private spawnedAgents = new Map<string, SharedSpawnInfo>();
+  /** The workers of this window. Separate, because the shared list can be older or newer than they are. */
+  private local = new Map<string, SpawnedAgentInfo>();
+  /** Requests that this window is carrying out, or whose worker still runs. */
+  private opened = new Map<string, { request: SpawnRequest; result: Promise<SpawnResult> }>();
+  private windows: WorkerWindows | null = null;
   /**
    * session UUID → spawn-time synthetic id. Populated when a worker's first
    * MCP call reaches us (usually `eh_heartbeat` or `eh_claim_task`) — we match
@@ -424,7 +515,7 @@ export class SpawnRegistry {
    * The extension host feeds this to the AgentLifecycleManager as a death
    * signal; the manager's onTerminate is what emits `agent.terminate`.
    */
-  private exitCallback: ((agentId: string, info: SpawnedAgentInfo, reason: SpawnExitReason) => void) | null = null;
+  private exitCallback: SpawnExitListener | null = null;
 
   constructor() {
     // Track terminal close events — also kill the process if the user closed
@@ -432,14 +523,12 @@ export class SpawnRegistry {
     // sends SIGTERM, but this escalates to SIGKILL after the grace period.
     this.disposables.push(
       vscode.window.onDidCloseTerminal((terminal) => {
-        for (const [agentId, info] of this.spawnedAgents) {
+        for (const [agentId, info] of this.local) {
           if (info.terminal === terminal) {
             if (info.process && info.process.exitCode === null && !info.process.killed) {
               void killChildProcess(info.process).catch(() => { /* ignore */ });
             }
-            this.spawnedAgents.delete(agentId);
-            this.notifyChange();
-            this.exitCallback?.(agentId, info, 'terminal-closed');
+            this.finish(agentId, 'terminal-closed');
             break;
           }
         }
@@ -448,8 +537,13 @@ export class SpawnRegistry {
   }
 
   /** Register a callback for when any spawned agent exits. */
-  onAgentExit(cb: (agentId: string, info: SpawnedAgentInfo, reason: SpawnExitReason) => void): void {
+  onAgentExit(cb: SpawnExitListener): void {
     this.exitCallback = cb;
+  }
+
+  /** Connects the registry to the other windows. Without them it keeps its own list. */
+  setWindows(windows: WorkerWindows): void {
+    this.windows = windows;
   }
 
   onChange(listener: () => void): void {
@@ -474,21 +568,55 @@ export class SpawnRegistry {
   }
 
   /**
-   * Replace all workers and session links. Does not fire onChange. A worker
-   * that runs in this window keeps its terminal and process, which the data
-   * cannot carry; otherwise it could no longer be stopped.
+   * Replace all workers and session links. Does not fire onChange. What runs in
+   * this window stays known here, also when the data lacks it.
    */
   restore(data: Partial<SpawnRegistryState> | null | undefined): void {
-    const before = this.spawnedAgents;
-    this.spawnedAgents = new Map((data?.agents ?? []).map(([agentId, info]) => {
-      const own = before.get(agentId);
-      return [agentId, {
-        ...withoutHandles(info),
-        ...(own?.terminal ? { terminal: own.terminal } : {}),
-        ...(own?.process ? { process: own.process } : {}),
-      }];
-    }));
+    this.spawnedAgents = new Map((data?.agents ?? []).map(([agentId, info]) => [agentId, withoutHandles(info)]));
     this.sessionToSpawn = new Map(data?.sessionToSpawn ?? []);
+  }
+
+  // ── The shared list ──
+
+  /** Adds a worker to the list, or replaces what the list says about it. */
+  adopt(agentId: string, info: SharedSpawnInfo): void {
+    const before = this.spawnedAgents.get(agentId);
+    const next = withoutHandles(info);
+    this.spawnedAgents.set(agentId, next);
+    if (JSON.stringify(before) !== JSON.stringify(next)) this.notifyChange();
+  }
+
+  /** Takes a worker off the list, wherever it ran. Its worktree goes to the next worker of the task. */
+  end(agentId: string, reason: SpawnExitReason): void {
+    const info = this.getSpawnedAgent(agentId);
+    if (!info || !this.spawnedAgents.delete(agentId)) return;
+    const sessions = [...this.sessionToSpawn].filter(([, spawnId]) => spawnId === agentId).map(([sessionId]) => sessionId);
+    for (const sessionId of sessions) this.sessionToSpawn.delete(sessionId);
+    this.worktreeManager?.release(agentId);
+    this.notifyChange();
+    this.exitCallback?.(agentId, info, reason, sessions);
+  }
+
+  /** What runs in this window. */
+  localReport(): WorkerReport {
+    const workers = [...this.local].map(([agentId, info]): [string, SharedSpawnInfo] => [agentId, withoutHandles(info)]);
+    const running = new Set(workers.map(([, info]) => info.request?.id));
+    return { workers, opening: [...this.opened.values()].map((o) => o.request).filter((request) => !running.has(request.id)) };
+  }
+
+  private get keepsList(): boolean {
+    return this.windows?.keepsList ?? true;
+  }
+
+  /** A worker of this window has ended. */
+  private finish(agentId: string, reason: SpawnExitReason): void {
+    const info = this.local.get(agentId);
+    // The others treat it like every worker of a closed window, whose tasks they release.
+    if (endsWithWindow(info?.terminal)) return;
+    if (info?.request) this.opened.delete(info.request.id);
+    if (this.keepsList) this.end(agentId, reason);
+    this.local.delete(agentId);
+    if (!this.keepsList) this.windows?.report();
   }
 
   /** Map of agentId → role for every currently spawned agent. */
@@ -518,64 +646,110 @@ export class SpawnRegistry {
     return this.defaultIsolation;
   }
 
+  /** Starts a worker in the window of its folder. Call it where the list is kept. */
   async spawn(type: string, opts: SpawnOpts): Promise<SpawnResult> {
-    const backend = this.backends.get(type);
-    if (!backend) {
-      return { agentId: '', type, status: 'error', message: `No backend registered for type: ${type}` };
+    if (!this.backends.has(type)) return this.noBackend(type);
+    const { windows } = this;
+    const key = requestKey(type, opts);
+    const earlier = windows?.takeUnanswered(key);
+    if (earlier) return windows!.open(earlier.windowId, type, { ...opts, request: { id: earlier.id, key } });
+
+    opts = { ...opts, request: { id: randomUUID(), key } };
+    const windowId = await windows?.windowFor(opts.cwd);
+    const open = (o: SpawnOpts): Promise<SpawnResult> => (windowId === undefined ? this.open(type, o) : windows!.open(windowId, type, o));
+
+    const cwd = opts.cwd || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const isolation = opts.isolation ?? this.defaultIsolation;
+    const { taskId, planId } = opts;
+    if (isolation !== 'worktree' || !taskId || !cwd || !this.worktreeManager) return open(opts);
+    return this.spawnInWorktree(type, { ...opts, cwd, taskId, planId }, open);
+  }
+
+  private async spawnInWorktree(
+    type: string,
+    opts: SpawnOpts & { cwd: string; taskId: string },
+    open: (opts: SpawnOpts) => Promise<SpawnResult>,
+  ): Promise<SpawnResult> {
+    const worktrees = this.worktreeManager!;
+    const { cwd, taskId } = opts;
+    // The worker gets its ID only when it starts.
+    const owner = `${type}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    let worktree: { path: string; reused: boolean };
+    try {
+      worktree = await worktrees.create(owner, taskId, cwd, opts.planId);
+    } catch (err) {
+      const result = await open(opts);
+      const [reason] = (err instanceof Error ? err.message : String(err)).trim().split('\n').slice(-1);
+      return { ...result, message: `${result.message}. It has no worktree of its own: ${reason}` };
     }
-    const available = await backend.isAvailable();
-    if (!available) {
+    const result = await open({ ...opts, cwd: worktree.path });
+    if (result.status === 'spawned') worktrees.assign(owner, taskId, result.agentId);
+    if (result.status === 'unavailable' && !worktree.reused) await worktrees.remove(owner, taskId, cwd);
+    // Also when the worker has ended meanwhile.
+    else if (!this.spawnedAgents.has(result.agentId)) worktrees.release(result.status === 'spawned' ? result.agentId : owner);
+    return result;
+  }
+
+  /** Opens the terminal of a worker in this window. The same request again gets the same worker. */
+  open(type: string, opts: SpawnOpts): Promise<SpawnResult> {
+    const { request } = opts;
+    const known = request && this.opened.get(request.id);
+    if (known) return known.result;
+    const result = this.start(type, opts);
+    if (!request) return result;
+    this.opened.set(request.id, { request, result });
+    const forgetUnlessRunning = (agentId?: string): void => {
+      if (!agentId || !this.local.has(agentId)) this.opened.delete(request.id);
+    };
+    result.then((r) => forgetUnlessRunning(r.agentId), () => forgetUnlessRunning());
+    return result;
+  }
+
+  private async start(type: string, opts: SpawnOpts): Promise<SpawnResult> {
+    const backend = this.backends.get(type);
+    if (!backend) return this.noBackend(type);
+    if (!(await backend.isAvailable())) {
       return { agentId: '', type, status: 'unavailable', message: `${type} CLI is not available in PATH` };
     }
-
-    // Apply default isolation if not explicitly specified
-    const isolation = opts.isolation ?? (this.defaultIsolation === 'worktree' ? 'worktree' : undefined);
-
-    // Worktree isolation: create worktree and override cwd
-    if (isolation === 'worktree' && opts.taskId && this.worktreeManager) {
-      const cwd = opts.cwd || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-      if (cwd) {
-        try {
-          const agentId = `${type}-${Date.now()}`; // temporary for worktree naming
-          const wt = await this.worktreeManager.create(agentId, opts.taskId, cwd);
-          opts = { ...opts, cwd: wt.path };
-        } catch {
-          // Fall through — spawn without worktree
-        }
-      }
+    if (opts.cwd && !fs.existsSync(opts.cwd)) {
+      return { agentId: '', type, status: 'error', message: `The folder does not exist: ${opts.cwd}` };
     }
+    return backend.spawn(opts);
+  }
 
-    const result = await backend.spawn(opts);
-    return result;
+  private noBackend(type: string): SpawnResult {
+    return { agentId: '', type, status: 'error', message: `No backend registered for type: ${type}` };
   }
 
   /**
    * Link a session UUID (the id that workers register with over MCP) to a
    * spawn-time synthetic id. Call this from MCP handlers that see worker-side
-   * calls (eh_heartbeat, eh_claim_task) with an unknown session UUID — we try
-   * to correlate it with the most recent unlinked spawn.
+   * calls (eh_heartbeat, eh_claim_task): we correlate the session with the
+   * unlinked spawn for its task, else with the most recent one. A spawn of
+   * another type or folder than that of the session is never used.
    *
    * Returns the spawn id if linked, null otherwise.
    */
-  linkSession(sessionId: string): string | null {
-    if (this.sessionToSpawn.has(sessionId)) return this.sessionToSpawn.get(sessionId)!;
+  linkSession(sessionId: string, hints: SessionHints = {}): string | null {
+    if (this.spawnedAgents.has(sessionId)) return sessionId;
+    const { type, cwd, planId, taskId } = hints;
+    const linked = this.sessionToSpawn.get(sessionId);
+    const isForTask = (info: SharedSpawnInfo | undefined): boolean =>
+      !!taskId && info?.taskId === taskId && (!planId || !info.planId || info.planId === planId);
+    if (linked && (!taskId || isForTask(this.spawnedAgents.get(linked)))) return linked;
 
-    // Find the most recent spawn that doesn't yet have a linked session.
-    const linkedSpawnIds = new Set(this.sessionToSpawn.values());
-    let best: { spawnId: string; spawnedAt: number } | null = null;
-    for (const [spawnId, info] of this.spawnedAgents) {
-      if (linkedSpawnIds.has(spawnId)) continue;
-      if (!best || info.spawnedAt > best.spawnedAt) {
-        best = { spawnId, spawnedAt: info.spawnedAt };
-      }
-    }
-    if (!best) return null;
-    // Don't link if the spawn is more than 5 minutes old — likely not the same agent.
-    if (Date.now() - best.spawnedAt > 5 * 60 * 1000) return null;
-
-    this.sessionToSpawn.set(sessionId, best.spawnId);
+    const taken = new Set(this.sessionToSpawn.values());
+    const free = [...this.spawnedAgents].filter(([spawnId, info]) => !taken.has(spawnId)
+      && (!type || type === 'unknown' || info.type === type)
+      && (!cwd || !info.cwd || overlap(cwd, info.cwd)));
+    // An older spawn is likely not the same agent, unless the task tells.
+    const recent = linked ? [] : free.filter(([, info]) => Date.now() - info.spawnedAt <= 5 * 60 * 1000);
+    const best = free.find(([, info]) => isForTask(info))
+      ?? recent.reduce<(typeof recent)[number] | undefined>((a, b) => (a && a[1].spawnedAt >= b[1].spawnedAt ? a : b), undefined);
+    if (!best) return linked ?? null;
+    this.sessionToSpawn.set(sessionId, best[0]);
     this.notifyChange();
-    return best.spawnId;
+    return best[0];
   }
 
   /** Lookup the spawn id for a given session UUID, if linked. */
@@ -583,45 +757,10 @@ export class SpawnRegistry {
     return this.sessionToSpawn.get(sessionId);
   }
 
-  async stop(agentId: string): Promise<{ stopped: boolean; message: string }> {
-    // First try direct lookup by spawn-time synthetic id (keys in spawnedAgents).
-    let info = this.spawnedAgents.get(agentId);
-    let resolvedId = agentId;
-
-    // Fallback 1: the caller passed a session UUID (what eh_list_agents returns).
-    // Resolve through the sessionToSpawn map populated by worker MCP calls.
-    if (!info) {
-      const spawnId = this.sessionToSpawn.get(agentId);
-      if (spawnId) {
-        info = this.spawnedAgents.get(spawnId);
-        if (info) resolvedId = spawnId;
-      }
-    }
-
-    // Fallback 2: try to link now (first heartbeat may not have arrived yet,
-    // but maybe we can still correlate by recency).
-    if (!info) {
-      const spawnId = this.linkSession(agentId);
-      if (spawnId) {
-        info = this.spawnedAgents.get(spawnId);
-        if (info) resolvedId = spawnId;
-      }
-    }
-
-    // Fallback 3: substring match (rare but cheap).
-    if (!info) {
-      for (const [spawnId, candidate] of this.spawnedAgents) {
-        const lowerArg = agentId.toLowerCase();
-        const lowerSpawn = spawnId.toLowerCase();
-        if (lowerArg === lowerSpawn || lowerSpawn.includes(lowerArg) || lowerArg.includes(lowerSpawn)) {
-          info = candidate;
-          resolvedId = spawnId;
-          break;
-        }
-      }
-    }
-
-    if (!info) {
+  /** Stops a worker in whichever window it runs. */
+  async stop(agentId: string, hints?: SessionHints): Promise<StopResult> {
+    const spawnId = this.findSpawnId(agentId, hints);
+    if (!spawnId) {
       // Try backends as a last resort
       for (const backend of this.backends.values()) {
         try {
@@ -631,63 +770,56 @@ export class SpawnRegistry {
       }
       return { stopped: false, message: `Agent ${agentId} not found in spawn registry (tried direct + fuzzy match). Close the terminal manually.` };
     }
-    // Reassign agentId to the resolved spawn id for downstream code.
-    agentId = resolvedId;
+    if (this.local.has(spawnId)) return this.stopHere(spawnId);
+    const info = this.spawnedAgents.get(spawnId)!;
+    if (this.windows?.keepsList && info.windowId) return this.windows.stop(info.windowId, spawnId);
+    return { stopped: false, message: `Agent ${spawnId} runs in another VS Code window and cannot be stopped from this one. Close its terminal "${info.terminalName}" there.` };
+  }
 
-    if (!info.terminal && !info.process) {
-      return { stopped: false, message: `Agent ${agentId} runs in another VS Code window and cannot be stopped from this one. Close its terminal "${info.terminalName}" there.` };
-    }
+  private findSpawnId(agentId: string, hints?: SessionHints): string | null {
+    // The spawn-time synthetic id, or a session UUID (what eh_list_agents
+    // returns), which the first heartbeat may not have linked yet.
+    if (this.spawnedAgents.has(agentId) || this.local.has(agentId)) return agentId;
+    const linked = this.spawnIdOf(agentId) ?? this.linkSession(agentId, hints);
+    if (linked && this.spawnedAgents.has(linked)) return linked;
+    // Substring match (rare but cheap).
+    const wanted = agentId.toLowerCase();
+    return [...this.spawnedAgents.keys()].find((id) => id.toLowerCase().includes(wanted) || wanted.includes(id.toLowerCase())) ?? null;
+  }
+
+  /** Stops a worker of this window. */
+  async stopHere(agentId: string): Promise<StopResult> {
+    const info = this.local.get(agentId);
+    if (!info) return { stopped: false, message: `Agent ${agentId} has already ended.` };
 
     // Kill the real child process if we have one — terminal.dispose() alone
     // does NOT terminate the underlying CLI in non-pty mode, so `claude -p`
     // kept running and burned tokens.
-    let processKilled = true;
-    if (info.process) {
-      processKilled = await killChildProcess(info.process);
-    }
+    const processKilled = info.process ? await killChildProcess(info.process) : true;
 
     // Delegate to backend so it can do any backend-specific cleanup, then
     // dispose the terminal as a belt-and-suspenders fallback.
-    const backend = this.backends.get(info.type);
-    if (backend) {
-      try { await backend.stop(agentId); } catch { /* ignore */ }
-    }
+    try { await this.backends.get(info.type)?.stop(agentId); } catch { /* ignore */ }
     try { info.terminal?.dispose(); } catch { /* ignore */ }
 
-    // False when the exit handler already removed the record and notified.
-    let changed = this.spawnedAgents.delete(agentId);
-    // Clean up any session mappings pointing at this spawn.
-    for (const [sessionId, spawnId] of this.sessionToSpawn) {
-      if (spawnId === agentId) changed = this.sessionToSpawn.delete(sessionId) || changed;
-    }
-    if (changed) this.notifyChange();
-    const msg = processKilled
-      ? `Agent ${agentId} stopped`
-      : `Agent ${agentId} stopped (process may still be running — check tasklist/ps)`;
-    return { stopped: processKilled, message: msg };
+    // The exit of the process may have done this already.
+    if (this.local.has(agentId)) this.finish(agentId, 'terminal-closed');
+    return {
+      stopped: processKilled,
+      message: processKilled
+        ? `Agent ${agentId} stopped`
+        : `Agent ${agentId} stopped (process may still be running — check tasklist/ps)`,
+    };
   }
 
   /**
-   * Kill every tracked spawned agent. Used by orchestrators to abort a plan.
+   * Kill spawned agents, all without `ids`. Used by orchestrators to abort a plan.
    * Returns a summary of which agents were killed and which may still be running.
    */
-  async stopAll(): Promise<{ stopped: number; total: number; ids: string[]; stubborn: string[] }> {
-    const ids = Array.from(this.spawnedAgents.keys());
-    const stubborn: string[] = [];
-    let stopped = 0;
-    for (const id of ids) {
-      try {
-        const result = await this.stop(id);
-        if (result.stopped) {
-          stopped++;
-        } else {
-          stubborn.push(id);
-        }
-      } catch {
-        stubborn.push(id);
-      }
-    }
-    return { stopped, total: ids.length, ids, stubborn };
+  async stopAll(ids = [...this.spawnedAgents.keys()]): Promise<{ stopped: number; total: number; ids: string[]; stubborn: string[] }> {
+    const results = await Promise.all(ids.map((id) => this.stop(id).then((r) => r.stopped, () => false)));
+    const stubborn = ids.filter((_, i) => !results[i]);
+    return { stopped: ids.length - stubborn.length, total: ids.length, ids, stubborn };
   }
 
   async getAvailableTypes(): Promise<string[]> {
@@ -700,20 +832,31 @@ export class SpawnRegistry {
     return available;
   }
 
+  /** The workers of all windows. */
   getSpawnedAgents(): Map<string, SpawnedAgentInfo> {
-    return new Map(this.spawnedAgents);
+    return new Map([...this.spawnedAgents.keys()].map((id) => [id, this.getSpawnedAgent(id)!]));
   }
 
   getSpawnedAgent(agentId: string): SpawnedAgentInfo | undefined {
-    return this.spawnedAgents.get(agentId);
+    const shared = this.spawnedAgents.get(agentId);
+    const local = this.local.get(agentId);
+    if (!shared || !local) return shared ?? local;
+    return {
+      ...shared,
+      ...(local.terminal && { terminal: local.terminal }),
+      ...(local.process && { process: local.process }),
+    };
+  }
+
+  /** The spawn ID for a spawn ID or a linked session UUID. */
+  private spawnIdOf(agentId: string): string | undefined {
+    return this.spawnedAgents.has(agentId) || this.local.has(agentId) ? agentId : this.sessionToSpawn.get(agentId);
   }
 
   /** Spawn record for a spawn id or a linked session UUID. */
   private findRecord(agentId: string): SpawnedAgentInfo | undefined {
-    const direct = this.spawnedAgents.get(agentId);
-    if (direct) return direct;
-    const spawnId = this.sessionToSpawn.get(agentId);
-    return spawnId ? this.spawnedAgents.get(spawnId) : undefined;
+    const spawnId = this.spawnIdOf(agentId);
+    return spawnId ? this.getSpawnedAgent(spawnId) : undefined;
   }
 
   /**
@@ -734,47 +877,51 @@ export class SpawnRegistry {
     return !!info && !info.interactive;
   }
 
+  /** A worker has started in this window. */
   trackAgent(agentId: string, info: SpawnedAgentInfo): void {
-    const before = this.spawnedAgents.get(agentId);
-    this.spawnedAgents.set(agentId, { ...info });
-    if (before
-      && before.terminal === info.terminal
-      && before.process === info.process
-      && JSON.stringify(withoutHandles(before)) === JSON.stringify(withoutHandles(info))) return;
-    this.notifyChange();
+    this.local.set(agentId, { ...info });
+    if (!this.keepsList) this.windows!.report();
+    else this.adopt(agentId, this.windows ? { ...info, windowId: this.windows.windowId } : info);
   }
 
   /** Remove an agent from the registry (used by natural-exit handlers). */
   untrackAgent(agentId: string): void {
-    const info = this.spawnedAgents.get(agentId);
-    if (info && this.spawnedAgents.delete(agentId)) {
-      this.notifyChange();
-      this.exitCallback?.(agentId, info, 'process-exit');
-    }
+    this.finish(agentId, 'process-exit');
   }
 
-  /** Find terminal for a spawned agent. */
+  /** Terminal of a worker of this window. */
   getTerminal(agentId: string): vscode.Terminal | undefined {
-    return this.spawnedAgents.get(agentId)?.terminal;
+    return this.local.get(agentId)?.terminal;
   }
 
-  /** Try to match a non-spawned agent to a terminal by name pattern. */
+  /** Terminal in this window: that of a spawned agent, else one whose name contains the ID. */
   findTerminalForAgent(agentId: string): vscode.Terminal | undefined {
-    // Check spawned agents first
-    const spawned = this.spawnedAgents.get(agentId);
-    if (spawned?.terminal) return spawned.terminal;
-    // Scan open terminals for name match
-    for (const terminal of vscode.window.terminals) {
-      if (terminal.name.includes(agentId)) {
-        return terminal;
-      }
-    }
-    return undefined;
+    return this.findRecord(agentId)?.terminal
+      ?? vscode.window.terminals.find((terminal) => terminal.name.includes(agentId));
   }
 
+  showHere(agentId: string, preserveFocus = false): boolean {
+    const terminal = this.findTerminalForAgent(agentId);
+    terminal?.show(preserveFocus);
+    return terminal !== undefined;
+  }
+
+  /** Shows the terminal of an agent in the window that has it. Returns the ID of that window, or null without a terminal. */
+  async showTerminal(agentId: string, preserveFocus = false): Promise<string | null> {
+    if (this.showHere(agentId, preserveFocus)) return this.windows?.windowId ?? '';
+    const spawnId = this.spawnIdOf(agentId);
+    const windowId = spawnId && this.spawnedAgents.get(spawnId)?.windowId;
+    if (!windowId || !this.windows?.keepsList || windowId === this.windows.windowId) return null;
+    return (await this.windows.show(windowId, spawnId, preserveFocus)) ? windowId : null;
+  }
+
+  /** Ends the workers of this window too, because nobody could stop them any more. */
   dispose(): void {
     for (const d of this.disposables) d.dispose();
     this.disposables = [];
+    for (const { process: child } of this.local.values()) {
+      try { if (child?.exitCode === null) child.kill('SIGTERM'); } catch { /* already gone */ }
+    }
   }
 }
 
@@ -850,6 +997,8 @@ export class ClaudeCodeSpawner implements SpawnBackend {
         env: { ...process.env, ...env } as { [key: string]: string },
         shellPath: resolved.bin,
         shellArgs,
+        // Restored by the editor after a reload, it would run on without its window's registry.
+        isTransient: true,
       });
       terminal.show();
       this.registry.trackAgent(agentId, {
@@ -858,6 +1007,7 @@ export class ClaudeCodeSpawner implements SpawnBackend {
         terminal,
         role: opts.role ?? 'worker',
         taskId: opts.taskId ?? '',
+        ...originOf(opts, cwd),
         spawnedAt: Date.now(),
         interactive: true,
       });
@@ -922,6 +1072,7 @@ export class ClaudeCodeSpawner implements SpawnBackend {
       terminal,
       role: opts.role ?? 'worker',
       taskId: opts.taskId ?? '',
+      ...originOf(opts, cwd),
       spawnedAt: Date.now(),
       process: child,
       pid,
@@ -1078,6 +1229,7 @@ export class OpenCodeSpawner implements SpawnBackend {
       terminal,
       role: opts.role ?? 'worker',
       taskId: opts.taskId ?? '',
+      ...originOf(opts, cwd),
       spawnedAt: Date.now(),
       process: child,
       pid,
@@ -1183,6 +1335,7 @@ export class CursorSpawner implements SpawnBackend {
       terminal,
       role: opts.role ?? 'worker',
       taskId: opts.taskId ?? '',
+      ...originOf(opts, cwd),
       spawnedAt: Date.now(),
       process: child,
       pid,

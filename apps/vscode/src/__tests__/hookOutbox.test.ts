@@ -384,14 +384,14 @@ describe.each(SHELLS)('hooks in %s', (shell) => {
         await vi.waitFor(() => expect(passed).toBe(1), { timeout: 10_000 });
       });
       expect(events).toHaveLength(1);
-      sharedKnowledge.write('hook-outbox-test', 'news', 'workspace', 'reviewer', 'Reviewer');
+      sharedKnowledge.write('hook-outbox-test', 'news', 'workspace', 'reviewer', 'Reviewer', undefined, undefined, undefined, undefined, 'all');
       expect(stored()).toHaveLength(1);
       expect(await drainOutbox(outbox, deliverStoredReport)).toBe(1);
       expect(events).toHaveLength(1);
       // A stored prompt must not use up what the next one should show.
       expect(await (await post(prompt, 'next-prompt')).text()).toContain('hook-outbox-test: news');
     } finally {
-      sharedKnowledge.delete('hook-outbox-test', 'workspace', 'reviewer');
+      sharedKnowledge.delete('hook-outbox-test', 'workspace', 'user', undefined, 'all');
       _resetKnowledgeSent();
       await stopEventServer();
     }

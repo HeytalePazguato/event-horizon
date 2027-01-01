@@ -1307,3 +1307,28 @@ describe('verification and retry reach other windows', () => {
     expect(seen).toEqual([['pending', 'sonnet', null]]);
   });
 });
+
+describe('releaseTasksOf', () => {
+  it('gives back the unfinished tasks of one agent in all plans', () => {
+    const manager = new PlanBoardManager();
+    const a = manager.loadPlan('# A\n- [ ] 1.1 A\n- [ ] 1.2 B\n- [ ] 1.3 C\n- [ ] 1.4 D\n- [ ] 1.5 E\n- [ ] 1.6 F', 'inline', 'orchestrator').id;
+    const b = manager.loadPlan('# B\n- [ ] 2.1 A', 'inline', 'orchestrator').id;
+    for (const id of ['1.1', '1.2', '1.3', '1.5']) manager.claimTask(id, 'w', 'W', a);
+    manager.claimTask('1.4', 'other', 'Other', a);
+    manager.claimTask('2.1', 'w', 'W', b);
+    manager.updateTask('1.2', 'w', 'blocked', undefined, 'W', a);
+    manager.updateTask('1.3', 'w', 'done', undefined, 'W', a);
+    manager.cancelTask(a, '1.5', 'orchestrator', 'obsolete');
+    const changed: Array<string | null> = [];
+    manager.onChange((_boards, id) => changed.push(id));
+
+    expect(manager.releaseTasksOf('w', 'window closed')).toEqual(['1.1', '1.2', '2.1']);
+    expect(changed).toEqual([a, b]);
+    expect(manager.getPlan(a)!.tasks.map((t) => [t.status, t.assignee])).toEqual([
+      ['pending', null], ['pending', null], ['done', 'w'], ['claimed', 'other'], ['cancelling', 'w'], ['pending', null],
+    ]);
+    expect(manager.getPlan(a)!.tasks[0]).toMatchObject({ assigneeName: null, claimedAt: null, notes: [{ text: 'window closed' }] });
+    expect(manager.claimTask('1.1', 'next', 'Next', a).success).toBe(true);
+    expect(manager.releaseTasksOf('w', 'again')).toEqual([]);
+  });
+});

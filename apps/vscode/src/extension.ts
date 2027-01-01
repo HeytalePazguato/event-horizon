@@ -319,23 +319,30 @@ async function exportData(shared: SharedSession): Promise<void> {
   }
 }
 
-async function focusWaitingAgent(agentStateManager: AgentStateManager): Promise<void> {
-  const showTerminal = (agentId: string): void => {
-    const terminal = spawnRegistry.findTerminalForAgent(agentId);
-    if (terminal) terminal.show();
-    else void vscode.commands.executeCommand('eventHorizon.open');
+async function focusWaitingAgent(agentStateManager: AgentStateManager, shared: SharedSession): Promise<void> {
+  const showTerminal = async (agentId: string): Promise<void> => {
+    if (spawnRegistry.showHere(agentId)) return;
+    const windowId = await shared.request('showTerminal', agentId).catch(() => null);
+    const window = shared.registry.all().find((w) => w.windowId === windowId);
+    if (!window) {
+      void vscode.commands.executeCommand('eventHorizon.open');
+      return;
+    }
+    // An extension cannot bring another window to the front.
+    const name = window.folders.map((folder) => path.basename(folder)).join(', ');
+    void vscode.window.showInformationMessage(`Event Horizon: the terminal of this agent is open in the ${window.editorName} window${name && ` of ${name}`}.`);
   };
   const waiting = agentStateManager.getAllAgents().filter((a) => a.state === 'waiting');
   if (waiting.length === 0) {
     void vscode.commands.executeCommand('eventHorizon.open');
   } else if (waiting.length === 1) {
-    showTerminal(waiting[0].id);
+    await showTerminal(waiting[0].id);
   } else {
     const picked = await vscode.window.showQuickPick(
       waiting.map((a) => ({ label: a.name ?? a.id, description: `${a.type} — ${a.state}`, agentId: a.id })),
       { placeHolder: 'Select a waiting agent to focus' },
     );
-    if (picked) showTerminal(picked.agentId);
+    if (picked) await showTerminal(picked.agentId);
   }
 }
 
@@ -369,6 +376,7 @@ function handleCommands(shared: SharedSession): void {
     return services.telemetry !== null;
   });
   shared.handle('purgeStaleAgents', () => services.purgeStaleAgents().length);
+  shared.handle('showTerminal', (agentId) => spawnRegistry.showTerminal(agentId as string));
 }
 
 // ── Agent server ────────────────────────────────────────────────────────────
@@ -535,7 +543,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('eventHorizon.setupClaudeCode', runSetupClaudeCodeHooks),
     vscode.commands.registerCommand('eventHorizon.toggleView', () => bus.show({ type: 'toggle-view' })),
     vscode.commands.registerCommand('eventHorizon.exportData', () => exportData(shared)),
-    vscode.commands.registerCommand('eventHorizon.focusWaitingAgent', () => focusWaitingAgent(agentStateManager)),
+    vscode.commands.registerCommand('eventHorizon.focusWaitingAgent', () => focusWaitingAgent(agentStateManager, shared)),
     vscode.commands.registerCommand('eventHorizon.purgeTelemetry', () => purgeTelemetry(shared)),
     vscode.commands.registerCommand('eventHorizon.purgeStaleAgents', () => purgeStaleAgents(shared)),
     { dispose: () => spawnRegistry.dispose() },

@@ -9,16 +9,13 @@
  *   - .claude/rules/**\/*.md (path-scoped rules)                      → tier L2
  *
  * All entries written via `writeIfNotUserAuthored`, so they never overwrite
- * user- or agent-authored knowledge with the same key.
- *
- * Keys are `auto:<path>` while one folder is open, and `auto:<folder name>:<path>`
- * with several, so that projects do not replace each other's entries.
+ * user- or agent-authored knowledge with the same key. Each entry belongs to the
+ * project of its folder, and its key is `auto:<path in the folder>`.
  */
 
-import { createHash } from 'crypto';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { isInside, sameRoot } from './projectRoot.js';
+import { isInside, pathKey, realPath, resolveProjectRoot, sameRoot } from './projectRoot.js';
 import type { SharedKnowledgeStore, KnowledgeTier } from './sharedKnowledge.js';
 
 export type InstructionKind = 'claude' | 'agents' | 'cursorrules' | 'copilot' | 'rule';
@@ -36,8 +33,6 @@ export interface ScannedFile {
   kind: InstructionKind;
   /** Open folder the file belongs to. */
   folder: string;
-  /** Distinguishes the folder in the entry key; absent while only one is open. */
-  project?: string;
 }
 
 export const INCLUDE_GLOB =
@@ -51,37 +46,28 @@ const MAX_FILES_PER_FOLDER = 50;
 const UPDATE_DELAY_MS = 500;
 
 /** Stable entry key for a scanned file (prefix guarantees we never collide with user/agent keys). */
-export function keyForScannedFile(file: Pick<ScannedFile, 'relLabel' | 'project'>): string {
-  return `auto:${labelOf(file.relLabel, file.project)}`;
+export function keyForScannedFile(file: Pick<ScannedFile, 'relLabel'>): string {
+  return `auto:${file.relLabel}`;
 }
 
-function labelOf(relLabel: string, project?: string): string {
-  return project ? `${project}:${relLabel}` : relLabel;
-}
-
-const pathHash = (folder: string): string =>
-  createHash('sha256').update(process.platform === 'win32' ? folder.toLowerCase() : folder).digest('hex').slice(0, 6);
-
-/** What distinguishes `folder` from the other open ones. Folders with equal names get a part of their path's hash. */
-function projectName(folder: string, folders: readonly string[]): string | undefined {
-  if (folders.length < 2) return undefined;
-  const name = path.basename(folder);
-  const shared = folders.some((other) => !sameRoot(other, folder) && path.basename(other).toLowerCase() === name.toLowerCase());
-  return shared ? `${name}~${pathHash(folder)}` : name;
-}
-
-/** Deletes the entries that this file has under the keys for another number of open folders. */
-function deleteOtherKeys(store: SharedKnowledgeStore, file: ScannedFile, written: ReadonlySet<string>): void {
-  const name = path.basename(file.folder);
-  for (const project of [undefined, name, `${name}~${pathHash(file.folder)}`]) {
-    const label = labelOf(file.relLabel, project);
-    if (!written.has(`auto:${label}`)) deleteScannedEntry(store, label);
+/**
+ * Project roots of the folders whose files are imported, by folder. A git
+ * worktree has the same project as its main repository, so of several folders
+ * of a project only one counts: the root itself if it is open, else the first.
+ * A folder that is too wide to be a project has none.
+ */
+async function importedProjects(folders: readonly string[]): Promise<Map<string, string>> {
+  const chosen = new Map<string, { folder: string; root: string }>();
+  for (const folder of folders) {
+    const root = await resolveProjectRoot(folder, [...folders]);
+    if (root && (!chosen.has(pathKey(root)) || sameRoot(realPath(folder), root))) chosen.set(pathKey(root), { folder, root });
   }
+  return new Map([...chosen.values()].map(({ folder, root }) => [folder, root]));
 }
 
 /** Classify a file by path. */
 function classify(relPath: string): { kind: InstructionKind; tier: KnowledgeTier } {
-  const lower = relPath.toLowerCase().replace(/\\/g, '/');
+  const lower = `/${relPath.toLowerCase().replace(/\\/g, '/')}`;
   if (lower.includes('/.claude/rules/')) return { kind: 'rule', tier: 'L2' };
   if (lower.endsWith('.cursorrules')) return { kind: 'cursorrules', tier: 'L1' };
   if (lower.endsWith('agents.md')) return { kind: 'agents', tier: 'L1' };
@@ -90,7 +76,7 @@ function classify(relPath: string): { kind: InstructionKind; tier: KnowledgeTier
 }
 
 /** Scan a single file URI into a ScannedFile (or null if empty/unreadable). */
-export async function scanFileUri(uri: vscode.Uri, folder: string, project?: string): Promise<ScannedFile | null> {
+export async function scanFileUri(uri: vscode.Uri, folder: string): Promise<ScannedFile | null> {
   try {
     const bytes = await vscode.workspace.fs.readFile(uri);
     const raw = new TextDecoder('utf-8').decode(bytes);
@@ -105,7 +91,6 @@ export async function scanFileUri(uri: vscode.Uri, folder: string, project?: str
       tier,
       kind,
       folder,
-      ...(project !== undefined && { project }),
     };
   } catch {
     return null;
@@ -128,11 +113,10 @@ export async function scanInstructionFiles(folders: readonly string[]): Promise<
     const include = new vscode.RelativePattern(base, INCLUDE_GLOB);
     const exclude = new vscode.RelativePattern(base, EXCLUDE_GLOB);
     const uris = await vscode.workspace.findFiles(include, exclude, MAX_FILES_PER_FOLDER);
-    const project = projectName(folder, folders);
     for (const uri of uris) {
       if (seen.has(uri.fsPath)) continue;
       seen.add(uri.fsPath);
-      const file = await scanFileUri(uri, folder, project);
+      const file = await scanFileUri(uri, folder);
       if (file) results.push(file);
     }
   }
@@ -141,14 +125,18 @@ export async function scanInstructionFiles(folders: readonly string[]): Promise<
 
 /**
  * Write scanned files into the shared knowledge store. Never overwrites user- or agent-authored entries.
+ * Files of a folder that `projects` does not contain are left out.
  * Returns the list of keys actually written (as opposed to skipped because a user/agent entry exists).
  */
 export function writeEntriesToStore(
   store: SharedKnowledgeStore,
   files: readonly ScannedFile[],
+  projects: ReadonlyMap<string, string>,
 ): string[] {
   const writtenKeys: string[] = [];
   for (const file of files) {
+    const project = projects.get(file.folder);
+    if (!project) continue;
     const key = keyForScannedFile(file);
     const entry = store.writeIfNotUserAuthored(
       key,
@@ -159,6 +147,7 @@ export function writeEntriesToStore(
       undefined,
       undefined,
       file.tier,
+      project,
     );
     if (entry && entry.source === 'auto' && entry.value === file.content) {
       writtenKeys.push(key);
@@ -168,12 +157,12 @@ export function writeEntriesToStore(
 }
 
 /**
- * Remove a previously-auto-seeded entry by its key without `auto:`. Honors ownership — delete is
+ * Remove a previously-auto-seeded entry of a project by its key without `auto:`. Honors ownership — delete is
  * performed as the 'system' author so it never touches user or agent entries because their keys
  * won't match the 'auto:' prefix.
  */
-export function deleteScannedEntry(store: SharedKnowledgeStore, label: string): boolean {
-  return store.delete(`auto:${label}`, 'workspace', 'system');
+export function deleteScannedEntry(store: SharedKnowledgeStore, relLabel: string, project: string): boolean {
+  return store.delete(keyForScannedFile({ relLabel }), 'workspace', 'system', undefined, project);
 }
 
 export interface InstructionFolders {
@@ -191,28 +180,29 @@ export function importInstructionFiles(store: SharedKnowledgeStore, source: Inst
   const watchers = new Map<string, vscode.FileSystemWatcher>();
   const timers = new Map<string, ReturnType<typeof setTimeout>>();
   let folders: readonly string[] = [];
+  let projects: Promise<Map<string, string>> = Promise.resolve(new Map());
   /** Changes with the folders, so that a scan of earlier ones is dropped. */
   let version = 0;
   let stopped = false;
 
   const importAll = async (): Promise<void> => {
     const started = version;
-    const files = await scanInstructionFiles(folders);
+    const [files, roots] = await Promise.all([scanInstructionFiles(folders), projects]);
     if (stopped || started !== version) return;
-    const written = new Set(files.map(keyForScannedFile));
-    for (const file of files) deleteOtherKeys(store, file, written);
-    writeEntriesToStore(store, files);
+    writeEntriesToStore(store, files, roots);
   };
 
   const update = async (uri: vscode.Uri, deleted: boolean): Promise<void> => {
     const folder = folders.filter((f) => isInside(f, uri.fsPath)).sort((a, b) => b.length - a.length)[0];
     if (!folder) return;
-    const project = projectName(folder, folders);
-    const file = deleted ? null : await scanFileUri(uri, folder, project);
+    const roots = await projects;
+    const project = roots.get(folder);
+    if (!project) return;
+    const file = deleted ? null : await scanFileUri(uri, folder);
     if (stopped) return;
-    if (file) writeEntriesToStore(store, [file]);
+    if (file) writeEntriesToStore(store, [file], roots);
     // Deleted, or empty now.
-    else deleteScannedEntry(store, labelOf(relativePath(folder, uri.fsPath), project));
+    else deleteScannedEntry(store, relativePath(folder, uri.fsPath), project);
   };
 
   const schedule = (deleted: boolean) => (uri: vscode.Uri): void => {
@@ -236,6 +226,7 @@ export function importInstructionFiles(store: SharedKnowledgeStore, source: Inst
     const next = source.folders();
     if (next.length === folders.length && next.every((f) => folders.includes(f))) return;
     folders = [...next];
+    projects = importedProjects(folders);
     version++;
     for (const [folder, watcher] of watchers) {
       if (folders.includes(folder)) continue;

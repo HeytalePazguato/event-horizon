@@ -3,6 +3,7 @@
  * with SharedKnowledgeStore's Maps acting as a read cache.
  */
 
+import * as path from 'path';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { EventHorizonDB } from '../persistence.js';
 import { KnowledgeStore } from '../knowledgeStore.js';
@@ -164,6 +165,24 @@ describe('KnowledgeStore', () => {
     store.upsert({ ...old, value: 'fresh', updatedAt: old.updatedAt + 1 });
     expect(store.importEntries([old])).toBe(0);
     expect(store.load()[0].entry.value).toBe('fresh');
+  });
+
+  it('keeps the projects of entries with the same key over a reload', async () => {
+    const shared = new SharedKnowledgeStore();
+    shared.attachStore(new KnowledgeStore(db));
+    const roots = ['/work/a', '/work/b', '/work/b:k'].map((p) => path.resolve(p));
+    for (const project of [...roots, 'all', 'unassigned']) {
+      shared.write('k', `of ${project}`, 'workspace', 'One', 'a1', undefined, undefined, undefined, undefined, project);
+    }
+    shared.write('gone', 'v', 'workspace', 'One', 'a1', undefined, undefined, undefined, undefined, roots[0]);
+    shared.delete('gone', 'workspace', 'user', undefined, roots[0]);
+    shared.assignEntry('k', path.resolve('/work/c'), roots[1]);
+
+    const after = await reload(db);
+    opened.push(after.db);
+    const byValue = (entries: KnowledgeEntry[]) => [...entries].sort((x, y) => x.value.localeCompare(y.value));
+    expect(byValue(after.shared.serializeWorkspace())).toEqual(byValue(shared.serializeWorkspace()));
+    expect(after.shared.read('k', undefined, false, roots[1])[0].value).toBe('of all');
   });
 
   it('adds the 3.3.0 columns to a pre-3.3.0 knowledge table', async () => {

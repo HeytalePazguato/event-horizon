@@ -50,11 +50,13 @@ export interface PersistedKnowledgeEntry {
   tags?: string[];
   validFrom: number;
   validUntil?: number;
-  /** Agent ID or 'user'. Columns below were added in 3.3.0 — see ensureKnowledgeColumns. */
+  /** Agent ID or 'user'. Columns from here on were added later — see ensureKnowledgeColumns. */
   authorId?: string;
   createdAt?: number;
   tier?: string;
   source?: string;
+  projectRoot?: string;
+  assignment?: string;
 }
 
 export interface AgentSession {
@@ -195,17 +197,19 @@ CREATE TRIGGER IF NOT EXISTS events_ad AFTER DELETE ON events BEGIN
 END;
 `;
 
-/** Columns the knowledge table gained in 3.3.0 when it became the system of record. */
+/** Columns the knowledge table gained in 3.3.0, when it became the system of record, and in 3.5.0 for projects. */
 const KNOWLEDGE_ADDED_COLUMNS: Array<[name: string, type: string]> = [
   ['author_id', 'TEXT'],
   ['created_at', 'INTEGER'],
   ['tier', 'TEXT'],
   ['source', 'TEXT'],
+  ['project_root', 'TEXT'],
+  ['assignment', 'TEXT'],
 ];
 
 /**
- * Idempotently add any missing 3.3.0 knowledge columns. Databases created before
- * 3.3.0 already have the table without them, so `CREATE TABLE IF NOT EXISTS`
+ * Idempotently add any missing knowledge columns. Databases of older versions
+ * already have the table without them, so `CREATE TABLE IF NOT EXISTS`
  * alone can't introduce them. Returns true if the schema changed.
  */
 function ensureKnowledgeColumns(db: Database): boolean {
@@ -496,6 +500,32 @@ export class EventHorizonDB {
     });
   }
 
+  /**
+   * For each agent and time, the folder that the agent's events named last before
+   * it, else first after it. Null if none did.
+   */
+  findAgentFolders(questions: Array<{ agentId: string; at: number }>): Array<string | null> {
+    this.flushSync();
+    // Events of an agent are in the index in the order of their rowid, so each
+    // search ends at the first match and does not read the whole history.
+    const folder = (time: string, order: string): string => `(
+      SELECT CASE WHEN json_valid(payload) THEN json_extract(payload, '$.cwd') END AS cwd
+      FROM events INDEXED BY idx_events_agent
+      WHERE agent_id = asked.agent AND ${time}
+        -- Shorter ones are the root of a disk, which some agents report when they know no folder.
+        AND CASE WHEN json_valid(payload) THEN length(json_extract(payload, '$.cwd')) > 3 END
+      ORDER BY rowid ${order} LIMIT 1)`;
+    const rows = this.db.exec(
+      `WITH asked AS MATERIALIZED (
+         SELECT key AS position, json_extract(value, '$.agentId') AS agent, json_extract(value, '$.at') AS at FROM json_each(?)
+       )
+       SELECT COALESCE(${folder('timestamp <= asked.at', 'DESC')}, ${folder('timestamp > asked.at', 'ASC')})
+       FROM asked ORDER BY position`,
+      [JSON.stringify(questions)],
+    )[0]?.values ?? [];
+    return rows.map(([cwd]) => (typeof cwd === 'string' ? cwd : null));
+  }
+
   getEventCount(): number {
     const result = this.db.exec('SELECT COUNT(*) as cnt FROM events');
     if (result.length === 0) return 0;
@@ -507,8 +537,8 @@ export class EventHorizonDB {
   insertKnowledge(entry: PersistedKnowledgeEntry): void {
     this.db.run(
       `INSERT OR REPLACE INTO knowledge (id, key, value, scope, plan_id, author, timestamp, tags, valid_from, valid_until,
-                                         author_id, created_at, tier, source)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                                         author_id, created_at, tier, source, project_root, assignment)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         entry.id,
         entry.key,
@@ -524,6 +554,8 @@ export class EventHorizonDB {
         entry.createdAt ?? null,
         entry.tier ?? null,
         entry.source ?? null,
+        entry.projectRoot ?? null,
+        entry.assignment ?? null,
       ]
     );
     this._dirty = true;
@@ -568,6 +600,8 @@ export class EventHorizonDB {
         createdAt: (row['created_at'] as number) ?? undefined,
         tier: (row['tier'] as string) ?? undefined,
         source: (row['source'] as string) ?? undefined,
+        projectRoot: (row['project_root'] as string) ?? undefined,
+        assignment: (row['assignment'] as string) ?? undefined,
       });
     }
     stmt.free();

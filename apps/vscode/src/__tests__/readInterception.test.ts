@@ -11,7 +11,12 @@ import * as path from 'path';
 import { spawn, spawnSync } from 'child_process';
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import { ReadInterceptor, type KnowledgeLike } from '../readInterception.js';
-import { handleRequest, _setAuthToken, _setCallbacks, _clearRateLimits, sharedKnowledge, setReadInterception } from '../eventServer.js';
+import { AgentStateManager } from '@event-horizon/core';
+import {
+  handleRequest, _setAuthToken, _setCallbacks, _clearRateLimits, _setMcpServer, sharedKnowledge, setReadInterception,
+  lockManager, fileActivityTracker, planBoardManager, messageQueue, roleManager, agentProfiler,
+} from '../eventServer.js';
+import { McpServer } from '../mcpServer.js';
 import { writeCurlConfig } from '../hookScripts.js';
 import { buildLockCheckSh, buildLockCheckPs1 } from '../setupHooks.js';
 
@@ -108,7 +113,7 @@ afterAll(() => new Promise<void>((resolve) => {
   _setAuthToken(null);
   _setCallbacks(null);
   _clearRateLimits();
-  sharedKnowledge.delete(hotFile, 'workspace', 'user');
+  sharedKnowledge.delete(hotFile, 'workspace', 'user', undefined, 'all');
   fs.rmSync(tmp, { recursive: true, force: true });
   server.close(() => resolve());
 }));
@@ -119,7 +124,7 @@ beforeEach(() => {
   _setAuthToken(TOKEN);
   _setCallbacks({ onEvent: () => {} });
   setReadInterception(true);
-  sharedKnowledge.write(hotFile, 'hot.ts digest', 'workspace', 'user', 'user');
+  sharedKnowledge.write(hotFile, 'hot.ts digest', 'workspace', 'user', 'user', undefined, undefined, undefined, undefined, 'all');
   agentSeq++;
 });
 
@@ -143,6 +148,31 @@ describe('/lock query with digest interception', () => {
     expect(Object.keys(first.json)).toEqual(['hookSpecificOutput']);
     const second = await post({ action: 'query', filePath: hotFile, agentId, toolName: 'Read' });
     expect(second.json).toMatchObject({ allowed: true });
+  });
+
+  it('serves a digest only to agents of its project', async () => {
+    const [own, other] = ['own', 'other'].map((name) => {
+      const root = path.join(fs.realpathSync.native(tmp), name);
+      fs.mkdirSync(root);
+      return root;
+    });
+    const agents = new AgentStateManager();
+    for (const [id, cwd] of [['in-own', own], ['in-other', other]]) {
+      agents.apply({ id: `spawn-${id}`, agentId: id, agentName: id, agentType: 'claude-code', type: 'agent.spawn', timestamp: 1, payload: { cwd } });
+    }
+    _setMcpServer(new McpServer({
+      lockManager, agentStateManager: agents, fileActivityTracker, planBoardManager, messageQueue, roleManager, agentProfiler, sharedKnowledge,
+      folders: () => [own, other],
+    }));
+    try {
+      expect(sharedKnowledge.assignEntry(hotFile, own, 'all')).toBe('assigned');
+      const read = (agentId: string) => post({ action: 'query', filePath: hotFile, agentId, toolName: 'Read' });
+      for (const agentId of ['in-other', 'without-folder']) expect((await read(agentId)).json).toMatchObject({ allowed: true });
+      expect(Object.keys((await read('in-own')).json)).toEqual(['hookSpecificOutput']);
+    } finally {
+      _setMcpServer(null);
+      sharedKnowledge.delete(hotFile, 'workspace', 'user', undefined, own);
+    }
   });
 
   it('old scripts that send no toolName are never intercepted', async () => {

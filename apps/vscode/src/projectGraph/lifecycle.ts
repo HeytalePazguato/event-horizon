@@ -29,6 +29,8 @@ export interface GraphLifecycleOptions {
   mayOpen?(): boolean;
   /** Asked directly before a file is replaced. */
   mayWrite?(): boolean;
+  /** Called with each graph that was read from disk or built, before others use it. */
+  onOpen?(root: string, store: ProjectGraphStore): void;
   now?(): number;
 }
 
@@ -67,11 +69,13 @@ export class ProjectGraphLifecycle {
   private readonly listeners: Array<(root: string) => void> = [];
   private readonly mayOpen: () => boolean;
   private readonly mayWrite: () => boolean;
+  private readonly onOpen: (root: string, store: ProjectGraphStore) => void;
   private readonly now: () => number;
 
-  constructor({ mayOpen = () => true, mayWrite = () => true, now = Date.now }: GraphLifecycleOptions = {}) {
+  constructor({ mayOpen = () => true, mayWrite = () => true, onOpen = () => {}, now = Date.now }: GraphLifecycleOptions = {}) {
     this.mayOpen = mayOpen;
     this.mayWrite = mayWrite;
+    this.onOpen = onOpen;
     this.now = now;
   }
 
@@ -141,6 +145,7 @@ export class ProjectGraphLifecycle {
       try {
         const result = await this.hold(graph, fill);
         graph.closed.signal.throwIfAborted();
+        this.onOpen(graph.root, graph.db.getStore());
         graph.complete = true;
         this.flush(root);
         return result;
@@ -223,7 +228,9 @@ export class ProjectGraphLifecycle {
         return null;
       }
       this.unreadable.delete(key);
-      return this.add(root, db).db.getStore();
+      const graph = this.add(root, db);
+      this.onOpen(graph.root, db.getStore());
+      return db.getStore();
     } catch (err) {
       if (!this.unreadable.has(key)) console.error(`[Event Horizon] Could not read ${file}. Run /eh:optimize-context to build the graph again:`, err);
       this.unreadable.add(key);

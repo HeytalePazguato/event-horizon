@@ -35,6 +35,7 @@ import {
 } from '../eventServer.js';
 import { assertPortNotBusy } from '../port.js';
 import { signJwt, verifyJwt } from '../mcpOAuth.js';
+import { NO_PLAN_ID } from '../mcpServer.js';
 import { HostLink } from '../session/hostLink.js';
 import { ReplicaLink } from '../session/replicaLink.js';
 import { StateHub } from '../session/stateHub.js';
@@ -698,7 +699,7 @@ describe('commit barrier', () => {
     claims.length = 0;
     _setMcpServer({
       handleRequest: async (body: unknown) => { claims.push(body); return { jsonrpc: '2.0', id: 1, result: 'claimed' }; },
-      defaultPlanFor: async () => null,
+      knowledgeScopeOf: async () => ({ project: null, planId: NO_PLAN_ID }),
     } as never);
   });
   afterEach(() => {

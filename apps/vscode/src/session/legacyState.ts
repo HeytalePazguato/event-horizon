@@ -13,7 +13,7 @@ import { copyJson } from '../changeLog';
 import { CostLedger } from '../costLedger';
 import { COST_SOURCE_PRECEDENCE } from '../costResolver';
 import type { CostTrackerState } from '../costTracker';
-import { KNOWLEDGE_MIGRATED_FLAG, LEGACY_KNOWLEDGE_KEY } from '../knowledgeStore';
+import { KNOWLEDGE_MIGRATED_FLAG, KnowledgeStore, LEGACY_KNOWLEDGE_KEY } from '../knowledgeStore';
 import { MessageQueue } from '../messageQueue';
 import { ModelTierManager } from '../modelTierManager';
 import type { AgentSession, CostLedgerRow, CostTotal } from '../persistence';
@@ -522,20 +522,24 @@ function mergeBudgets(target: Partial<BudgetState>, old: LegacyState['budgets'])
 
 const entryKey = (e: BudgetEntry) => [e.planId, e.agentId, e.timestamp, e.costUsd, e.tokens];
 
-/** The newer value of a key stays. */
+/**
+ * The newer value of a key in a project or plan stays. Old entries name no
+ * project, so they stay beside those that have one until the host assigns them.
+ */
 function mergeKnowledge(target: Partial<SharedKnowledgeState>, old: PlanKnowledge[]): SharedKnowledgeState {
-  const byKey = (entries: KnowledgeEntry[] = []) => new Map(entries.map((e) => [e.key, e]));
-  const workspace = byKey(target.workspace);
-  const plans = new Map((target.plans ?? []).map(([id, entries]) => [id, byKey(entries)]));
+  const byId = (entries: KnowledgeEntry[] = []) => new Map(entries.map((e) => [KnowledgeStore.rowId(e), e]));
+  const workspace = byId(target.workspace);
+  const plans = new Map((target.plans ?? []).map(([id, entries]) => [id, byId(entries)]));
   for (const { entry, planId } of old) {
     let entries = workspace;
     if (entry.scope === 'plan') {
       const id = planId ?? '_default';
-      entries = plans.get(id) ?? byKey();
+      entries = plans.get(id) ?? byId();
       plans.set(id, entries);
     }
-    const held = entries.get(entry.key);
-    if (!held || held.updatedAt < entry.updatedAt) entries.set(entry.key, entry);
+    const id = KnowledgeStore.rowId(entry);
+    const held = entries.get(id);
+    if (!held || held.updatedAt < entry.updatedAt) entries.set(id, entry);
   }
   return {
     workspace: [...workspace.values()],

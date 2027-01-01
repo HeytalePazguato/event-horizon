@@ -5,7 +5,9 @@
  */
 
 import * as cp from 'child_process';
+import * as fs from 'fs';
 import * as path from 'path';
+import { sameRoot } from './projectRoot.js';
 
 export interface WorktreeInfo {
   agentId: string;
@@ -13,6 +15,9 @@ export interface WorktreeInfo {
   branch: string;
   path: string;
   createdAt: number;
+  planId?: string;
+  /** Its worker has ended; the next one for the task goes on in it. */
+  released?: boolean;
 }
 
 export class WorktreeManager {
@@ -26,9 +31,16 @@ export class WorktreeManager {
   /**
    * Create a git worktree for an agent+task pair.
    * Runs: git worktree add .eh-worktrees/<agentId>-<taskId> -b eh/<taskId>
-   * Returns the absolute path to the worktree.
+   * Returns the absolute path to the worktree. A released worktree of the same
+   * task is used again, because its branch cannot be checked out twice.
    */
-  async create(agentId: string, taskId: string, cwd: string): Promise<{ path: string; branch: string }> {
+  async create(agentId: string, taskId: string, cwd: string, planId?: string): Promise<{ path: string; branch: string; reused: boolean }> {
+    for (const [key, old] of this.worktrees) {
+      if (!old.released || old.taskId !== taskId || old.planId !== planId) continue;
+      if (!sameRoot(path.resolve(old.path, '..', '..'), cwd) || !fs.existsSync(old.path)) continue;
+      this.move(key, { ...old, agentId, released: false });
+      return { path: old.path, branch: old.branch, reused: true };
+    }
     const sanitizedAgent = agentId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 30);
     const sanitizedTask = taskId.replace(/[^a-zA-Z0-9_.-]/g, '_').slice(0, 40);
     const worktreeDir = `.eh-worktrees/${sanitizedAgent}-${sanitizedTask}`;
@@ -43,11 +55,32 @@ export class WorktreeManager {
       branch,
       path: absolutePath,
       createdAt: Date.now(),
+      ...(planId && { planId }),
     };
     this.worktrees.set(this.key(agentId, taskId), info);
     this.emitChange();
 
-    return { path: absolutePath, branch };
+    return { path: absolutePath, branch, reused: false };
+  }
+
+  /** Gives a worktree to another agent. */
+  assign(agentId: string, taskId: string, newAgentId: string): void {
+    const key = this.key(agentId, taskId);
+    const info = this.worktrees.get(key);
+    if (info) this.move(key, { ...info, agentId: newAgentId });
+  }
+
+  /** The agent no longer works in its worktrees. They stay on disk with all changes. */
+  release(agentId: string): void {
+    for (const [key, info] of [...this.worktrees]) {
+      if (info.agentId === agentId && !info.released) this.move(key, { ...info, released: true });
+    }
+  }
+
+  private move(key: string, info: WorktreeInfo): void {
+    this.worktrees.delete(key);
+    this.worktrees.set(this.key(info.agentId, info.taskId), info);
+    this.emitChange();
   }
 
   /**

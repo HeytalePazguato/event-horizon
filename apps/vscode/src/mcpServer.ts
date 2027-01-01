@@ -13,6 +13,7 @@ import type { MessageQueue } from './messageQueue.js';
 import { buildHandleRoute } from './messageQueue.js';
 import type { RoleManager } from './roleManager.js';
 import type { AgentProfiler } from './agentProfiler.js';
+import { ALL_PROJECTS, projectOf } from './knowledgeStore.js';
 import type { SharedKnowledgeStore } from './sharedKnowledge.js';
 import type { SpawnRegistry } from './spawnRegistry.js';
 import type { SessionStore } from './sessionStore.js';
@@ -30,7 +31,7 @@ import type { PlanBoard, TaskStatus } from './planBoard.js';
 import type { MergeDiff } from './planMerge.js';
 import { queryPlan, taskDetail, type PlanQueryField } from './planQuery.js';
 import { resolvePlanPath, readPlanFile } from './planPathResolver.js';
-import { isInside, pathKey, resolveProjectRoot } from './projectRoot.js';
+import { isInside, pathKey, resolveProjectRoot, sameRoot } from './projectRoot.js';
 import * as vscode from 'vscode';
 import { exec } from 'child_process';
 import { createHash } from 'crypto';
@@ -64,6 +65,10 @@ export interface McpToolDef {
 const GRAPH_PROJECT_PARAMS = {
   agent_id: { type: 'string', description: 'Your agent/session ID. The tool uses the graph of the project you work in.' },
   cwd: { type: 'string', description: 'Absolute path of your project folder. Needed when several projects are open and agent_id is missing or unknown.' },
+};
+
+const KNOWLEDGE_CWD_PARAM = {
+  cwd: { type: 'string', description: 'Absolute path of your project folder. Needed when several projects are open and your agent_id is unknown.' },
 };
 
 export const MCP_TOOLS: McpToolDef[] = [
@@ -405,12 +410,13 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'eh_write_shared',
-    description: 'Write a knowledge entry to the shared store. All agents can read all entries. Use workspace scope for persistent facts (tech stack, conventions), plan scope for task-specific findings.',
+    description: 'Write a knowledge entry to the shared store, for the agents of your project. Use workspace scope for persistent facts (tech stack, conventions), plan scope for task-specific findings.',
     inputSchema: {
       type: 'object',
       properties: {
         agent_id: { type: 'string', description: 'Your agent/session ID' },
         agent_name: { type: 'string', description: 'Your display name' },
+        ...KNOWLEDGE_CWD_PARAM,
         key: { type: 'string', description: 'Knowledge key (e.g. "auth-findings", "tech-stack")' },
         value: { type: 'string', description: 'Knowledge value' },
         scope: { type: 'string', enum: ['workspace', 'plan'], description: 'Scope: workspace (persistent) or plan (scoped to one plan). Defaults to plan.' },
@@ -423,11 +429,13 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'eh_read_shared',
-    description: 'Read shared knowledge entries. Returns workspace entries merged with those of your own plan, or of plan_id when given. By default excludes expired entries.',
+    description: 'Read shared knowledge entries. Returns the workspace entries of your project and those for all projects, merged with those of your own plan, or of plan_id when given. By default excludes expired entries.',
     inputSchema: {
       type: 'object',
       properties: {
         agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...KNOWLEDGE_CWD_PARAM,
+        project: { type: 'string', description: 'Name or absolute path of another project, to read its workspace entries instead of those of your project. Plan entries are then returned only with plan_id.' },
         key: { type: 'string', description: 'Specific key to read (optional, omit for all entries)' },
         plan_id: { type: 'string', description: 'Plan ID (optional, defaults to your own plan: the one you hold a task in, orchestrate, or the latest of your project)' },
         include_expired: { type: 'boolean', description: 'Include expired entries (default: false)' },
@@ -437,11 +445,12 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'eh_get_shared_summary',
-    description: 'Get a markdown digest of all shared knowledge, grouped by scope (workspace vs plan) and author. Designed to be injected into agent context.',
+    description: 'Get a markdown digest of the shared knowledge of your project and your plan, grouped by scope (workspace vs plan) and author. Designed to be injected into agent context.',
     inputSchema: {
       type: 'object',
       properties: {
         agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...KNOWLEDGE_CWD_PARAM,
         plan_id: { type: 'string', description: 'Plan ID (optional, defaults to your own plan: the one you hold a task in, orchestrate, or the latest of your project)' },
       },
       required: ['agent_id'],
@@ -454,6 +463,7 @@ export const MCP_TOOLS: McpToolDef[] = [
       type: 'object',
       properties: {
         agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...KNOWLEDGE_CWD_PARAM,
         key: { type: 'string', description: 'Knowledge key to delete' },
         scope: { type: 'string', enum: ['workspace', 'plan'], description: 'Scope of the entry to delete' },
         plan_id: { type: 'string', description: 'Plan ID for plan-scoped entries (optional, defaults to your own plan). Not needed for workspace scope.' },
@@ -486,7 +496,7 @@ export const MCP_TOOLS: McpToolDef[] = [
         agent_type: { type: 'string', enum: ['claude-code', 'opencode', 'cursor'], description: 'OPTIONAL. Runtime to spawn (claude-code, opencode, cursor). When omitted, the server defaults to the orchestrator\'s own runtime — which is what you want in 90% of cases. Only set this when the user explicitly overrides with --agent, or a task has [agent: X] metadata.' },
         role: { type: 'string', description: 'Role to assign (e.g. implementer, tester, reviewer). Determines instructions and skills sent to the agent.' },
         prompt: { type: 'string', description: 'REQUIRED. Detailed instruction for the agent. Must tell it what task to work on and how. Example: "You are assigned task 1.1 (Build auth module). Run /eh:work-on-plan to claim and implement it. The plan is already loaded."' },
-        cwd: { type: 'string', description: 'Working directory (defaults to workspace root)' },
+        cwd: { type: 'string', description: 'Working directory. Defaults to your own, or to the project of the plan when that is another one. The terminal opens in the editor window that has this folder open.' },
         model: { type: 'string', description: 'Model override (e.g. claude-sonnet-4-20250514). Optional — defaults to the CLI default.' },
         plan_id: { type: 'string', description: 'Plan ID to associate with the spawned agent (optional, defaults to your own plan)' },
         task_id: { type: 'string', description: 'Task ID the agent should work on' },
@@ -509,7 +519,7 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'eh_stop_all_workers',
-    description: 'Kill every spawned worker agent — used to abort a plan cleanly. Returns a summary of what was killed and any that may still be running. Orchestrator-only.',
+    description: 'Kill every spawned worker agent of your project and plans, in all editor windows — used to abort a plan cleanly. Returns a summary of what was killed and any that may still be running. Orchestrator-only.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1023,10 +1033,30 @@ export const NO_PLAN_ID = '';
 const NO_GRAPHS = 'Project graph scanner not available. It needs the setting eventHorizon.persistence.enabled.';
 const noGraph = (root: string): string => `No project graph yet for ${root}. Invoke /eh:optimize-context to build one.`;
 
+/** What an agent receives of the shared knowledge without naming a project or plan. */
+export interface KnowledgeScopeOfAgent {
+  /** Null if it is unknown. */
+  project: string | null;
+  planId: string;
+}
+
+/**
+ * True for the event of a knowledge tool that was saved with its input or
+ * output. Some agents report both, and they can be entries of another project.
+ */
+function containsKnowledge(event: unknown): boolean {
+  const { toolName: _name, ...rest } = ((event as Partial<AgentEvent> | null)?.payload ?? {}) as Record<string, unknown>;
+  return /eh_(read_shared|write_shared|get_shared_summary)/.test(JSON.stringify(rest));
+}
+
 /** `plan_id` of a tool call; an empty one counts as missing. */
 function planIdArg(args: Record<string, unknown>): string | undefined {
   const id = args.plan_id;
   return id === undefined || id === null || id === '' ? undefined : String(id);
+}
+
+function uniqueRoots(roots: Array<string | null | undefined>): string[] {
+  return [...new Map(roots.flatMap((root) => (root ? [[pathKey(root), root] as const] : []))).values()];
 }
 
 export class McpServer {
@@ -1059,11 +1089,11 @@ export class McpServer {
   }
 
   /**
-   * The project whose graph a tool call means, and the folder that relative
-   * paths count from: an explicit `cwd`, else that of the agent, else the only
+   * The project that a tool call means, and the folder that relative paths
+   * count from: an explicit `cwd`, else that of the agent, else the only
    * open project. Takes the agent ID as given, like `defaultPlanFor`.
    */
-  private async graphProject(args: Record<string, unknown>): Promise<{ root: string; cwd: string } | { error: string }> {
+  private async projectFor(args: Record<string, unknown>): Promise<{ root: string; cwd: string } | { error: string }> {
     const folders = this.openFolders();
     const given = typeof args.cwd === 'string' && args.cwd !== '' ? args.cwd : undefined;
     const cwd = given ?? this.deps.agentStateManager.getAgent(String(args.agent_id ?? ''))?.cwd;
@@ -1071,8 +1101,7 @@ export class McpServer {
     if (cwd && root) return { root, cwd };
     if (given) return { error: `cwd is not an absolute path of a project folder: ${given}` };
 
-    const roots = await Promise.all(folders.map((folder) => resolveProjectRoot(folder, folders)));
-    const open = [...new Map(roots.flatMap((r) => (r ? [[pathKey(r), r] as const] : []))).values()];
+    const open = await this.openProjects();
     if (open.length === 1) return { root: open[0], cwd: open[0] };
     return {
       error: open.length === 0
@@ -1081,9 +1110,55 @@ export class McpServer {
     };
   }
 
+  private async openProjects(): Promise<string[]> {
+    const folders = this.openFolders();
+    const roots = await Promise.all(folders.map((folder) => resolveProjectRoot(folder, folders)));
+    return uniqueRoots(roots);
+  }
+
+  /** The project to which a tool call writes knowledge: that of the agent, whatever the call says, if it is known. */
+  private async projectToWrite(args: Record<string, unknown>): Promise<{ root: string } | { error: string }> {
+    const cwd = this.deps.agentStateManager.getAgent(String(args.agent_id))?.cwd;
+    const own = cwd ? await resolveProjectRoot(cwd, this.openFolders()) : null;
+    return own ? { root: own } : this.projectFor(args);
+  }
+
+  /** What the agent receives when it names no plan. `cwd` is the folder that it reports with a call. */
+  async knowledgeScopeOf(agentId: string, cwd?: unknown): Promise<KnowledgeScopeOfAgent> {
+    const found = await this.projectFor({ agent_id: agentId, cwd });
+    const project = 'error' in found ? null : found.root;
+    const plan = await this.defaultPlanFor(agentId);
+    // The only active plan is the default of an agent without a folder, whatever project it has.
+    const isOwn = !plan?.projectRoot || (project !== null && sameRoot(plan.projectRoot, project));
+    const own = isOwn ? plan : this.deps.planBoardManager.getDefaultPlan(agentId, project);
+    return { project, planId: own?.id ?? NO_PLAN_ID };
+  }
+
+  /** A project by its path or by the name of its folder. */
+  private async findProject(wanted: string): Promise<{ root: string } | { error: string }> {
+    const { sharedKnowledge, planBoardManager } = this.deps;
+    const known = uniqueRoots([
+      ...await this.openProjects(),
+      ...sharedKnowledge.getAllEntries(NO_PLAN_ID).workspace.map((e) => e.projectRoot),
+      ...planBoardManager.getAllPlans().map((p) => p.projectRoot),
+    ]);
+    if (path.isAbsolute(wanted)) {
+      // A folder that was a project while it was open can be part of another one now.
+      const root = known.find((r) => sameRoot(r, wanted)) ?? await resolveProjectRoot(wanted, this.openFolders());
+      return { root: root ?? path.resolve(wanted) };
+    }
+    const found = known.filter((root) => path.basename(root).toLowerCase() === wanted.toLowerCase());
+    if (found.length === 1) return { root: found[0] };
+    return {
+      error: found.length === 0
+        ? `Unknown project: ${wanted}. Known projects: ${known.join(', ') || 'none'}`
+        : `Several projects have the name ${wanted}. Pass the path of one: ${found.join(', ')}`,
+    };
+  }
+
   /** The graph that a tool call means, ready to read, or what to tell the agent. */
   private async graphFor(args: Record<string, unknown>) {
-    const project = await this.graphProject(args);
+    const project = await this.projectFor(args);
     if ('error' in project) return project;
     const store = await this.deps.projectGraphLifecycle?.attachIfExists(project.root);
     return store ? { ...project, store } : { error: noGraph(project.root) };
@@ -1185,6 +1260,50 @@ export class McpServer {
     const active = planBoardManager.getAllPlans().filter((p) => p.status === 'active');
     return plan !== null && active.length === 1 && active[0].id === plan.id
       && planBoardManager.isOrchestrator(agentId, plan.id);
+  }
+
+  /**
+   * Links a session to the spawned worker it probably is, so that it can be
+   * stopped and its tasks released. An orchestrator is not taken for a worker.
+   */
+  private linkWorker(agentId: string, planId?: string, taskId?: string): void {
+    if (this.deps.planBoardManager.getAllOrchestratorAgentIds().has(agentId)) return;
+    const agent = this.deps.agentStateManager.getAgent(agentId);
+    this.deps.spawnRegistry?.linkSession(agentId, { type: agent?.type, cwd: agent?.cwd, planId, taskId });
+  }
+
+  /** Folder of a new worker. Without `given` it is in the project of the plan, or else in that of the caller. */
+  private async workerFolder(
+    given: string | undefined,
+    callerCwd: string | undefined,
+    plan: PlanBoard | null,
+  ): Promise<{ cwd: string | undefined } | { error: string }> {
+    if (given && path.isAbsolute(given)) return { cwd: given };
+    const folders = this.openFolders();
+    const callerRoot = callerCwd ? await resolveProjectRoot(callerCwd, folders) : null;
+    const planRoot = plan?.projectRoot;
+    const own = callerRoot && (!planRoot || sameRoot(callerRoot, planRoot)) ? callerCwd : undefined;
+    const base = own ?? planRoot ?? this.defaultRoot();
+    if (base) return { cwd: given ? path.resolve(base, given) : base };
+    if (!given && folders.length <= 1) return { cwd: folders[0] };
+    return { error: 'The project of the worker is not known. Pass cwd with the absolute path of its folder.' };
+  }
+
+  /** IDs of the workers that an orchestrator started or that belong to its plans or project. */
+  private async workersOf(agentId: string, registry: SpawnRegistry): Promise<string[]> {
+    const { agentStateManager, planBoardManager } = this.deps;
+    const folders = this.openFolders();
+    const rootOf = async (cwd: string | undefined): Promise<string | null> => (cwd ? resolveProjectRoot(cwd, folders) : null);
+    const own = (await rootOf(agentStateManager.getAgent(agentId)?.cwd)) ?? (await this.defaultPlanFor(agentId))?.projectRoot ?? this.defaultRoot();
+    const ids: string[] = [];
+    for (const [id, { cwd, planId, spawnedBy }] of registry.getSpawnedAgents()) {
+      const root = await rootOf(cwd);
+      const isOwn = spawnedBy === agentId
+        || (!!planId && planBoardManager.getPlan(planId)?.orchestratorAgentId === agentId)
+        || (!!own && !!root && sameRoot(own, root));
+      if (isOwn) ids.push(id);
+    }
+    return ids;
   }
 
   /**
@@ -1577,10 +1696,7 @@ export class McpServer {
 
         // Opportunistically link this session UUID to a recent unlinked spawn
         // so eh_stop_agent(sessionId) can find the underlying process later.
-        const { spawnRegistry: sr } = this.deps;
-        if (sr && !sr.getSpawnIdForSession(agentId)) {
-          sr.linkSession(agentId);
-        }
+        this.linkWorker(agentId, planId, taskId);
 
         // Auto-select best task when task_id is empty/missing
         if (!taskId || taskId.trim() === '') {
@@ -2049,6 +2165,10 @@ export class McpServer {
         const scope = (args.scope as 'workspace' | 'plan') ?? 'plan';
         const planId = planIdArg(args) ?? (scope === 'workspace' ? undefined : (await this.defaultPlanFor(agentId))?.id);
         if (scope !== 'workspace' && !planId) return { written: false, key, scope, ...this.noPlan() };
+        const project = scope === 'workspace'
+          ? await this.projectToWrite(args)
+          : { root: this.deps.planBoardManager.getPlan(planId)?.projectRoot ?? undefined };
+        if ('error' in project) return { written: false, key, scope, error: project.error };
         // Parse valid_until — accept ISO 8601 string or epoch ms
         let validUntil: number | undefined;
         if (args.valid_until) {
@@ -2058,21 +2178,26 @@ export class McpServer {
           if (!Number.isFinite(validUntil)) validUntil = undefined;
         }
         const tier = (args.tier === 'L0' || args.tier === 'L1' || args.tier === 'L2') ? args.tier : undefined;
-        const entry = sharedKnowledge.write(key, value, scope, agentName, agentId, planId, validUntil, tier);
-        return { written: true, key: entry.key, scope: entry.scope, author: entry.author, validUntil: entry.validUntil, tier: entry.tier };
+        const entry = sharedKnowledge.write(key, value, scope, agentName, agentId, planId, validUntil, tier, undefined, project.root);
+        return { written: true, key: entry.key, scope: entry.scope, project: entry.projectRoot, author: entry.author, validUntil: entry.validUntil, tier: entry.tier };
       }
 
       case 'eh_read_shared': {
         const { sharedKnowledge } = this.deps;
         const key = args.key as string | undefined;
-        const planId = planIdArg(args) ?? (await this.defaultPlanFor(args.agent_id as string))?.id ?? NO_PLAN_ID;
+        const named = typeof args.project === 'string' && args.project !== '' ? await this.findProject(args.project) : undefined;
+        if (named && 'error' in named) return { entries: [], count: 0, error: named.error };
+        const own = named
+          ? { project: named.root, planId: NO_PLAN_ID }
+          : await this.knowledgeScopeOf(args.agent_id as string, args.cwd);
         const includeExpired = args.include_expired === true;
-        const entries = sharedKnowledge.read(key, planId, includeExpired);
+        const entries = sharedKnowledge.read(key, planIdArg(args) ?? own.planId, includeExpired, own.project);
         return {
           entries: entries.map((e) => ({
             key: e.key,
             value: e.value,
             scope: e.scope,
+            project: e.scope === 'workspace' ? projectOf(e) : e.projectRoot,
             author: e.author,
             updatedAt: e.updatedAt,
             validUntil: e.validUntil,
@@ -2085,8 +2210,8 @@ export class McpServer {
 
       case 'eh_get_shared_summary': {
         const { sharedKnowledge } = this.deps;
-        const planId = planIdArg(args) ?? (await this.defaultPlanFor(args.agent_id as string))?.id ?? NO_PLAN_ID;
-        return { summary: sharedKnowledge.getSummary(planId) };
+        const own = await this.knowledgeScopeOf(args.agent_id as string, args.cwd);
+        return { summary: sharedKnowledge.getSummary(own.project, planIdArg(args) ?? own.planId) };
       }
 
       case 'eh_delete_shared': {
@@ -2096,7 +2221,11 @@ export class McpServer {
         const scope = args.scope as 'workspace' | 'plan';
         const planId = planIdArg(args) ?? (scope === 'workspace' ? undefined : (await this.defaultPlanFor(agentId))?.id);
         if (scope !== 'workspace' && !planId) return { deleted: false, key, scope, ...this.noPlan() };
-        const deleted = sharedKnowledge.delete(key, scope, agentId, planId);
+        if (scope !== 'workspace') return { deleted: sharedKnowledge.delete(key, scope, agentId, planId), key, scope };
+        const project = await this.projectToWrite(args);
+        if ('error' in project) return { deleted: false, key, scope, error: project.error };
+        // The user may have assigned the agent's entry to all projects.
+        const deleted = [project.root, ALL_PROJECTS].some((p) => sharedKnowledge.delete(key, scope, agentId, undefined, p));
         return { deleted, key, scope };
       }
 
@@ -2164,9 +2293,9 @@ export class McpServer {
           };
         }
 
-        // Fallback chain for cwd: explicit arg → orchestrator's cwd from agent state → spawn registry's default (workspace folder)
-        let cwd = args.cwd as string | undefined;
-        if (!cwd && orchestrator?.cwd) cwd = orchestrator.cwd;
+        const folder = await this.workerFolder(args.cwd as string | undefined, orchestrator?.cwd, plan);
+        if ('error' in folder) return folder;
+        const { cwd } = folder;
 
         const model = args.model as string | undefined;
         // Without a default plan (all archived) the worker is spawned without one.
@@ -2186,7 +2315,7 @@ export class McpServer {
           await this.deps.syncSkills(agentType);
         }
 
-        const result = await spawnRegistry.spawn(agentType, { prompt, role, cwd, model, planId, taskId, interactive });
+        const result = await spawnRegistry.spawn(agentType, { prompt, role, cwd, model, planId, taskId, interactive, spawnedBy: agentId });
         return result;
       }
 
@@ -2200,7 +2329,8 @@ export class McpServer {
           return { error: 'Spawn registry not available' };
         }
         const targetAgentId = args.target_agent_id as string;
-        const result = await spawnRegistry.stop(targetAgentId);
+        const target = this.deps.agentStateManager.getAgent(targetAgentId);
+        const result = await spawnRegistry.stop(targetAgentId, { type: target?.type, cwd: target?.cwd });
         return result;
       }
 
@@ -2213,7 +2343,7 @@ export class McpServer {
         if (!spawnRegistry) {
           return { error: 'Spawn registry not available' };
         }
-        const result = await spawnRegistry.stopAll();
+        const result = await spawnRegistry.stopAll(await this.workersOf(agentId, spawnRegistry));
         return result;
       }
 
@@ -2465,14 +2595,12 @@ export class McpServer {
 
       case 'eh_heartbeat': {
         const agentId = args.agent_id as string;
-        const { heartbeatManager, spawnRegistry } = this.deps;
+        const { heartbeatManager } = this.deps;
         if (!heartbeatManager) return { error: 'Heartbeat manager not available' };
         heartbeatManager.beat(agentId);
         // Opportunistically link this session UUID to a recent unlinked spawn
         // so eh_stop_agent(sessionId) can find the underlying process later.
-        if (spawnRegistry && !spawnRegistry.getSpawnIdForSession(agentId)) {
-          spawnRegistry.linkSession(agentId);
-        }
+        this.linkWorker(agentId);
         return { status: 'alive', agent_id: agentId, timestamp: Date.now() };
       }
 
@@ -2600,7 +2728,7 @@ export class McpServer {
         if (args.agent_id_filter) opts.agentId = args.agent_id_filter as string;
         if (args.type) opts.type = args.type as string;
         if (typeof args.since === 'number') opts.since = args.since;
-        const results = eventSearch.search(query, opts);
+        const results = eventSearch.search(query, opts).filter((event) => !containsKnowledge(event));
         return { query, count: results.length, events: results };
       }
 
@@ -2710,7 +2838,7 @@ export class McpServer {
         if (!scanRegistry) {
           return { error: 'scan registry not wired — extension activation incomplete' };
         }
-        const project = await this.graphProject(args);
+        const project = await this.projectFor(args);
         if ('error' in project) return project;
         const { root } = project;
         // Reuse an in-flight scan instead of spawning a duplicate. Idempotent
@@ -2851,7 +2979,7 @@ export class McpServer {
         if (!projectGraphLifecycle || !projectGraphScanner) {
           return { error: NO_GRAPHS };
         }
-        const project = await this.graphProject(args);
+        const project = await this.projectFor(args);
         if ('error' in project) return { ok: false, ...project };
         const { root, cwd } = project;
 

@@ -373,6 +373,73 @@ describe('knowledge', () => {
   const keys = (managers: HostManagers) => managers.knowledge.serializeWorkspace().map((e) => e.key).sort();
   const write = (managers: HostManagers, key: string) => managers.knowledge.write(key, 'value', 'workspace', 'One', 'claude-1');
 
+  /** A database as 3.4 wrote it. */
+  async function writeOldDatabase(events: Array<[agentId: string, cwd: string]>, rows: Array<Partial<Record<string, string | number>> & { key: string }>) {
+    const SQL = await (await import('sql.js')).default();
+    const db = new SQL.Database();
+    db.run(`CREATE TABLE events (id TEXT PRIMARY KEY, type TEXT NOT NULL, agent_id TEXT NOT NULL, agent_name TEXT, agent_type TEXT NOT NULL,
+      timestamp INTEGER NOT NULL, payload TEXT NOT NULL, workspace TEXT, category TEXT)`);
+    db.run(`CREATE TABLE knowledge (id TEXT PRIMARY KEY, key TEXT NOT NULL, value TEXT NOT NULL, scope TEXT NOT NULL, plan_id TEXT,
+      author TEXT NOT NULL, timestamp INTEGER NOT NULL, tags TEXT, valid_from INTEGER NOT NULL, valid_until INTEGER,
+      author_id TEXT, created_at INTEGER, tier TEXT, source TEXT)`);
+    const now = Date.now();
+    for (const [i, [agentId, cwd]] of events.entries()) {
+      db.run('INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL)', [`old-${i}`, 'tool.call', agentId, agentId, 'claude-code', now - 1000, JSON.stringify({ cwd })]);
+    }
+    for (const { key, scope = 'workspace', plan_id = null, author_id = 'user', source = null } of rows) {
+      const id = scope === 'workspace' ? `workspace::${key}` : `plan:${plan_id}:${key}`;
+      db.run('INSERT INTO knowledge VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, NULL, ?)',
+        [id, key, `value of ${key}`, scope, plan_id, author_id, now, now, author_id, now, source]);
+    }
+    fs.writeFileSync(path.join(dir, DATABASE_FILE), db.export());
+    db.close();
+  }
+
+  it('assigns the entries of a 3.4 database to the projects of their authors, also a second time', async () => {
+    const root = fs.realpathSync.native(dir);
+    const [a, b] = ['a', 'b'].map((name) => {
+      fs.mkdirSync(path.join(root, name, '.git'), { recursive: true });
+      return path.join(root, name);
+    });
+    await writeOldDatabase([['in-a', a], ['in-removed-worktree', path.join(b, '.eh-worktrees', 'x')], ['in-removed-project', path.join(root, 'c')]], [
+      { key: 'of a', author_id: 'in-a' },
+      { key: 'of b', author_id: 'in-removed-worktree' },
+      { key: 'of c', author_id: 'in-removed-project' },
+      { key: 'of user' },
+      { key: 'auto:CLAUDE.md', author_id: 'system', source: 'auto' },
+      { key: 'plan note', scope: 'plan', plan_id: 'p1', author_id: 'in-a' },
+      { key: 'note', scope: 'plan', plan_id: '_default', author_id: 'in-a' },
+    ]);
+    const expected = {
+      'of a': a, 'of b': b, 'of c': 'unassigned', 'of user': 'unassigned', note: 'unassigned',
+    };
+    const places = (managers: HostManagers) =>
+      Object.fromEntries(managers.knowledge.serializeWorkspace().map((e) => [e.key, e.projectRoot ?? e.assignment]));
+    const windows = new WindowRegistry();
+    windows.set({ windowId: 'w', editorName: '', extensionVersion: '', folders: [a] });
+
+    for (let round = 0; round < 2; round++) {
+      const { services, managers } = setup(undefined, undefined, windows);
+      await services.start({ dir });
+      await vi.waitFor(() => expect(places(managers)).toEqual(expected), { timeout: 5000 });
+      expect(managers.knowledge.serializePlan('p1')).toHaveLength(1);
+      expect(managers.knowledge.getPlanIds()).toEqual(['p1']);
+      await services.stop();
+    }
+    const rows = await readDatabase((db) => db.queryKnowledge().map((row) => [row.key, row.projectRoot ?? row.assignment]));
+    expect(Object.fromEntries(rows)).toEqual({ ...expected, 'plan note': undefined });
+    expect(rows).toHaveLength(6);
+
+    // The old data of another editor is added while the services run.
+    const { services, managers } = setup(undefined, undefined, windows);
+    await services.start({ dir });
+    const { workspace, plans } = managers.knowledge.serialize();
+    const late = { key: 'late', value: 'v', scope: 'workspace' as const, author: 'A', authorId: 'in-a', createdAt: 1, updatedAt: Date.now() };
+    managers.knowledge.restore({ workspace: [...workspace, late], plans });
+    services.moveTo(dir);
+    await vi.waitFor(() => expect(places(managers)).toEqual({ ...expected, late: a }), { timeout: 5000 });
+  });
+
   it('keeps changes made while stopped', async () => {
     const { services, managers } = setup();
     await services.start({ dir });

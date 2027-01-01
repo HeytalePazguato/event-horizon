@@ -1010,6 +1010,34 @@ export class PlanBoardManager {
   }
 
   /**
+   * Gives back the unfinished tasks of an agent that has ended, so that another
+   * one can claim them. Tasks being cancelled are left to `confirmAbortForLostAgent`.
+   * Returns the IDs of the released tasks.
+   */
+  releaseTasksOf(agentId: string, note: string): string[] {
+    const unfinished: TaskStatus[] = ['claimed', 'in_progress', 'blocked', 'pending'];
+    const released: string[] = [];
+    for (const board of this.boards.values()) {
+      if (board.status === 'archived') continue;
+      const tasks = board.tasks.filter((t) => t.assignee === agentId && unfinished.includes(t.status));
+      if (tasks.length === 0) continue;
+      for (const task of tasks) {
+        task.status = 'pending';
+        task.assignee = null;
+        task.assigneeName = null;
+        task.claimedAt = null;
+        task.notes.push({ agentId: 'event-horizon', agentName: 'Event Horizon', text: note, ts: Date.now() });
+      }
+      resolveBlockedStatus(board.tasks);
+      const ids = tasks.map((t) => t.id);
+      this.bump(board, ids);
+      this.notifyChange(board.id);
+      released.push(...ids);
+    }
+    return released;
+  }
+
+  /**
    * Remove tasks from a board, strip them from other tasks' `blockedBy`, and
    * re-derive blocked/pending. No bump/notify. Returns IDs of surviving tasks
    * that changed (plus the removed IDs, harmless for `bump`).

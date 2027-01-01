@@ -335,12 +335,13 @@ describe('messages over the link', () => {
 });
 
 describe('a window without a link', () => {
-  it('serves its own tab', () => {
+  it('serves its own tab', async () => {
     const window = createWindow('only');
     window.openTab();
     window.shown.length = 0;
     window.act({ type: 'knowledge-add', key: 'k', value: 'v', scope: 'workspace' });
-    expect(window.types()).toEqual(['knowledge-update']);
+    await until(() => window.count('knowledge-update') > 0, 'the new entry');
+    expect(window.count('knowledge-update')).toBe(1);
   });
 
   it('does not send a tab its own medals back', () => {

@@ -397,7 +397,7 @@ describe('activity', () => {
     host.report(event('task.complete', 'agent-a', { taskId: '1' }));
     host.report(event('file.write', 'agent-a', { path: path.join(projectA, 'alpha.ts') }));
     host.report(event('task.complete', 'agent-b', { taskId: '2' }));
-    host.managers.knowledge.write('note', 'about `beta`', 'workspace', 'B', 'agent-b');
+    host.managers.knowledge.write('note', 'about `beta`', 'workspace', 'B', 'agent-b', undefined, undefined, undefined, undefined, projectB);
     await vi.waitFor(() => expect(graphs.getStore(projectB)?.getNodeById('knowledge:note')).toBeTruthy(), WAIT);
 
     const activity = (root: string) => graphs.getStore(root)!.allNodes().filter((n) => n.type === 'agent_activity').map((n) => n.properties.agentId);
@@ -405,6 +405,47 @@ describe('activity', () => {
     expect(activity(projectB)).toEqual(['agent-b']);
     expect(graphs.getStore(projectA)!.getNodeById('knowledge:note')).toBeNull();
     expect(graphs.getStore(projectA)!.allEdges().filter((e) => e.relationType === 'authored')).toHaveLength(1);
+  });
+});
+
+describe('knowledge', () => {
+  it('in a graph is that of its project, also after a build and while the graph was closed', async () => {
+    const host = await createHost();
+    const { knowledge } = host.managers;
+    const { graphs } = host.services;
+    const write = (key: string, project: string) =>
+      knowledge.write(key, 'about `alpha`', 'workspace', 'user', 'user', undefined, undefined, undefined, undefined, project);
+    const nodes = (root: string) => graphs.getStore(root)!.allNodes().filter((n) => n.id.startsWith('knowledge:')).map((n) => n.label).sort();
+    write('of a', projectA);
+    write('of b', projectB);
+    await host.build('agent-a');
+    expect(nodes(projectA)).toEqual(['of a']);
+    expect(graphs.getStore(projectA)!.getEdges({ sourceId: 'knowledge:of a' })).not.toEqual([]);
+
+    // As in a graph of a version that did not tell projects apart.
+    graphs.getStore(projectA)!.upsertNode({ ...graphs.getStore(projectA)!.getNodeById('knowledge:of a')!, id: 'knowledge:foreign', label: 'foreign' });
+    graphs.close(projectA);
+    await graphs.attachIfExists(projectA);
+    expect(nodes(projectA)).toEqual(['of a']);
+
+    knowledge.assignEntry('of a', projectB, projectA);
+    await vi.waitFor(() => expect(nodes(projectA)).toEqual([]), WAIT);
+  });
+
+  it('that the user adds in a tab belongs to the project of its window', async () => {
+    const host = await createHost();
+    const { knowledge } = host.managers;
+    const places = () => knowledge.serializeWorkspace().map((e) => [e.key, e.value, e.projectRoot ?? e.assignment]).sort();
+    host.act('b', { type: 'knowledge-add', key: 'k', value: 'v', scope: 'workspace' });
+    host.act('a', { type: 'knowledge-add', key: 'k', value: 'v', scope: 'workspace' });
+    host.act('b', { type: 'knowledge-add', key: 'only b', value: 'v', scope: 'workspace' });
+    host.act('b', { type: 'knowledge-add', key: 'z', value: 'v', scope: 'workspace', project: 'all' });
+    await vi.waitFor(() => expect(places()).toEqual([['k', 'v', projectA], ['k', 'v', projectB], ['only b', 'v', projectB], ['z', 'v', 'all']]), WAIT);
+
+    host.act('a', { type: 'knowledge-edit', key: 'only b', value: 'new', scope: 'workspace' });
+    host.act('a', { type: 'knowledge-delete', key: 'k', scope: 'workspace', project: projectB });
+    host.act('a', { type: 'knowledge-delete', key: 'z', scope: 'workspace' });
+    await vi.waitFor(() => expect(places()).toEqual([['k', 'v', projectA], ['only b', 'new', projectB]]), WAIT);
   });
 });
 

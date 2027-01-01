@@ -227,15 +227,16 @@ export function setExtensionRoot(p: string): void {
 // ── File lock manager (extracted to lockManager.ts) ─────────────────────────
 import type { GraphSink } from './projectGraph/eventBridge.js';
 import { LockManager } from './lockManager.js';
-import { McpServer, FileActivityTracker, NO_PLAN_ID } from './mcpServer.js';
+import { McpServer, FileActivityTracker, NO_PLAN_ID, type KnowledgeScopeOfAgent } from './mcpServer.js';
 import { PlanBoardManager } from './planBoard.js';
 import { MessageQueue } from './messageQueue.js';
 import { RoleManager } from './roleManager.js';
 import { AgentProfiler } from './agentProfiler.js';
-import { SharedKnowledgeStore } from './sharedKnowledge.js';
+import { KnowledgeStore } from './knowledgeStore.js';
+import { SharedKnowledgeStore, type KnowledgeEntry } from './sharedKnowledge.js';
 import { parseOtlpMetrics, parseOtlpLogs, type OtlpMetricSample, type OtlpLogRecord } from './otlp/otlpReceiver.js';
 import { parseStatusLinePayload, type StatusLineSnapshot } from './statusLine.js';
-import { ReadInterceptor } from './readInterception.js';
+import { isReadTool, ReadInterceptor } from './readInterception.js';
 import { isSecretPath } from './secretScanner.js';
 import { SpawnRegistry, ClaudeCodeSpawner, OpenCodeSpawner, CursorSpawner } from './spawnRegistry.js';
 import { SessionStore } from './sessionStore.js';
@@ -260,7 +261,7 @@ let readInterceptionEnabled = true;
 /** Toggle digest interception of repeat reads (eventHorizon.knowledge.interceptReads). */
 export function setReadInterception(enabled: boolean): void { readInterceptionEnabled = enabled; }
 export const readInterceptor = new ReadInterceptor({
-  entries: () => sharedKnowledge.getAllEntries().workspace,
+  entries: (project) => sharedKnowledge.getAllEntries(NO_PLAN_ID, project).workspace,
   mtimeMs: (filePath) => { try { return fs.statSync(filePath).mtimeMs; } catch { return null; } },
   isSecretPath: (filePath) => isSecretPath(filePath),
   enabled: () => readInterceptionEnabled,
@@ -291,7 +292,7 @@ export async function buildInboxNotice(agentId: string, now = Date.now()): Promi
     parts.push(`[Event Horizon] You have ${peer} unread message${peer === 1 ? '' : 's'} `
       + `from ${from}${more}. Call eh_get_messages(agent_id: "${agentId}", kind: "peer") to read them.`);
   }
-  const knowledge = buildKnowledgeNotice(agentId, now, await planIdForAgent(agentId));
+  const knowledge = buildKnowledgeNotice(agentId, now, await knowledgeScopeOf(agentId));
   if (knowledge) parts.push(knowledge);
   return parts.join('\n\n');
 }
@@ -299,18 +300,17 @@ export async function buildInboxNotice(agentId: string, now = Date.now()): Promi
 /** Upper bound on knowledge text injected into one turn. */
 export const KNOWLEDGE_NOTICE_MAX_CHARS = 2000;
 
-/** agentId → (scope:key → updatedAt) of knowledge already injected into that agent. */
+/** agentId → (row id → updatedAt) of knowledge already injected into that agent. */
 const knowledgeSent = new Map<string, Map<string, number>>();
 
 /** @internal — exposed for testing only. */
 export function _resetKnowledgeSent(): void { knowledgeSent.clear(); }
 
-/** The agent's default plan. The MCP server knows the agent's folder, and so its project. */
-async function planIdForAgent(agentId: string): Promise<string | undefined> {
-  const plan = mcpServer
-    ? await mcpServer.defaultPlanFor(agentId)
-    : planBoardManager.getDefaultPlan(agentId, null);
-  return plan?.id;
+/** The MCP server knows the agent's folder, and so its project. */
+async function knowledgeScopeOf(agentId: string): Promise<KnowledgeScopeOfAgent> {
+  return mcpServer
+    ? mcpServer.knowledgeScopeOf(agentId)
+    : { project: null, planId: planBoardManager.getDefaultPlan(agentId, null)?.id ?? NO_PLAN_ID };
 }
 
 /**
@@ -320,16 +320,17 @@ async function planIdForAgent(agentId: string): Promise<string | undefined> {
  *
  * An entry is re-sent only when its updatedAt changes. Skipped: expired
  * entries, entries the agent wrote itself, and auto-seeded instruction files
- * (those are already in the agent's own context).
+ * (those are already in the agent's own context), and entries of other projects.
  */
-function buildKnowledgeNotice(agentId: string, now: number, planId = NO_PLAN_ID): string {
-  const { workspace, plan } = sharedKnowledge.getAllEntries(planId);
+function buildKnowledgeNotice(agentId: string, now: number, { project, planId }: KnowledgeScopeOfAgent): string {
+  const { workspace, plan } = sharedKnowledge.getAllEntries(planId, project);
+  const idOf = (entry: KnowledgeEntry): string => KnowledgeStore.rowId(entry, planId);
   const sent = knowledgeSent.get(agentId) ?? new Map<string, number>();
   const fresh = [...workspace, ...plan]
     .filter((e) => e.source !== 'auto'
       && e.authorId !== agentId
       && (e.validUntil === undefined || e.validUntil > now)
-      && sent.get(`${e.scope}:${e.key}`) !== e.updatedAt)
+      && sent.get(idOf(e)) !== e.updatedAt)
     .sort((a, b) => b.updatedAt - a.updatedAt);
   if (fresh.length === 0) return '';
 
@@ -346,7 +347,7 @@ function buildKnowledgeNotice(agentId: string, now: number, planId = NO_PLAN_ID)
       lines.push(line);
     }
     length += 1 + lines[lines.length - 1].length;
-    sent.set(`${entry.scope}:${entry.key}`, entry.updatedAt);
+    sent.set(idOf(entry), entry.updatedAt);
   }
   knowledgeSent.set(agentId, sent);
   const omitted = fresh.length - lines.length;
@@ -787,9 +788,10 @@ export function handleRequest(req: http.IncomingMessage, res: http.ServerRespons
           const result = lockManager.query(filePath, agentId);
           // A lock held by someone else wins; otherwise a Read of a knowledge-backed file
           // may be answered with its digest (deny once, see readInterception.ts).
-          if (result.allowed) {
-            const intercept = readInterceptor.decide(agentId, filePath, typeof b.toolName === 'string' ? b.toolName : undefined);
-            if (intercept) return answer(200, intercept);
+          const toolName = typeof b.toolName === 'string' ? b.toolName : undefined;
+          if (result.allowed && readInterceptionEnabled && isReadTool(toolName)) {
+            return knowledgeScopeOf(agentId).then(({ project }) =>
+              answer(200, readInterceptor.decide(agentId, filePath, toolName, project) ?? result));
           }
           return answer(result.allowed ? 200 : 409, result);
         }

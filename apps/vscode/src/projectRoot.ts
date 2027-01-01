@@ -125,3 +125,21 @@ export async function resolveProjectRoot(
   }
   return deepest ?? realMain ?? git?.folder ?? start;
 }
+
+/**
+ * Like `resolveProjectRoot`, also for a folder that no longer exists, such as a
+ * removed worktree inside its repository. Null unless the repository or open
+ * folder that contained it is still there.
+ */
+export async function resolveFormerRoot(
+  cwd: string,
+  openFolders: string[],
+  homeDir: string = os.homedir(),
+): Promise<string | null> {
+  if (!path.isAbsolute(cwd)) return null;
+  let folder = path.resolve(cwd);
+  while (!(await realDir(folder)) && path.dirname(folder) !== folder) folder = path.dirname(folder);
+  const root = await resolveProjectRoot(folder, openFolders, homeDir);
+  if (!root || sameRoot(folder, cwd) || openFolders.some((open) => sameRoot(realPath(open), root))) return root;
+  return (await findGitFolder(root, homeDir))?.folder === root ? root : null;
+}

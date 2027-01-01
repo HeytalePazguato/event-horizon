@@ -56,6 +56,19 @@ export class ProjectEventBridge implements GraphSink {
   }
 }
 
+const KNOWLEDGE_NODE = 'knowledge:';
+
+/** Makes the knowledge nodes of a graph match `entries`, which may have changed while it was closed. */
+export function syncKnowledge(store: ProjectGraphStore, root: string, entries: KnowledgeEntry[]): void {
+  const missing = new Map(entries.map((entry) => [`${KNOWLEDGE_NODE}${entry.key}`, entry]));
+  const { nodes } = store.listNodes({ type: 'knowledge', offset: 0, limit: Number.MAX_SAFE_INTEGER });
+  const bridge = new EventBridge(store, { workspaceFolder: root });
+  for (const { id } of nodes) {
+    if (!missing.delete(id) && id.startsWith(KNOWLEDGE_NODE)) bridge.deleteKnowledgeNode(store, id);
+  }
+  for (const entry of missing.values()) bridge.ingestKnowledge(entry, 'write');
+}
+
 /**
  * Writes live runtime data (agent events, shared knowledge mutations) into the
  * graph of one project. Looks up the store each time, because the graph can be
@@ -99,7 +112,7 @@ export class EventBridge implements GraphSink {
     const store = this.getStore();
     if (!store) return;
     try {
-      const nodeId = `knowledge:${entry.key}`;
+      const nodeId = `${KNOWLEDGE_NODE}${entry.key}`;
       if (op === 'delete') {
         this.deleteKnowledgeNode(store, nodeId);
       } else {
@@ -262,7 +275,7 @@ export class EventBridge implements GraphSink {
     }
   }
 
-  private deleteKnowledgeNode(store: ProjectGraphStore, nodeId: string): void {
+  deleteKnowledgeNode(store: ProjectGraphStore, nodeId: string): void {
     const edges = store.getEdges({ sourceId: nodeId });
     for (const edge of edges) {
       store.deleteEdge(edge.id);

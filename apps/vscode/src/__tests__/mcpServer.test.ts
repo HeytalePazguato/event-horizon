@@ -8,7 +8,7 @@ import { LockManager } from '../lockManager.js';
 import { AgentStateManager } from '@event-horizon/core';
 import { PlanBoardManager, type PlanBoard } from '../planBoard.js';
 import { BudgetManager } from '../budgetManager.js';
-import type { SpawnOpts, SpawnRegistry } from '../spawnRegistry.js';
+import type { SpawnedAgentInfo, SpawnOpts, SpawnRegistry } from '../spawnRegistry.js';
 import { MessageQueue } from '../messageQueue.js';
 import { RoleManager } from '../roleManager.js';
 import { AgentProfiler } from '../agentProfiler.js';
@@ -988,7 +988,7 @@ describe('plan tools with two projects', () => {
     pbm = new PlanBoardManager();
     agents = new AgentStateManager();
     knowledge = new SharedKnowledgeStore();
-    knowledge.write('ws-fact', 'workspace fact', 'workspace', 'peer', 'peer');
+    knowledge.write('ws-fact', 'workspace fact', 'workspace', 'peer', 'peer', undefined, undefined, undefined, undefined, 'all');
     budget = new BudgetManager();
     spawns = [];
     server = new McpServer({
@@ -1008,6 +1008,48 @@ describe('plan tools with two projects', () => {
     ws.workspaceFolders = prevFolders;
     fs.rmSync(rootA, { recursive: true, force: true });
     fs.rmSync(rootB, { recursive: true, force: true });
+  });
+
+  describe('workers', () => {
+    const folderOf = async (args: Json): Promise<unknown> => {
+      spawns.length = 0;
+      const result = await t('eh_spawn_agent', { prompt: 'go', agent_type: 'claude-code', ...args });
+      return spawns[0]?.cwd ?? result.error;
+    };
+
+    it('start in the project of the plan or of the caller', async () => {
+      (server as unknown as { deps: McpServerDeps }).deps.folders = () => [rootB, rootA];
+      addAgent('agent-a', path.join(rootA, 'src'));
+      addAgent('agent-x');
+      const a = seed(rootA, 'Plan A', 'agent-a', 'worker');
+      const b = seed(rootB, 'Plan B', 'agent-a', 'worker');
+      const x = pbm.loadPlan(plan('X'), 'inline', 'agent-x');
+      expect(await folderOf({ agent_id: 'agent-a', plan_id: a.id })).toBe(path.join(rootA, 'src'));
+      expect(await folderOf({ agent_id: 'agent-a', plan_id: b.id })).toBe(rootB);
+      expect(await folderOf({ agent_id: 'agent-a', plan_id: b.id, cwd: 'docs' })).toBe(path.join(rootB, 'docs'));
+      expect(await folderOf({ agent_id: 'agent-a', plan_id: a.id, cwd: rootB })).toBe(rootB);
+      expect(await folderOf({ agent_id: 'agent-x', plan_id: x.id })).toContain('Pass cwd');
+      (server as unknown as { deps: McpServerDeps }).deps.folders = () => [rootB];
+      expect(await folderOf({ agent_id: 'agent-x', plan_id: x.id })).toBe(rootB);
+    });
+
+    it('of other projects are not stopped with all workers', async () => {
+      const stopAll = vi.fn(async (ids: string[]) => ({ ids }));
+      const workers = new Map<string, Partial<SpawnedAgentInfo>>([
+        ['own-project', { cwd: rootA }],
+        ['own-plan', { cwd: rootB }],
+        ['started-by-it', { cwd: rootB, spawnedBy: 'agent-a' }],
+        ['other', { cwd: rootB, spawnedBy: 'agent-b' }],
+      ]);
+      Object.assign((server as unknown as { deps: McpServerDeps }).deps.spawnRegistry!, { stopAll, getSpawnedAgents: () => workers });
+      addAgent('agent-a', rootA);
+      workers.get('own-plan')!.planId = seed(rootA, 'Plan A', 'agent-a', 'worker').id;
+      workers.get('other')!.planId = seed(rootB, 'Plan B', 'agent-b', 'worker').id;
+      expect((await t('eh_stop_all_workers', { agent_id: 'agent-a' })).ids).toEqual(['own-project', 'own-plan', 'started-by-it']);
+      (server as unknown as { deps: McpServerDeps }).deps.folders = () => [rootA, rootB];
+      addAgent('agent-x'); pbm.loadPlan(plan('X'), 'inline', 'agent-x');
+      expect((await t('eh_stop_all_workers', { agent_id: 'agent-x' })).ids).toEqual([]);
+    });
   });
 
   describe('eh_load_plan', () => {
@@ -1238,6 +1280,63 @@ describe('plan tools with two projects', () => {
     expect((await t('eh_write_shared', { agent_id: 'agent-a', key: 'k', value: 'v', scope: 'workspace' })).written).toBe(true);
     expect((await t('eh_read_shared', { agent_id: 'agent-a', key: 'k' })).entries[0].value).toBe('v');
     expect((await t('eh_delete_shared', { agent_id: 'agent-a', key: 'k', scope: 'workspace' })).deleted).toBe(true);
+  });
+
+  describe('workspace knowledge', () => {
+    const write = (agent_id: string, value: string, more: Json = {}) =>
+      t('eh_write_shared', { agent_id, key: 'stack', value, scope: 'workspace', ...more });
+    const values = (r: Json): string[] => r.entries.map((e: Json) => e.value);
+
+    beforeEach(() => {
+      (server as unknown as { deps: McpServerDeps }).deps.folders = () => [rootA, rootB];
+      addAgent('agent-a', path.join(rootA, 'src'));
+      addAgent('agent-b', rootB);
+    });
+
+    it('of two projects stays apart, unless the agent names the other project', async () => {
+      expect(await write('agent-a', 'stack of a')).toMatchObject({ written: true, project: rootA });
+      // The folder of a known agent counts, not the one in the call.
+      expect(await write('agent-b', 'stack of b', { cwd: rootA })).toMatchObject({ written: true, project: rootB });
+      knowledge.write('waiting', 'unassigned', 'workspace', 'user', 'user');
+
+      expect(values(await t('eh_read_shared', { agent_id: 'agent-a' }))).toEqual(['stack of a', 'workspace fact']);
+      expect(values(await t('eh_read_shared', { agent_id: 'agent-b', key: 'stack' }))).toEqual(['stack of b']);
+      expect((await t('eh_get_shared_summary', { agent_id: 'agent-a' })).summary).not.toMatch(/stack of b|unassigned/);
+      for (const project of [rootB, path.basename(rootB).toUpperCase()]) {
+        const r = await t('eh_read_shared', { agent_id: 'agent-a', project });
+        expect(r.entries.map((e: Json) => [e.value, e.project])).toEqual([['stack of b', rootB], ['workspace fact', 'all']]);
+      }
+      expect((await t('eh_read_shared', { agent_id: 'agent-a', project: 'none' })).error).toContain(rootB);
+
+      expect((await t('eh_delete_shared', { agent_id: 'agent-a', key: 'stack', scope: 'workspace' })).deleted).toBe(true);
+      expect(values(await t('eh_read_shared', { agent_id: 'agent-b', key: 'stack' }))).toEqual(['stack of b']);
+    });
+
+    it('needs a folder from an unknown agent while several projects are open', async () => {
+      const r = await write('unknown', 'x');
+      expect(r.written).toBe(false);
+      expect(r.error).toContain('cwd');
+      expect((await t('eh_delete_shared', { agent_id: 'unknown', key: 'stack', scope: 'workspace' })).error).toContain('cwd');
+      await write('agent-a', 'stack of a');
+      seed(rootB, 'Plan B', undefined, 'worker');
+      expect(values(await t('eh_read_shared', { agent_id: 'unknown' }))).toEqual(['workspace fact']);
+      expect(values(await t('eh_read_shared', { agent_id: 'unknown', cwd: rootA }))).toEqual(['stack of a', 'workspace fact']);
+
+      (server as unknown as { deps: McpServerDeps }).deps.folders = () => [rootA];
+      expect(await write('unknown', 'y')).toMatchObject({ written: true, project: rootA });
+    });
+
+    it('is not found in the saved events of other agents', async () => {
+      const event = (id: string, payload: Json) => ({ id, agentId: 'agent-b', payload });
+      server.setEventSearch({
+        search: () => [
+          event('call', { toolName: 'mcp__event-horizon__eh_write_shared' }),
+          event('content', { toolName: 'x', properties: { part: { tool: 'event-horizon_eh_read_shared', state: { output: 'secret of b' } } } }),
+        ],
+      });
+      const r = await t('eh_search_events', { agent_id: 'agent-a', query: 'x' });
+      expect(r.events.map((e: Json) => e.id)).toEqual(['call']);
+    });
   });
 
   it('still spawns without a plan when all plans of the orchestrator are archived', async () => {

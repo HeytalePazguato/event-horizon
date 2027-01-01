@@ -22,6 +22,7 @@ import { GraphQueryEngine } from './projectGraph/queryEngine.js';
 import { isRecommendationAction } from '@event-horizon/core';
 import { dispatchRecommendationAction } from './recommendationActions.js';
 import { buildFileDigest } from './knowledgeDigest.js';
+import { ALL_PROJECTS, UNASSIGNED } from './knowledgeStore.js';
 import { sameRoot } from './projectRoot.js';
 import type { GraphEdge, GraphNode, GraphNodeType, GraphTag, ProjectGraphStore } from './projectGraph/index.js';
 
@@ -527,7 +528,7 @@ function readRole(value: unknown): Omit<RoleDefinition, 'builtIn'> | null {
 export function serveTabs(
   bus: WebviewBus,
   managers: HostManagers,
-  services: Pick<HostServices, 'database' | 'databaseProblem' | 'periodicUpdates' | 'graphs' | 'projectOfWindow' | 'onProjectsChange'>,
+  services: Pick<HostServices, 'database' | 'databaseProblem' | 'periodicUpdates' | 'graphs' | 'projectOfWindow' | 'openProjects' | 'onProjectsChange'>,
 ): void {
   const { agents, metrics, costs, plans, roles, profiles, knowledge, workers, medals, singularity } = managers;
 
@@ -602,6 +603,7 @@ export function serveTabs(
     if (stats) reply({ type: 'init-singularity', stats });
 
     reply(knowledgeUpdate(planId));
+    sendProjects(windowId).catch(projectsFailed);
     reply(orchestratorUpdate());
     reply(rolesUpdate());
     const all = plans.getAllPlans();
@@ -629,6 +631,14 @@ export function serveTabs(
     bus.replyTo(windowId, graphStats(root, store));
     if (store || reload) bus.replyTo(windowId, { type: 'graph-data-changed' });
   }
+
+  /** What the Knowledge tab offers to filter by and to assign to. */
+  async function sendProjects(windowId: string): Promise<void> {
+    const [current, projects] = await Promise.all([services.projectOfWindow(windowId), services.openProjects()]);
+    bus.replyTo(windowId, { type: 'knowledge-projects', current, projects });
+  }
+
+  const projectsFailed = (err: unknown): void => console.warn('[Event Horizon] Could not list the open projects:', err);
 
   // ── Changes ──
 
@@ -683,6 +693,7 @@ export function serveTabs(
   }));
 
   services.onProjectsChange(() => forEachTab((windowId) => {
+    sendProjects(windowId).catch(projectsFailed);
     const shown = shownGraphs.get(windowId);
     if (!shown) return; // its first content is on the way
     graphOf(windowId).then(({ root, store }) => {
@@ -762,6 +773,22 @@ export function serveTabs(
     };
   }
 
+  const isProject = (value: unknown): value is string =>
+    typeof value === 'string' && (value === ALL_PROJECTS || value === UNASSIGNED || path.isAbsolute(value));
+
+  /**
+   * The project of the entry that the user adds, edits or deletes: the one that
+   * the message names, else that of the window. An entry that exists may be in
+   * another project, because the tab shows those of all projects.
+   */
+  async function projectOfAction(windowId: string, { type, key, project }: WebviewPayload): Promise<string> {
+    if (isProject(project)) return project;
+    const own = (await services.projectOfWindow(windowId)) ?? UNASSIGNED;
+    return type === 'knowledge-add' ? own : knowledge.projectWith(key as string, own);
+  }
+
+  const actionFailed = (err: unknown): void => console.warn('[Event Horizon] Could not change the shared knowledge:', err);
+
   bus.onHostAction((message, tab) => {
     const reply = (answer: SharedMessage): void => bus.replyTo(tab.windowId, answer);
     const planId = tab.planId ?? plans.getPlan()?.id;
@@ -820,16 +847,29 @@ export function serveTabs(
       case 'knowledge-edit': {
         const { key, value, scope, tier } = message;
         if (typeof key !== 'string' || typeof value !== 'string' || (scope !== 'workspace' && scope !== 'plan')) return;
-        knowledge.write(
+        const write = (project?: string): unknown => knowledge.write(
           key, value, scope, 'user', 'user', planId, count(message.validUntil),
           tier === 'L0' || tier === 'L1' || tier === 'L2' ? tier : undefined,
           message.source === 'user' ? 'user' : undefined,
+          project,
         );
+        if (scope === 'plan') write((planId && plans.getPlan(planId)?.projectRoot) || undefined);
+        else projectOfAction(tab.windowId, message).then(write).catch(actionFailed);
         return;
       }
       case 'knowledge-delete': {
         const { key, scope } = message;
-        if (typeof key === 'string' && (scope === 'workspace' || scope === 'plan')) knowledge.delete(key, scope, 'user', planId);
+        if (typeof key !== 'string') return;
+        if (scope === 'plan') knowledge.delete(key, scope, 'user', planId);
+        else if (scope === 'workspace') {
+          projectOfAction(tab.windowId, message).then((project) => knowledge.delete(key, scope, 'user', undefined, project)).catch(actionFailed);
+        }
+        return;
+      }
+      case 'knowledge-assign': {
+        const { key, target, from } = message;
+        if (typeof key !== 'string' || !isProject(target) || !isProject(from)) return;
+        reply({ type: 'knowledge-assign-result', key, target, result: knowledge.assignEntry(key, target, from) });
         return;
       }
       case 'search-events':
@@ -942,7 +982,7 @@ export function createUniverseTab(
     }
   }
 
-  const broadcast = (value: string): void => sendToHost({ type: 'knowledge-add', key: `broadcast-${Date.now()}`, value, scope: 'workspace' });
+  const broadcast = (value: string): void => sendToHost({ type: 'knowledge-add', key: `broadcast-${Date.now()}`, value, scope: 'workspace', project: ALL_PROJECTS });
 
   async function askForBroadcast(): Promise<void> {
     const value = await vscode.window.showInputBox({ prompt: 'Broadcast message to all agents', placeHolder: 'Enter a message...' });

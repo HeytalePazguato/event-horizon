@@ -147,6 +147,20 @@ describe('EventHorizonDB', () => {
     });
   });
 
+  it('finds the folder in which an agent worked at a time', () => {
+    const add = (id: string, agentId: string, timestamp: number, payload: Record<string, unknown>) =>
+      db.insertEvent({ id, agentId, agentName: agentId, agentType: 'claude-code', type: 'tool.call', timestamp, payload });
+    add('1', 'a', 10, { cwd: '/work/one' });
+    add('2', 'a', 20, { cwd: '/' });
+    add('3', 'a', 30, {});
+    add('4', 'a', 40, { cwd: '/work/two' });
+    add('5', 'b', 10, { cwd: 5 });
+    const at = (agentId: string, time: number) => ({ agentId, at: time });
+    expect(db.findAgentFolders([at('a', 35), at('a', 45), at('a', 5), at('b', 50), at('c', 50)]))
+      .toEqual(['/work/one', '/work/two', '/work/one', null, null]);
+    expect(db.findAgentFolders([])).toEqual([]);
+  });
+
   // ── Knowledge CRUD ─────────────────────────────────────────────────────
 
   describe('knowledge CRUD', () => {

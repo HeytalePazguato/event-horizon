@@ -21,6 +21,7 @@ import { openGeneration, SessionStateStore, type Generation } from './stateStore
 import type { WebviewBus } from './webviewBus';
 import { loadOrCreateWindowKey } from './windowKey';
 import { WindowRegistry } from './windowRegistry';
+import { SessionWorkers } from './workers';
 
 const IMPORT_LEGACY = 'importLegacy';
 const AGENT_EVENT = 'agent-event';
@@ -59,6 +60,8 @@ export interface SharedSessionOptions {
   /** Applies this window's settings to the shared state. */
   applySettings(): void;
   blockedRetryMs?: number;
+  /** How long a window may be away before its workers count as ended. */
+  workerReturnMs?: number;
 }
 
 const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
@@ -72,7 +75,9 @@ export class SharedSession {
   private window: WindowInfo;
   private readonly journal = new EventJournal();
   private readonly store: SessionStateStore;
-  private readonly requests = new Map<string, (params: unknown) => unknown>();
+  private readonly workers: SessionWorkers;
+  private readonly requests = new Map<string, (params: unknown, windowId: string) => unknown>();
+  private readonly windowRequests = new Map<string, (params: unknown) => unknown>();
   private generation: Generation | null = null;
   private generationError: unknown;
   private accepting = false;
@@ -99,6 +104,13 @@ export class SharedSession {
     // Replicas need the token as well: they can write hook files.
     this.hub.onReceive(() => this.useToken());
     this.services = options.createServices({ journal: this.journal, isHost, windows: this.registry });
+    this.workers = new SessionWorkers({
+      windowId: window.windowId,
+      workers: managers.workers,
+      windows: this.registry,
+      requests: this,
+      ...(options.workerReturnMs !== undefined && { returnMs: options.workerReturnMs }),
+    });
 
     this.store = new SessionStateStore(async () => {
       this.generation = null;
@@ -128,6 +140,7 @@ export class SharedSession {
         // This window is alone, so it serves its own tab.
         bus.setTransport(null);
         this.setWindows([this.window]);
+        void this.workers.lead();
       }
     });
   }
@@ -139,6 +152,7 @@ export class SharedSession {
   /** Resolves when the port is free and nothing of this window is written any more. */
   async stop(): Promise<void> {
     await this.coordinator.stop();
+    this.workers.endLead();
     await this.services.stop();
   }
 
@@ -150,12 +164,25 @@ export class SharedSession {
   }
 
   /** Work that only the host can do. Any window can ask for it with `request`. */
-  handle(method: string, run: (params: unknown) => unknown): void {
+  handle(method: string, run: (params: unknown, windowId: string) => unknown): void {
     this.requests.set(method, run);
   }
 
+  /** Work that only one window can do, such as opening a terminal. The host asks for it with `requestWindow`. */
+  handleInWindow(method: string, run: (params: unknown) => unknown): void {
+    this.windowRequests.set(method, run);
+  }
+
+  /** Asks one window, which can be this one. Only for the host, and for a window that is alone. */
+  async requestWindow(windowId: string, method: string, params?: unknown): Promise<unknown> {
+    if (windowId === this.window.windowId) return this.windowRequests.get(method)!(params);
+    const link = this.coordinator.hostLink;
+    if (!link) throw new Error('This window is not the host of the shared session');
+    return link.request(windowId, method, params);
+  }
+
   async request(method: string, params?: unknown): Promise<unknown> {
-    if (this.coordinator.role === 'host') return this.requests.get(method)!(params);
+    if (this.coordinator.role === 'host') return this.requests.get(method)!(params, this.window.windowId);
     const link = this.coordinator.replicaLink;
     if (!link) throw new Error('This window is not connected to the shared session');
     return link.request(method, params);
@@ -257,7 +284,10 @@ export class SharedSession {
     await Promise.race([started, new Promise((resolve) => setImmediate(resolve))]);
 
     this.accepting = true;
-    await Promise.race([this.drain(), pause(takeover ? DRAIN_TAKEOVER_MS : DRAIN_FIRST_START_MS)]);
+    await Promise.all([
+      this.workers.lead(),
+      Promise.race([this.drain(), pause(takeover ? DRAIN_TAKEOVER_MS : DRAIN_FIRST_START_MS)]),
+    ]);
     if (signal.aborted) return;
     server.setServing(true);
     this.watchOutbox();
@@ -274,6 +304,7 @@ export class SharedSession {
   private async stopHost(): Promise<void> {
     this.accepting = false;
     this.mayMerge = false;
+    this.workers.endLead();
     for (const end of this.endings.splice(0)) end();
     this.options.server.setServing(false);
     const others = (this.coordinator.hostLink?.windows().length ?? 1) > 1;
@@ -401,6 +432,7 @@ export class SharedSession {
 
   private connect(): SessionConnection {
     const link = new ReplicaLink(this.hub);
+    for (const [method, run] of this.windowRequests) link.handle(method, run);
     link.onMessage((message) => { if (message.type === 'windowInfo') this.setWindows(message.windows); });
     const result = loadOrCreateWindowKey(this.options.commonDir)
       .then((key) => link.connect(`ws://127.0.0.1:${this.options.port}/session`, key, this.window))
@@ -421,6 +453,7 @@ export class SharedSession {
     setPortBusy(false);
     this.journal.follow(link).catch(warn('follow the events of the host window'));
     link.request(IMPORT_LEGACY, this.options.legacySource()).catch(warn('offer the old data of this editor'));
+    this.workers.follow(link);
     for (const data of this.unsent.splice(0)) link.send({ type: 'event', name: AGENT_EVENT, data });
   }
 

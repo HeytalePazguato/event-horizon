@@ -18,9 +18,10 @@ function makeFile(partial: Partial<ScannedFile> & Pick<ScannedFile, 'relLabel' |
     tier: partial.tier,
     kind: partial.kind,
     folder: partial.folder ?? '/workspace',
-    project: partial.project,
   };
 }
+
+const PROJECTS = new Map([['/workspace', '/workspace']]);
 
 describe('keyForScannedFile', () => {
   it('prefixes keys with "auto:" so they cannot collide with user/agent keys', () => {
@@ -53,7 +54,7 @@ describe('writeEntriesToStore', () => {
       makeFile({ relLabel: 'CLAUDE.md', tier: 'L1', kind: 'claude' }),
       makeFile({ relLabel: '.claude/rules/foo.md', tier: 'L2', kind: 'rule' }),
     ];
-    writeEntriesToStore(store, files);
+    writeEntriesToStore(store, files, PROJECTS);
     const entries = store.getAllEntries().workspace;
     expect(entries).toHaveLength(2);
     expect(entries.every((e) => e.source === 'auto')).toBe(true);
@@ -66,7 +67,7 @@ describe('writeEntriesToStore', () => {
     writeEntriesToStore(store, [
       makeFile({ relLabel: 'CLAUDE.md', tier: 'L1', kind: 'claude' }),
       makeFile({ relLabel: '.claude/rules/foo.md', tier: 'L2', kind: 'rule' }),
-    ]);
+    ], PROJECTS);
     const entries = store.getAllEntries().workspace;
     const claudeEntry = entries.find((e) => e.key === 'auto:CLAUDE.md');
     const ruleEntry = entries.find((e) => e.key === 'auto:.claude/rules/foo.md');
@@ -82,11 +83,11 @@ describe('writeEntriesToStore', () => {
       'workspace',
       'human',
       'user',
-      undefined, undefined, 'L0', 'user',
+      undefined, undefined, 'L0', 'user', '/workspace',
     );
     writeEntriesToStore(store, [
       makeFile({ relLabel: 'CLAUDE.md', tier: 'L1', kind: 'claude', content: 'scanner content' }),
-    ]);
+    ], PROJECTS);
     const entry = store.getAllEntries().workspace.find((e) => e.key === 'auto:CLAUDE.md');
     expect(entry?.value).toBe('user-authored content');
     expect(entry?.source).toBe('user');
@@ -100,11 +101,11 @@ describe('writeEntriesToStore', () => {
       'workspace',
       'claude-code',
       'agent-42',
-      undefined, undefined, 'L1', 'agent',
+      undefined, undefined, 'L1', 'agent', '/workspace',
     );
     writeEntriesToStore(store, [
       makeFile({ relLabel: 'CLAUDE.md', tier: 'L1', kind: 'claude', content: 'scanner tried this' }),
-    ]);
+    ], PROJECTS);
     const entry = store.getAllEntries().workspace.find((e) => e.key === 'auto:CLAUDE.md');
     expect(entry?.value).toBe('agent wrote this');
     expect(entry?.source).toBe('agent');
@@ -113,10 +114,10 @@ describe('writeEntriesToStore', () => {
   it('overwrites its own auto entries on re-scan (content changes reflected)', () => {
     writeEntriesToStore(store, [
       makeFile({ relLabel: 'CLAUDE.md', tier: 'L1', kind: 'claude', content: 'original' }),
-    ]);
+    ], PROJECTS);
     writeEntriesToStore(store, [
       makeFile({ relLabel: 'CLAUDE.md', tier: 'L1', kind: 'claude', content: 'updated' }),
-    ]);
+    ], PROJECTS);
     const entry = store.getAllEntries().workspace.find((e) => e.key === 'auto:CLAUDE.md');
     expect(entry?.value).toBe('updated');
     expect(entry?.source).toBe('auto');
@@ -128,16 +129,16 @@ describe('deleteScannedEntry', () => {
     const store = new SharedKnowledgeStore();
     writeEntriesToStore(store, [
       makeFile({ relLabel: 'CLAUDE.md', tier: 'L1', kind: 'claude' }),
-    ]);
+    ], PROJECTS);
     expect(store.getAllEntries().workspace).toHaveLength(1);
-    const deleted = deleteScannedEntry(store, 'CLAUDE.md');
+    const deleted = deleteScannedEntry(store, 'CLAUDE.md', '/workspace');
     expect(deleted).toBe(true);
     expect(store.getAllEntries().workspace).toHaveLength(0);
   });
 
   it('returns false when the entry does not exist', () => {
     const store = new SharedKnowledgeStore();
-    expect(deleteScannedEntry(store, 'nonexistent.md')).toBe(false);
+    expect(deleteScannedEntry(store, 'nonexistent.md', '/workspace')).toBe(false);
   });
 
   it('cannot delete user-authored entries that happen to share the auto: prefix', () => {
@@ -149,10 +150,10 @@ describe('deleteScannedEntry', () => {
       'workspace',
       'human',
       'user',
-      undefined, undefined, 'L1', 'user',
+      undefined, undefined, 'L1', 'user', '/workspace',
     );
     // deleteScannedEntry uses authorId='system'; user's authorId='user' — mismatch blocks delete.
-    const deleted = deleteScannedEntry(store, 'CLAUDE.md');
+    const deleted = deleteScannedEntry(store, 'CLAUDE.md', '/workspace');
     expect(deleted).toBe(false);
     expect(store.getAllEntries().workspace).toHaveLength(1);
   });
@@ -192,8 +193,9 @@ describe('importInstructionFiles', () => {
   let store: SharedKnowledgeStore;
   let stop: () => void;
 
-  const entries = (): Record<string, string> =>
-    Object.fromEntries(store.getAllEntries().workspace.map((e) => [e.key, e.value]));
+  /** Contents by folder name and key. */
+  const entries = (): Record<string, string> => Object.fromEntries(store.getAllEntries().workspace
+    .map((e) => [`${path.relative(root, e.projectRoot!).replace(/\\/g, '/')}|${e.key}`, e.value]));
 
   async function until(expected: Record<string, string>): Promise<void> {
     await expect.poll(entries, { timeout: 5000 }).toEqual(expected);
@@ -262,21 +264,15 @@ describe('importInstructionFiles', () => {
     });
   };
 
-  it('keeps the plain key while one folder is open', async () => {
-    open('host', project('a', { 'CLAUDE.md': 'rules of a' }));
-    start();
-    await until({ 'auto:CLAUDE.md': 'rules of a' });
-  });
-
-  it('imports the files of all windows without one replacing another', async () => {
+  it('imports the files of all windows into their own projects', async () => {
     const a = project('a', { 'CLAUDE.md': 'rules of a' });
     const b = project('b', { 'CLAUDE.md': 'rules of b', 'sub/AGENTS.md': 'agents of b' });
     open('host', a);
     start();
-    await until({ 'auto:CLAUDE.md': 'rules of a' });
+    await until({ 'a|auto:CLAUDE.md': 'rules of a' });
 
     open('replica', b);
-    await until({ 'auto:a:CLAUDE.md': 'rules of a', 'auto:b:CLAUDE.md': 'rules of b', 'auto:b:sub/AGENTS.md': 'agents of b' });
+    await until({ 'a|auto:CLAUDE.md': 'rules of a', 'b|auto:CLAUDE.md': 'rules of b', 'b|auto:sub/AGENTS.md': 'agents of b' });
     expect(watching()).toEqual([a, b]);
   });
 
@@ -284,23 +280,46 @@ describe('importInstructionFiles', () => {
     open('host', project('one/app', { 'CLAUDE.md': 'first' }));
     open('replica', project('two/app', { 'CLAUDE.md': 'second' }));
     start();
-    await expect.poll(() => Object.values(entries()).sort(), { timeout: 5000 }).toEqual(['first', 'second']);
-    for (const key of Object.keys(entries())) expect(key).toMatch(/^auto:app~[0-9a-f]{6}:CLAUDE\.md$/);
+    await until({ 'one/app|auto:CLAUDE.md': 'first', 'two/app|auto:CLAUDE.md': 'second' });
+  });
+
+  it('gives the rules in the root folder tier L2', async () => {
+    open('host', project('a', { '.claude/rules/AGENTS.md': 'scoped', 'AGENTS.md': 'general' }));
+    start();
+    await until({ 'a|auto:.claude/rules/AGENTS.md': 'scoped', 'a|auto:AGENTS.md': 'general' });
+    const tiers = Object.fromEntries(store.getAllEntries().workspace.map((e) => [e.key, e.tier]));
+    expect(tiers).toEqual({ 'auto:.claude/rules/AGENTS.md': 'L2', 'auto:AGENTS.md': 'L1' });
+  });
+
+  it('imports a worktree for its main repository, whose own files win', async () => {
+    const main = project('main', { 'CLAUDE.md': 'rules of main' });
+    fs.mkdirSync(path.join(main, '.git', 'worktrees', 'wt'), { recursive: true });
+    const worktree = project('wt', {
+      'CLAUDE.md': 'rules of the worktree',
+      '.git': `gitdir: ${path.join(main, '.git', 'worktrees', 'wt')}`,
+    });
+    open('host', worktree);
+    start();
+    await until({ 'main|auto:CLAUDE.md': 'rules of the worktree' });
+
+    open('replica', main);
+    await until({ 'main|auto:CLAUDE.md': 'rules of main' });
   });
 
   it('stops watching a closed folder and keeps its entries', async () => {
     const a = project('a', { 'CLAUDE.md': 'rules of a' });
+    const all = { 'a|auto:CLAUDE.md': 'rules of a', 'b|auto:CLAUDE.md': 'rules of b' };
     open('host', a);
     open('replica', project('b', { 'CLAUDE.md': 'rules of b' }));
     start();
-    await until({ 'auto:a:CLAUDE.md': 'rules of a', 'auto:b:CLAUDE.md': 'rules of b' });
+    await until(all);
 
     registry.remove('replica');
-    await until({ 'auto:CLAUDE.md': 'rules of a', 'auto:b:CLAUDE.md': 'rules of b' });
     expect(watching()).toEqual([a]);
     // Each folder is watched once, also when the windows change again.
     open('second', a);
     expect(watchers).toHaveLength(2);
+    expect(entries()).toEqual(all);
   });
 
   it('follows changes of files in the folder of another window', async () => {
@@ -309,17 +328,17 @@ describe('importInstructionFiles', () => {
     open('host', a);
     open('replica', b);
     start();
-    await until({ 'auto:a:CLAUDE.md': 'rules of a' });
+    await until({ 'a|auto:CLAUDE.md': 'rules of a' });
     const ofB = watchers.find((w) => w.folder === b)!;
     const file = path.join(b, 'CLAUDE.md');
 
     fs.writeFileSync(file, 'new');
     ofB.create(file);
-    await until({ 'auto:a:CLAUDE.md': 'rules of a', 'auto:b:CLAUDE.md': 'new' });
+    await until({ 'a|auto:CLAUDE.md': 'rules of a', 'b|auto:CLAUDE.md': 'new' });
 
     fs.rmSync(file);
     ofB.delete(file);
-    await until({ 'auto:a:CLAUDE.md': 'rules of a' });
+    await until({ 'a|auto:CLAUDE.md': 'rules of a' });
 
     stop();
     expect(watching()).toEqual([]);
