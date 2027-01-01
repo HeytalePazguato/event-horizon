@@ -492,6 +492,44 @@ describe('EventHorizonDB', () => {
     });
   });
 
+  describe('search', () => {
+    const ids = (events: AgentEvent[]): string[] => events.map((e) => e.id);
+    const add = (id: string, timestamp: number, payload: Record<string, unknown>, workspace?: string): void => {
+      db.insertEvent(makeEvent({ id, timestamp, payload }), workspace);
+    };
+
+    it('looks through all events, not only the newest', () => {
+      add('old', 1, { command: 'needle' });
+      for (let i = 0; i < 200; i++) add(`new-${i}`, 10 + i, { command: 'hay' });
+      expect(ids(db.searchEvents('needle', 5))).toEqual(['old']);
+    });
+
+    it('wants all words in any order and case, and takes signs as they are', () => {
+      add('both', 1, { command: 'Run TESTS 100% of a_b' });
+      add('one', 2, { command: 'run 1000 of aXb' });
+      expect(ids(db.searchEvents('tests run'))).toEqual(['both']);
+      expect(ids(db.searchEvents('100%'))).toEqual(['both']);
+      expect(ids(db.searchEvents('a_b'))).toEqual(['both']);
+    });
+
+    it('finds the path of a Windows file', () => {
+      add('file', 1, { filePath: 'C:\\Work\\shop\\index.ts' });
+      expect(ids(db.searchEvents('C:\\Work\\shop'))).toEqual(['file']);
+    });
+
+    it('applies the folders before the limit, and knows the folders of the rest', () => {
+      add('a', 1, { x: 'needle' }, '/a');
+      add('none', 2, { x: 'needle' });
+      for (let i = 0; i < 10; i++) add(`b${i}`, 3 + i, { x: 'needle' }, '/b');
+      expect(ids(db.searchEvents('needle', { workspaces: ['/a'], limit: 1 }))).toEqual(['a']);
+      expect(ids(db.searchEvents('needle', { workspaces: [null], limit: 1 }))).toEqual(['none']);
+      expect(db.searchEvents('needle', { workspaces: [] })).toEqual([]);
+      expect(db.eventWorkspaces()).toEqual(['/a', '/b', null]);
+      expect(db.searchWorkspaces('needle', { workspaces: ['/b', null] }).sort()).toEqual(['/b', null].sort());
+      expect(db.searchWorkspaces('nothing')).toEqual([]);
+    });
+  });
+
   describe('getDbSizeBytes', () => {
     it('does not reset the dirty flag', () => {
       db.insertEvent(makeEvent());

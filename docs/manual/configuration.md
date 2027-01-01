@@ -3,7 +3,7 @@
 Every Event Horizon setting, grouped by area. Settings live under the **Event Horizon** section of VS Code Settings (++ctrl+comma++ → search "Event Horizon"), or you can edit `settings.json` directly.
 
 !!! tip "Workspace vs. user settings"
-    Most settings work at either the user level (all projects) or the workspace level (one project). File-locking changes need a hook reinstall, noted per setting.
+    Most settings work at either the user level (all projects) or the workspace level (one project); exceptions are noted. File-locking changes need a hook reinstall, noted per setting.
 
 !!! info "Several windows"
     All windows share [one session](windows-and-projects.md). Settings that act on the whole session count as set in the window that hosts it, so keep the same values in all your editors.
@@ -99,6 +99,14 @@ When an orchestrator [spawns a worker](orchestration.md#spawning-workers), how t
 - `background` — leave it in the background
 - `focus` — focus it immediately
 - `focus-on-interaction` — focus it only when the worker needs your input
+
+### eventHorizon.verifyCommands.ask
+
+**Type:** boolean &middot; **Default:** `true` &middot; **User settings only**
+
+Ask before a [verify command](orchestration.md#verify-commands) of a plan runs for the first time in a project. Turn it off only for unattended runs with plans that you trust: every agent can then run any command through a plan.
+
+The setting works only in your user settings. A value in the settings of a workspace is ignored, so a repository cannot turn the questions off. With several editors, the value of the editor that hosts the [shared session](windows-and-projects.md) counts.
 
 ### eventHorizon.roles.custom
 

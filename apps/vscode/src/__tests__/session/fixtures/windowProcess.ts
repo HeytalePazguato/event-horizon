@@ -21,6 +21,7 @@ import { StateHolder, type SharedManagers } from '../../../session/slices';
 import type { SessionSnapshot } from '../../../session/stateHub';
 import { readMedals, WebviewBus } from '../../../session/webviewBus';
 import { serveTabs } from '../../../webviewProvider';
+import { NO_VERIFY_APPROVALS } from '../../../verifyApprovals';
 
 export interface WindowConfig {
   windowId: string;
@@ -139,6 +140,7 @@ function createWindow(config: WindowConfig) {
     workers: server.spawnRegistry,
     fileActivity: server.fileActivityTracker,
     hostMemory: new HostMemory(),
+    verifyApprovals: new StateHolder(NO_VERIFY_APPROVALS),
     medals: new StateHolder(readMedals(null)),
     singularity: new StateHolder<Record<string, unknown> | null>(null),
     signingToken: new StateHolder<string | null>(null),

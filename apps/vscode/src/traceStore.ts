@@ -186,9 +186,19 @@ export class TraceStore {
     return results.slice(-limit);
   }
 
-  /** Aggregate: % time in each span type for an agent (or all). */
-  getAggregate(agentId?: string): Record<string, number> {
-    let filtered = this.spans.items;
+  /** All finished spans, oldest first. */
+  finished(): readonly TraceSpan[] {
+    return this.spans.items;
+  }
+
+  /** Spans that have not ended yet. */
+  open(): Array<Pick<TraceSpan, 'agentId' | 'spanType' | 'metadata'>> {
+    return [...this.openSpans].map(([, span]) => span);
+  }
+
+  /** Aggregate: % time in each span type for an agent (or all), or in the given spans. */
+  getAggregate(agentId?: string, spans: readonly TraceSpan[] = this.spans.items): Record<string, number> {
+    let filtered = spans;
     if (agentId) {
       filtered = filtered.filter((s) => s.agentId === agentId);
     }

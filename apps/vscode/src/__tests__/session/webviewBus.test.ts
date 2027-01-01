@@ -34,6 +34,7 @@ import { TokenAnalyzer } from '../../tokenAnalyzer';
 import { TraceStore } from '../../traceStore';
 import { serveTabs } from '../../webviewProvider';
 import { WorktreeManager } from '../../worktreeManager';
+import { NO_VERIFY_APPROVALS } from '../../verifyApprovals';
 
 vi.setConfig({ testTimeout: 20_000, hookTimeout: 20_000 });
 
@@ -71,6 +72,7 @@ function createManagers(): SharedManagers {
     workers: new SpawnRegistry(),
     fileActivity: new FileActivityTracker(),
     hostMemory: new HostMemory(),
+    verifyApprovals: new StateHolder(NO_VERIFY_APPROVALS),
     medals: new StateHolder(readMedals(null)),
     singularity: new StateHolder<Record<string, unknown> | null>(null),
     signingToken: new StateHolder<string | null>(null),
@@ -181,6 +183,23 @@ describe('tabs of several windows', () => {
     expect(write.map((spy) => spy.mock.calls.length)).toEqual([1, 0, 0]);
     expect(host.managers.knowledge.read('k')).toHaveLength(1);
     await until(() => two.managers.knowledge.read('k').length === 1, 'the replicated entry');
+  });
+
+  it('list the allowed verify commands, and take one back', async () => {
+    const { host, two, all } = await createSession();
+    const project = path.resolve('/work/alpha');
+    host.managers.verifyApprovals.set({ always: [{ project, command: 'pnpm test\u202e' }, { project, command: 'pnpm lint' }], next: [] });
+    for (const window of all) {
+      await until(() => window.count('verify-approvals-update') === 1, 'the list');
+      expect((window.last('verify-approvals-update')!.approvals as Array<{ shown: string }>)[0].shown).toContain('pnpm test<U+202E>');
+    }
+    two.act({ type: 'verify-approval-remove', project, command: 'pnpm test\u202e' });
+    for (const window of all) {
+      await until(() => window.count('verify-approvals-update') === 2, 'the shorter list');
+      expect(window.last('verify-approvals-update')!.approvals).toMatchObject([{ project, command: 'pnpm lint' }]);
+    }
+    two.openTab();
+    await until(() => two.count('verify-approvals-update') === 3, 'the list in a new tab');
   });
 
   it('change in all of them when one assigns an entry, and only that one gets the result', async () => {

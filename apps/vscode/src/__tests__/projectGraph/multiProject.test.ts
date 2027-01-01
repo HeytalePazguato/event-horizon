@@ -36,6 +36,7 @@ import { SpawnRegistry } from '../../spawnRegistry';
 import { TokenAnalyzer } from '../../tokenAnalyzer';
 import { TraceStore } from '../../traceStore';
 import { serveTabs } from '../../webviewProvider';
+import { NO_VERIFY_APPROVALS } from '../../verifyApprovals';
 
 vi.setConfig({ testTimeout: 20_000 });
 
@@ -90,6 +91,7 @@ function createManagers(): HostManagers {
     workers: new SpawnRegistry(),
     fileActivity: new FileActivityTracker(),
     hostMemory: new HostMemory(),
+    verifyApprovals: new StateHolder(NO_VERIFY_APPROVALS),
     medals: new StateHolder(readMedals(null)),
     singularity: new StateHolder<Record<string, unknown> | null>(null),
   };

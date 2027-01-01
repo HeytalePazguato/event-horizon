@@ -34,6 +34,23 @@ A **plan** is a structured breakdown of work: a set of tasks, each with dependen
 
 Plans live in the [Operations Dashboard → Plans tab](operations-dashboard.md#plans-kanban) as a Kanban board with a dependency DAG. They're created and managed through skills and [MCP tools](mcp-tools.md#plans-and-tasks) — you don't hand-edit them.
 
+### Verify commands
+
+The text of a verify command comes from the plan file, which can be part of a repository of somebody else. So Event Horizon asks before it runs a command for the first time in a project:
+
+| Answer | What happens |
+|--------|--------------|
+| **Run Once** | The command runs for this call. The next call asks again |
+| **Always Allow** | This exact text runs in this project without a question. A changed text asks again |
+| **Refuse** | The command does not run. The agent is told, and the task keeps its status |
+
+- The question appears in the window that has the project of the plan open, otherwise in the window that hosts the [shared session](windows-and-projects.md).
+- A long command, one with several lines or one with unusual characters is opened in a tab first. Each line has a number, and characters that are invisible or look like others are shown by their code, for example `<U+202E>`.
+- Without an answer, the agent gets an error after 30 seconds and can go on with other work. The question stays open, and your answer counts for the next call of `eh_verify_task` within a day.
+- The command runs in the project folder. Tokens, keys and passwords in environment variables with usual names, such as `GITHUB_TOKEN`, are not passed on. Apart from that it can do all that you can do, so read it first.
+
+Allowed commands are listed in the settings window of the tab, where you can remove them. For unattended runs, turn the questions off with [`eventHorizon.verifyCommands.ask`](configuration.md#eventhorizonverifycommandsask).
+
 ### Plan scope
 
 - **Workspace knowledge** persists across sessions and plans.

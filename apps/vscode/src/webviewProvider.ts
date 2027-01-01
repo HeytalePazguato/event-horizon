@@ -13,6 +13,9 @@ import { runSetupCopilotHooks, isCopilotHooksInstalled, removeCopilotHooks } fro
 import { setupCursorHooks, isCursorHooksInstalled, removeCursorHooks, registerCursorMcpServer } from './setupCursorHooks.js';
 import type { SkillInfo } from './skillScanner.js';
 import { EventSearchEngine } from './eventSearch.js';
+import { commandDocument } from './verifyCommand.js';
+import { mustAskBeforeVerify, setAskBeforeVerify } from './verifyQuestion.js';
+import { takeBackApproval } from './verifyApprovals.js';
 import type { HostManagers, HostServices } from './hostServices.js';
 import type { PlanBoard } from './planBoard.js';
 import type { RoleDefinition } from './roleManager.js';
@@ -220,6 +223,7 @@ function readVscodeConfig(): {
   animationSpeed: number;
   fileLockingEnabled: boolean;
   worktreeIsolation: boolean;
+  askBeforeVerify: boolean;
   viewMode: 'universe' | 'operations';
   planShowAllColumns: boolean;
   fontSize: 'small' | 'default' | 'large';
@@ -238,6 +242,7 @@ function readVscodeConfig(): {
     animationSpeed: cfg.get<number>('animationSpeed', 1.0),
     fileLockingEnabled: cfg.get<boolean>('fileLockingEnabled', false),
     worktreeIsolation: cfg.get<boolean>('worktreeIsolation', false),
+    askBeforeVerify: mustAskBeforeVerify(),
     viewMode: cfg.get<'universe' | 'operations'>('defaultView', 'universe'),
     planShowAllColumns: cfg.get<boolean>('planShowAllColumns', false),
     fontSize: cfg.get<'small' | 'default' | 'large'>('fontSize', 'default'),
@@ -251,6 +256,7 @@ async function writeVscodeConfig(msg: {
   animationSpeed?: number;
   fileLockingEnabled?: boolean;
   worktreeIsolation?: boolean;
+  askBeforeVerify?: boolean;
   viewMode?: 'universe' | 'operations';
   planShowAllColumns?: boolean;
   fontSize?: 'small' | 'default' | 'large';
@@ -268,6 +274,7 @@ async function writeVscodeConfig(msg: {
   if (msg.worktreeIsolation !== undefined) {
     await cfg.update('worktreeIsolation', msg.worktreeIsolation, vscode.ConfigurationTarget.Global);
   }
+  if (typeof msg.askBeforeVerify === 'boolean') await setAskBeforeVerify(msg.askBeforeVerify);
   if (msg.viewMode !== undefined) {
     await cfg.update('defaultView', msg.viewMode, vscode.ConfigurationTarget.Global);
   }
@@ -530,7 +537,7 @@ export function serveTabs(
   managers: HostManagers,
   services: Pick<HostServices, 'database' | 'databaseProblem' | 'periodicUpdates' | 'graphs' | 'projectOfWindow' | 'openProjects' | 'onProjectsChange'>,
 ): void {
-  const { agents, metrics, costs, plans, roles, profiles, knowledge, workers, medals, singularity } = managers;
+  const { agents, metrics, costs, plans, roles, profiles, knowledge, workers, medals, singularity, verifyApprovals } = managers;
 
   // ── Content ──
 
@@ -566,6 +573,12 @@ export function serveTabs(
     // Agents get roles when they are spawned, or claim them through a tool.
     agentRoleMap: { ...roles.getAgentIdToRoleMap(), ...workers.getAgentRoleMap() },
   });
+
+  const approvalsUpdate = (): SharedMessage => ({
+    type: 'verify-approvals-update',
+    approvals: verifyApprovals.get().always.map(({ project, command }) => ({ project, command, shown: commandDocument(command) })),
+  });
+  verifyApprovals.onChange(() => bus.publish(approvalsUpdate()));
 
   const connectedAgents = async (): Promise<SharedMessage> => ({ type: 'connected-agents', agentTypes: await getConnectedAgentTypes() });
 
@@ -606,6 +619,7 @@ export function serveTabs(
     sendProjects(windowId).catch(projectsFailed);
     reply(orchestratorUpdate());
     reply(rolesUpdate());
+    reply(approvalsUpdate());
     const all = plans.getAllPlans();
     const shown = (planId && plans.getPlan(planId)) || all.find((p) => p.status === 'active') || all[0];
     if (shown) reply(plansUpdate(planView(shown)));
@@ -872,6 +886,9 @@ export function serveTabs(
         reply({ type: 'knowledge-assign-result', key, target, result: knowledge.assignEntry(key, target, from) });
         return;
       }
+      case 'verify-approval-remove':
+        if (text(message.project) && text(message.command)) takeBackApproval(verifyApprovals, { project: message.project as string, command: message.command as string });
+        return;
       case 'search-events':
         reply(searchEvents(message));
         return;

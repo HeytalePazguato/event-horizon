@@ -14,6 +14,8 @@ import { RoleManager } from '../roleManager.js';
 import { AgentProfiler } from '../agentProfiler.js';
 import { SharedKnowledgeStore } from '../sharedKnowledge.js';
 import { ProjectGraphLifecycle } from '../projectGraph/lifecycle.js';
+import { EventHorizonDB } from '../persistence.js';
+import { EventSearchEngine } from '../eventSearch.js';
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -311,14 +313,9 @@ describe('FileActivityTracker', () => {
     for (let i = 0; i < 5; i++) {
       tracker.record({ filePath: `f${i}.ts`, agentId: 'a1', agentName: 'A', action: 'read', timestamp: i });
     }
-    expect(tracker.query(undefined, 100)).toHaveLength(3);
-  });
-
-  it('respects limit param', () => {
-    for (let i = 0; i < 10; i++) {
-      fileActivityTracker.record({ filePath: `f${i}.ts`, agentId: 'a1', agentName: 'A', action: 'read', timestamp: i });
-    }
-    expect(fileActivityTracker.query(undefined, 5)).toHaveLength(5);
+    expect(tracker.query().map((e) => e.filePath)).toEqual(['f4.ts', 'f3.ts', 'f2.ts']);
+    expect(tracker.query(['F3.ts'])).toHaveLength(1);
+    expect(tracker.query(undefined, 4)).toHaveLength(1);
   });
 });
 
@@ -1339,15 +1336,19 @@ describe('plan tools with two projects', () => {
     });
 
     it('is not found in the saved events of other agents', async () => {
-      const event = (id: string, payload: Json) => ({ id, agentId: 'agent-b', payload });
-      server.setEventSearch({
-        search: () => [
-          event('call', { toolName: 'mcp__event-horizon__eh_write_shared' }),
-          event('content', { toolName: 'x', properties: { part: { tool: 'event-horizon_eh_read_shared', state: { output: 'secret of b' } } } }),
-        ],
-      });
-      const r = await t('eh_search_events', { agent_id: 'agent-a', query: 'x' });
-      expect(r.events.map((e: Json) => e.id)).toEqual(['call']);
+      const db = await EventHorizonDB.create();
+      const store = (id: string, payload: Json) =>
+        db.insertEvent({ id, agentId: 'agent-b', agentName: 'B', agentType: 'opencode', type: 'tool.call', timestamp: 1, payload }, rootB);
+      store('call', { toolName: 'mcp__event-horizon__eh_write_shared' });
+      store('content', { toolName: 'x', properties: { part: { tool: 'event-horizon_eh_read_shared', state: { output: 'secret of b' } } } });
+      server.setEventSearch(new EventSearchEngine(db));
+      for (const query of ['shared', 'secret', 'opencode', 'tool.call']) {
+        const r = await t('eh_search_events', { agent_id: 'agent-a', query, project: rootB, full: true });
+        expect(JSON.stringify(r)).not.toContain('secret of b');
+      }
+      expect((await t('eh_search_events', { agent_id: 'agent-a', query: 'shared', project: rootB })).count).toBe(1);
+      expect((await t('eh_search_events', { agent_id: 'agent-a', query: 'secret' })).note).toBeUndefined();
+      db.close();
     });
   });
 
@@ -1364,6 +1365,9 @@ describe('plan tools with two projects', () => {
     fs.writeFileSync(path.join(rootB, 'check.js'), '');
     const b = seed(rootB, 'Plan B', 'agent-b', 'worker');
     b.tasks[1].verifyCommand = 'node check.js';
+    // Without a way to ask, nothing runs.
+    expect((await t('eh_verify_task', { agent_id: 'agent-b', task_id: '1.2' })).error).toContain('cannot ask');
+    (server as unknown as { deps: McpServerDeps }).deps.permitVerify = async () => ({ allowed: true });
     expect((await t('eh_verify_task', { agent_id: 'agent-b', task_id: '1.2' })).verified).toBe(true);
   });
 });

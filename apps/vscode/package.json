@@ -136,6 +136,13 @@
           "description": "Enable git worktree isolation for spawned agents. Each agent gets its own copy of the repository — eliminates file conflicts entirely. Works with any git host (GitHub, GitLab, Bitbucket). Disable if you don't want extra branches.",
           "order": 2
         },
+        "eventHorizon.verifyCommands.ask": {
+          "type": "boolean",
+          "default": true,
+          "scope": "machine",
+          "markdownDescription": "Ask before a verify command of a plan runs for the first time in a project. The text of the command comes from the plan file, which can be part of a repository of somebody else. Turn this off only for unattended runs with plans that you trust. Counts only in your user settings, not in those of a workspace.",
+          "order": 2
+        },
         "eventHorizon.animationSpeed": {
           "type": "number",
           "default": 1,

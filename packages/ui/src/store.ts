@@ -11,7 +11,7 @@ import { create } from 'zustand';
 // Re-export all types from the shared types module
 export type {
   LogEntry, SkillInfo, MarketplaceEntry, MarketplaceSkillResult,
-  AgentVisualConfig, VisualAgentType, VisualSettings,
+  AgentVisualConfig, VisualAgentType, VisualSettings, VerifyApproval,
   FileActivity, FileAgentActivity, ToastEntry, SingularityStats, TimelineEntry,
   CreateSkillRequest,
 } from './stores/types.js';

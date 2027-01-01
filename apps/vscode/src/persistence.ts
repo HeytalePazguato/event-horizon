@@ -109,6 +109,21 @@ export interface EventQueryOptions {
   offset?: number;
 }
 
+export interface EventSearchOptions {
+  agentId?: string;
+  type?: string;
+  since?: number;
+  /** Working folders as stored with the events; null stands for events without one. */
+  workspaces?: Array<string | null>;
+  /** Leaves out tool calls that were saved with shared knowledge in their input or output. */
+  hideKnowledge?: boolean;
+  limit?: number;
+  offset?: number;
+}
+
+/** More words than this do not make a search more exact. */
+const MAX_SEARCH_WORDS = 12;
+
 // ── Schema ─────────────────────────────────────────────────────────────────
 
 const SCHEMA_SQL = `
@@ -280,6 +295,44 @@ export function databaseBytes(db: Database): number {
   return pragma('page_count') * pragma('page_size');
 }
 
+interface SearchClause {
+  where: string;
+  params: SqlValue[];
+}
+
+/** Each word must occur in the payload, the agent's name or the event type. */
+function wordsClause(query: string): SearchClause {
+  const words = query.split(/\s+/).filter(Boolean).slice(0, MAX_SEARCH_WORDS);
+  return {
+    where: words.map(() => `(payload LIKE ? ESCAPE '^' OR agent_name LIKE ? ESCAPE '^' OR type LIKE ? ESCAPE '^')`).join(' AND ') || '1',
+    // Payloads are stored as JSON, which writes the backslashes of a Windows path twice.
+    params: words.flatMap((word) => Array<string>(3).fill(`%${JSON.stringify(word).slice(1, -1).replace(/[%_^]/g, '^$&')}%`)),
+  };
+}
+
+/** The cheap conditions come first, because SQLite checks them in this order. */
+function searchClause(match: SearchClause, opts: EventSearchOptions): SearchClause {
+  const where: string[] = [];
+  const params: SqlValue[] = [];
+  if (opts.agentId) { where.push('agent_id = ?'); params.push(opts.agentId); }
+  if (opts.type) { where.push('type = ?'); params.push(opts.type); }
+  if (opts.since) { where.push('timestamp >= ?'); params.push(opts.since); }
+  if (opts.workspaces) {
+    where.push(`(workspace IN (SELECT value FROM json_each(?))${opts.workspaces.includes(null) ? ' OR workspace IS NULL' : ''})`);
+    params.push(JSON.stringify(opts.workspaces));
+  }
+  where.push(match.where);
+  params.push(...match.params);
+  if (opts.hideKnowledge) {
+    const names = ['read_shared', 'write_shared', 'get_shared_summary'].map((name) => `%eh^_${name.replace(/_/g, '^_')}%`);
+    const contains = (text: string): string => names.map(() => `${text} LIKE ? ESCAPE '^'`).join(' OR ');
+    // The name of the tool alone is no content.
+    where.push(`NOT (payload LIKE '%eh^_%^_shared%' ESCAPE '^' AND (${contains("json_remove(payload, '$.toolName')")}))`);
+    params.push(...names);
+  }
+  return { where: where.join(' AND '), params };
+}
+
 /** Rows per step of `copyEventsFrom`; a step takes well under 100 ms. */
 const COPY_BATCH_ROWS = 1000;
 
@@ -441,8 +494,12 @@ export class EventHorizonDB {
                  ORDER BY timestamp DESC
                  LIMIT ? OFFSET ?`;
 
+    return this.readEvents(sql, [...params, limit, offset]);
+  }
+
+  private readEvents(sql: string, params: SqlValue[]): AgentEvent[] {
     const stmt = this.db.prepare(sql);
-    stmt.bind([...params, limit, offset]);
+    stmt.bind(params);
 
     const results: AgentEvent[] = [];
     while (stmt.step()) {
@@ -464,46 +521,44 @@ export class EventHorizonDB {
     return results;
   }
 
-  searchEvents(query: string, limit = 50): AgentEvent[] {
+  /** The newest events that contain all words of the query, in any order and case. */
+  searchEvents(query: string, options: number | EventSearchOptions = {}): AgentEvent[] {
+    const opts = typeof options === 'number' ? { limit: options } : options;
+    const run = (match: SearchClause): AgentEvent[] => {
+      const { where, params } = searchClause(match, opts);
+      return this.readEvents(
+        `SELECT id, type, agent_id, agent_name, agent_type, timestamp, payload, workspace, category
+         FROM events WHERE ${where} ORDER BY timestamp DESC LIMIT ? OFFSET ?`,
+        [...params, opts.limit ?? 50, opts.offset ?? 0],
+      );
+    };
     if (this.ftsEnabled) {
-      // FTS5 full-text search
-      const sql = `SELECT e.id, e.type, e.agent_id, e.agent_name, e.agent_type, e.timestamp, e.payload, e.workspace, e.category
-                   FROM events e
-                   JOIN events_fts fts ON e.id = fts.id
-                   WHERE events_fts MATCH ?
-                   ORDER BY e.timestamp DESC
-                   LIMIT ?`;
       try {
-        const stmt = this.db.prepare(sql);
-        stmt.bind([query, limit]);
-
-        const results: AgentEvent[] = [];
-        while (stmt.step()) {
-          const row = stmt.getAsObject();
-          results.push({
-            id: row['id'] as string,
-            type: row['type'] as AgentEvent['type'],
-            agentId: row['agent_id'] as string,
-            agentName: (row['agent_name'] as string) ?? '',
-            agentType: (row['agent_type'] as string) as AgentEvent['agentType'],
-            timestamp: row['timestamp'] as number,
-            payload: JSON.parse(row['payload'] as string),
-            workspace: (row['workspace'] as string) ?? undefined,
-            category: (row['category'] as string) ?? undefined,
-          });
-        }
-        stmt.free();
-        return results;
-      } catch {
-        // FTS query syntax error — fall back to LIKE search
-      }
+        return run({ where: 'id IN (SELECT id FROM events_fts WHERE events_fts MATCH ?)', params: [query] });
+      } catch { /* the query is not valid in the syntax of FTS */ }
     }
+    return run(wordsClause(query));
+  }
 
-    // Fallback: LIKE-based search on payload
-    return this.queryEvents({ limit }).filter((e) => {
-      const payloadStr = JSON.stringify(e.payload).toLowerCase();
-      return payloadStr.includes(query.toLowerCase());
-    });
+  /** The working folders of all events that `searchEvents` would find without a limit. */
+  searchWorkspaces(query: string, opts: EventSearchOptions = {}): Array<string | null> {
+    const { where, params } = searchClause(wordsClause(query), opts);
+    const rows = this.db.exec(`SELECT DISTINCT workspace FROM events WHERE ${where}`, params)[0]?.values ?? [];
+    return rows.map(([folder]) => folder as string | null);
+  }
+
+  /** The working folders of all events; null if some have none. Reads only the index, one step for each folder. */
+  eventWorkspaces(): Array<string | null> {
+    this.flushSync();
+    const rows = this.db.exec(
+      `WITH RECURSIVE folder(name) AS (
+         SELECT MIN(workspace) FROM events
+         UNION ALL SELECT (SELECT MIN(workspace) FROM events WHERE workspace > folder.name) FROM folder WHERE folder.name IS NOT NULL
+       )
+       SELECT name FROM folder WHERE name IS NOT NULL
+       UNION ALL SELECT NULL WHERE EXISTS (SELECT 1 FROM events WHERE workspace IS NULL)`,
+    )[0]?.values ?? [];
+    return rows.map(([folder]) => folder as string | null);
   }
 
   /**

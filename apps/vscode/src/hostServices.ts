@@ -1046,16 +1046,18 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
     };
     const toolName = (payload?.toolName as string) ?? 'unknown';
     const taskName = (payload?.taskId as string) ?? 'task';
+    // The folder tells later to which project a span belongs.
+    const cwd = cwdOf(event);
     if (type === 'tool.call') {
-      traces.startSpan('tool_call', toolName, agentId, agentId, { toolName, filePath: payload?.filePath, isSkill: payload?.isSkill });
+      traces.startSpan('tool_call', toolName, agentId, agentId, { toolName, filePath: payload?.filePath, isSkill: payload?.isSkill, cwd });
     } else if (type === 'tool.result') {
       end('tool_call', toolName, { result: 'completed' });
     } else if (type === 'task.start') {
-      traces.startSpan('task', taskName, agentId, agentId, { isSubagent: payload?.isSubagent });
+      traces.startSpan('task', taskName, agentId, agentId, { isSubagent: payload?.isSubagent, cwd });
     } else if (type === 'task.complete' || type === 'task.fail') {
       end('task', taskName, { status: type === 'task.complete' ? 'completed' : 'failed' });
     } else if (type === 'agent.spawn') {
-      traces.startSpan('agent_session', event.agentName, agentId, agentId, { agentType: event.agentType, cwd: payload?.cwd });
+      traces.startSpan('agent_session', event.agentName, agentId, agentId, { agentType: event.agentType, cwd });
     } else if (type === 'agent.idle' || type === 'agent.terminate') {
       end('agent_session', event.agentName, { reason: type });
     }
@@ -1102,8 +1104,10 @@ export function createHostServices(deps: HostServiceDeps): HostServices {
     const filePath = event.payload?.filePath as string | undefined;
     if (event.type !== 'tool.call' || !filePath) return;
     const toolName = event.payload?.toolName as string;
+    const cwd = cwdOf(event);
     fileActivity.record({
-      filePath,
+      filePath: path.isAbsolute(filePath) || !cwd ? filePath : path.resolve(cwd, filePath),
+      ...(cwd && { cwd }),
       agentId: event.agentId,
       agentName: event.agentName,
       action: !WRITE_TOOLS.has(toolName) ? 'read' : toolName.startsWith('Write') ? 'write' : 'edit',

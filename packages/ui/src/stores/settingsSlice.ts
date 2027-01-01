@@ -3,7 +3,7 @@
  * Part of the CommandCenterState store (Phase E — Store Split).
  */
 
-import type { VisualSettings, VisualAgentType, SkillInfo, MarketplaceEntry } from './types.js';
+import type { VerifyApproval, VisualSettings, VisualAgentType, SkillInfo, MarketplaceEntry } from './types.js';
 import { DEFAULT_VISUAL_SETTINGS, DEFAULT_MARKETPLACES } from './types.js';
 
 export interface SettingsSlice {
@@ -32,6 +32,12 @@ export interface SettingsSlice {
   setFileLockingEnabled: (enabled: boolean) => void;
   worktreeIsolation: boolean;
   setWorktreeIsolation: (enabled: boolean) => void;
+  /** Ask before a verify command of a plan runs for the first time in a project. */
+  askBeforeVerify: boolean;
+  setAskBeforeVerify: (enabled: boolean) => void;
+  /** Verify commands that run without a question. */
+  verifyApprovals: VerifyApproval[];
+  setVerifyApprovals: (approvals: VerifyApproval[]) => void;
   fileLocks: Record<string, { agentId: string; agentName: string; acquiredAt: number }>;
   setFileLocks: (locks: Record<string, { agentId: string; agentName: string; acquiredAt: number }>) => void;
   skills: SkillInfo[];
@@ -93,6 +99,10 @@ export function createSettingsSlice(set: SetFn): SettingsSlice {
     setFileLockingEnabled: (enabled) => set(() => ({ fileLockingEnabled: enabled })),
     worktreeIsolation: false,
     setWorktreeIsolation: (enabled) => set(() => ({ worktreeIsolation: enabled })),
+    askBeforeVerify: true,
+    setAskBeforeVerify: (enabled) => set(() => ({ askBeforeVerify: enabled })),
+    verifyApprovals: [],
+    setVerifyApprovals: (approvals) => set(() => ({ verifyApprovals: approvals })),
     fileLocks: {},
     setFileLocks: (locks) => set(() => ({ fileLocks: locks })),
     skills: [],

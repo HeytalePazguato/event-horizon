@@ -352,7 +352,7 @@ const activity = (n: number): FileActivityEntry => ({
 
 const activityActions: Array<(t: FileActivityTracker, pick: (n: number) => number) => void> = [
   (t, pick) => { t.record(activity(pick(50))); },
-  (t, pick) => { t.query(`src/${pick(50)}.ts`); },
+  (t, pick) => { t.query([`src/${pick(50)}.ts`]); },
 ];
 
 describe('FileActivityTracker', () => {
@@ -362,7 +362,7 @@ describe('FileActivityTracker', () => {
     const copy = new FileActivityTracker();
     expectRoundTrip(source, copy);
     expect(copy.query()).toEqual(source.query());
-    expect(copy.query('SRC\\3.ts')).toEqual([activity(3)]);
+    expect(copy.query(['SRC\\3.ts'])).toEqual([activity(3)]);
   });
 
   it('carries only new entries once the list is full', () => {

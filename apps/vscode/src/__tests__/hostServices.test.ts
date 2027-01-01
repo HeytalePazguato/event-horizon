@@ -33,6 +33,7 @@ import { SharedKnowledgeStore } from '../sharedKnowledge';
 import { SpawnRegistry } from '../spawnRegistry';
 import { TokenAnalyzer } from '../tokenAnalyzer';
 import { TraceStore } from '../traceStore';
+import { NO_VERIFY_APPROVALS } from '../verifyApprovals';
 
 const FAKE_TIMERS = { toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] as const };
 const PLAN = '# Plan\n- [ ] 1.1 First [role: implementer]\n- [ ] 1.2 Second\n';
@@ -95,6 +96,7 @@ function createManagers(): HostManagers {
     workers: new SpawnRegistry(),
     fileActivity: new FileActivityTracker(),
     hostMemory: new HostMemory(),
+    verifyApprovals: new StateHolder(NO_VERIFY_APPROVALS),
     medals: new StateHolder(readMedals(null)),
     singularity: new StateHolder<Record<string, unknown> | null>(null),
   };
@@ -832,6 +834,19 @@ describe('several windows', () => {
       expect(managers.agents.getAgent('claude-2')?.cwd).toBe(expected);
       await services.stop();
     }
+  });
+
+  it('records with file activity and trace spans in which folder the agent worked', async () => {
+    const { services, managers } = setup(createManagers(), new EventJournal(), registry(['a'], ['b']));
+    await services.start({ dir });
+    services.onAgentEvent(event('agent.spawn', { cwd: project('b') }, 'claude-b'));
+    services.onAgentEvent(event('tool.call', { toolName: 'Edit', filePath: 'src/x.ts', cwd: project('b') }, 'claude-b'));
+    services.onAgentEvent(event('tool.result', { toolName: 'Edit', cwd: project('b') }, 'claude-b'));
+
+    expect(managers.fileActivity.query()).toMatchObject([{ filePath: path.join(project('b'), 'src', 'x.ts'), cwd: project('b') }]);
+    expect(managers.traces.finished()).toMatchObject([{ name: 'Edit', metadata: { cwd: project('b') } }]);
+    expect(managers.traces.open()).toMatchObject([{ spanType: 'agent_session', metadata: { cwd: project('b') } }]);
+    await services.stop();
   });
 
   async function shipsBetween(windows: WindowRegistry) {

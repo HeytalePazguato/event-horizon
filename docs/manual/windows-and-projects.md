@@ -26,7 +26,7 @@ Windows in **WSL**, in **dev containers** and over **SSH** run on another system
 
 ### Settings
 
-Settings belong to each editor, but some of them act on the whole session. For those, the value of the hosting window counts, for example file locking, budget warning threshold and context window size. Keep them in your user settings, with the same value in every editor.
+Settings belong to each editor, but some of them act on the whole session. For those, the value of the hosting window counts, for example file locking, the questions about verify commands, budget warning threshold and context window size. Keep them in your user settings, with the same value in every editor.
 
 ---
 
@@ -56,6 +56,8 @@ An agent may change a project when:
 
 - it works in that project or in the same workspace, or
 - it orchestrates the plan, or the plan's orchestrator started it or gave it a task in it.
+
+Four tools return only results of the agent's own workspace at first: event search, file activity, traces and cached file reads. If they leave out results of other projects, the answer names these projects. To read one of them, the agent passes its name or folder as `project`.
 
 A refused call returns an error that names the project. To ask for something, send a message with `eh_send_message`. Your own actions in the tab are not restricted.
 

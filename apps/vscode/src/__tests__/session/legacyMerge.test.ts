@@ -32,6 +32,7 @@ import { SpawnRegistry } from '../../spawnRegistry';
 import { TokenAnalyzer } from '../../tokenAnalyzer';
 import { TraceStore } from '../../traceStore';
 import { WorktreeManager } from '../../worktreeManager';
+import { NO_VERIFY_APPROVALS } from '../../verifyApprovals';
 
 /** Every step that changes the disk counts; from step `failFrom` on all of them fail, like after a crash. */
 const disk = vi.hoisted(() => ({
@@ -100,6 +101,7 @@ function createManagers(): SharedManagers {
     workers: new SpawnRegistry(),
     fileActivity: new FileActivityTracker(),
     hostMemory: new HostMemory(),
+    verifyApprovals: new StateHolder(NO_VERIFY_APPROVALS),
     medals: new StateHolder<MedalState>({ unlockedAchievements: [], achievementTiers: {}, achievementCounts: {} }),
     singularity: new StateHolder<Record<string, unknown> | null>(null),
     signingToken: new StateHolder<string | null>(null),

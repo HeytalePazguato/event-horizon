@@ -14,6 +14,7 @@ export function useSettingsPersistence(vscodeApi: { postMessage: (msg: unknown) 
   const viewMode             = useCommandCenterStore((s) => s.viewMode);
   const fileLockingEnabled   = useCommandCenterStore((s) => s.fileLockingEnabled);
   const worktreeIsolation    = useCommandCenterStore((s) => s.worktreeIsolation);
+  const askBeforeVerify      = useCommandCenterStore((s) => s.askBeforeVerify);
   const planShowAllColumns   = useCommandCenterStore((s) => s.planShowAllColumns);
   const fontSize             = useCommandCenterStore((s) => s.fontSize);
 
@@ -54,10 +55,11 @@ export function useSettingsPersistence(vscodeApi: { postMessage: (msg: unknown) 
         viewMode,
         fileLockingEnabled,
         worktreeIsolation,
+        askBeforeVerify,
         planShowAllColumns,
         fontSize,
       });
     }, 500);
     return () => { if (settingsTimerRef.current) clearTimeout(settingsTimerRef.current); };
-  }, [visualSettings, achievementsEnabled, animationSpeed, tourCompleted, viewMode, fileLockingEnabled, worktreeIsolation, planShowAllColumns, fontSize]);
+  }, [visualSettings, achievementsEnabled, animationSpeed, tourCompleted, viewMode, fileLockingEnabled, worktreeIsolation, askBeforeVerify, planShowAllColumns, fontSize]);
 }

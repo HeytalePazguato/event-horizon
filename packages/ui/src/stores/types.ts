@@ -51,6 +51,14 @@ export interface AgentVisualConfig {
 }
 
 export type VisualAgentType = 'claude-code' | 'copilot' | 'opencode' | 'cursor' | 'unknown';
+/** A verify command of a plan that runs without a question. */
+export interface VerifyApproval {
+  project: string;
+  command: string;
+  /** The command with numbered lines and without misleading characters. */
+  shown: string;
+}
+
 export type VisualSettings = Record<VisualAgentType, AgentVisualConfig>;
 
 export const DEFAULT_VISUAL_SETTINGS: VisualSettings = {

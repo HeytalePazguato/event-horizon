@@ -916,7 +916,7 @@ function App() {
           </div>
         </div>
       )}
-      <SettingsModal />
+      <SettingsModal onRemoveVerifyApproval={(project, command) => vscodeApi?.postMessage({ type: 'verify-approval-remove', project, command })} />
       {hoveredAgentId && hoveredAgent && (
         <div style={{ position: 'fixed', left: Math.min(mousePos.x + 14, window.innerWidth - 180), top: Math.min(Math.max(mousePos.y - 60, 8), window.innerHeight - 250), zIndex: 1000, pointerEvents: 'none' }}>
           <Tooltip agentName={hoveredAgent.name} loadPercent={Math.round((hoveredMetrics?.load ?? 0.5) * 100)} activeTask={hoveredAgent.currentTaskId} cwd={hoveredAgent.cwd} />

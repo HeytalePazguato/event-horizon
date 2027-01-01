@@ -7,7 +7,7 @@ export type { BudgetInfo, CommandCenterProps } from './CommandCenter.js';
 export { Tooltip } from './Tooltip.js';
 export type { TooltipProps } from './Tooltip.js';
 export { useCommandCenterStore, clearAllBoostTimers } from './store.js';
-export type { SingularityStats, SkillInfo, MarketplaceEntry, MarketplaceSkillResult, AgentVisualConfig, VisualAgentType, VisualSettings, FileActivity, FileAgentActivity, TimelineEntry } from './store.js';
+export type { SingularityStats, SkillInfo, MarketplaceEntry, MarketplaceSkillResult, AgentVisualConfig, VisualAgentType, VisualSettings, VerifyApproval, FileActivity, FileAgentActivity, TimelineEntry } from './store.js';
 export { groupAgentsByWorkspace } from './utils.js';
 export type { AgentGroup, AgentForGroup } from './utils.js';
 export { DEFAULT_VISUAL_SETTINGS } from './store.js';

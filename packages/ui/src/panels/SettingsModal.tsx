@@ -6,7 +6,7 @@
 
 import type { FC } from 'react';
 import { useCommandCenterStore } from '../store.js';
-import type { VisualAgentType } from '../store.js';
+import type { VerifyApproval, VisualAgentType } from '../store.js';
 import { DEFAULT_VISUAL_SETTINGS } from '../store.js';
 
 const AGENT_TYPES: { key: VisualAgentType; label: string }[] = [
@@ -148,7 +148,51 @@ const SPEED_LABELS: Record<string, string> = {
   '3': '3x',
 };
 
-export const SettingsModal: FC = () => {
+/** Commands that run without a question, each with a button that takes the permission back. */
+export const VerifyApprovalList: FC<{
+  approvals: VerifyApproval[];
+  onRemove?: (project: string, command: string) => void;
+}> = ({ approvals, onRemove }) => {
+  if (approvals.length === 0) return null;
+  return (
+    <div style={{ ...rowStyle, display: 'block' }}>
+      <div style={{ ...labelStyle, marginBottom: 4 }}>Always allowed verify commands</div>
+      <div style={{ maxHeight: 140, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 4 }}>
+        {approvals.map(({ project, command, shown }) => (
+          <div key={`${project}\n${command}`} style={{ display: 'flex', alignItems: 'flex-start', gap: 6 }}>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ color: '#6a8a7a', fontSize: 8, overflowWrap: 'anywhere' }}>{project}</div>
+              <div style={{ color: '#a8c8b0', fontSize: 9, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{shown}</div>
+            </div>
+            <button
+              type="button"
+              onClick={() => onRemove?.(project, command)}
+              style={{
+                padding: '2px 8px',
+                fontSize: 9,
+                color: '#c07a6a',
+                background: 'transparent',
+                border: '1px solid #3a2828',
+                cursor: 'pointer',
+                fontFamily: 'Consolas, monospace',
+                flexShrink: 0,
+              }}
+            >
+              Remove
+            </button>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+};
+
+export interface SettingsModalProps {
+  /** The command asks again before it runs. */
+  onRemoveVerifyApproval?: (project: string, command: string) => void;
+}
+
+export const SettingsModal: FC<SettingsModalProps> = ({ onRemoveVerifyApproval }) => {
   const settingsOpen      = useCommandCenterStore((s) => s.settingsOpen);
   const toggleSettings    = useCommandCenterStore((s) => s.toggleSettings);
   const visualSettings    = useCommandCenterStore((s) => s.visualSettings);
@@ -163,6 +207,9 @@ export const SettingsModal: FC = () => {
   const setFileLockingEnabled = useCommandCenterStore((s) => s.setFileLockingEnabled);
   const worktreeIsolation = useCommandCenterStore((s) => s.worktreeIsolation);
   const setWorktreeIsolation = useCommandCenterStore((s) => s.setWorktreeIsolation);
+  const askBeforeVerify   = useCommandCenterStore((s) => s.askBeforeVerify);
+  const setAskBeforeVerify = useCommandCenterStore((s) => s.setAskBeforeVerify);
+  const verifyApprovals   = useCommandCenterStore((s) => s.verifyApprovals);
   const fontSize          = useCommandCenterStore((s) => s.fontSize);
   const setFontSize       = useCommandCenterStore((s) => s.setFontSize);
 
@@ -383,6 +430,34 @@ export const SettingsModal: FC = () => {
               <span style={{ color: '#4a6a5a', fontSize: 7, fontStyle: 'italic' }}>git worktrees per agent</span>
             </div>
           </div>
+
+          {/* Verify commands */}
+          <div style={rowStyle}>
+            <span style={{ ...labelStyle, color: '#8fc08a', fontSize: 9 }}>Ask Before Verify Commands</span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <button
+                type="button"
+                aria-label="Ask before verify commands"
+                aria-pressed={askBeforeVerify}
+                onClick={() => setAskBeforeVerify(!askBeforeVerify)}
+                style={{
+                  padding: '2px 10px',
+                  fontSize: 9,
+                  color: askBeforeVerify ? '#8fc08a' : '#d4944a',
+                  background: askBeforeVerify ? 'rgba(50,90,60,0.35)' : 'rgba(80,60,20,0.35)',
+                  border: `1px solid ${askBeforeVerify ? '#2a4a3a' : '#8a6a2a'}`,
+                  cursor: 'pointer',
+                  fontFamily: 'Consolas, monospace',
+                  letterSpacing: '0.04em',
+                  textTransform: 'uppercase',
+                }}
+              >
+                {askBeforeVerify ? 'On' : 'Off'}
+              </button>
+              <span style={{ color: '#4a6a5a', fontSize: 7, fontStyle: 'italic' }}>{askBeforeVerify ? 'once per command and project' : 'plans run any command'}</span>
+            </div>
+          </div>
+          <VerifyApprovalList approvals={verifyApprovals} onRemove={onRemoveVerifyApproval} />
 
           {/* Font size selector */}
           <div style={rowStyle}>

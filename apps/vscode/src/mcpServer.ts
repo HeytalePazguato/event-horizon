@@ -20,7 +20,7 @@ import type { SessionStore } from './sessionStore.js';
 import type { HeartbeatManager } from './heartbeatManager.js';
 import type { WorktreeManager } from './worktreeManager.js';
 import type { BudgetManager } from './budgetManager.js';
-import type { TraceStore, SpanType } from './traceStore.js';
+import type { TraceSpan, TraceStore, SpanType } from './traceStore.js';
 import type { ModelTierManager } from './modelTierManager.js';
 import type { TokenAnalyzer } from './tokenAnalyzer.js';
 import type { FileReadCache } from './fileReadCache.js';
@@ -31,11 +31,15 @@ import { normalizeSourceFile, type PlanBoard, type TaskStatus } from './planBoar
 import type { MergeDiff } from './planMerge.js';
 import { queryPlan, taskDetail, type PlanQueryField } from './planQuery.js';
 import { resolvePlanPath, readPlanFile } from './planPathResolver.js';
+import { AnswerBase, eventRows, filePart, fileRows, spanRows } from './compactAnswer.js';
+import type { EventSearchEngine } from './eventSearch.js';
+import type { EventSearchOptions } from './persistence.js';
 import { TOOL_ACCESS, checkAccess, readOnlyError, type Access } from './projectAccess.js';
 import { isInside, pathKey, resolveFormerRoot, resolveProjectRoot, sameRoot } from './projectRoot.js';
 import { WindowRegistry } from './session/windowRegistry.js';
+import { runVerifyCommand } from './verifyCommand.js';
+import type { VerifyPermit, VerifyQuestion } from './verifyApprovals.js';
 import * as vscode from 'vscode';
-import { exec } from 'child_process';
 import { createHash } from 'crypto';
 import * as path from 'path';
 
@@ -71,6 +75,12 @@ const GRAPH_PROJECT_PARAMS = {
 
 const CALLER_CWD_PARAM = {
   cwd: { type: 'string', description: 'Absolute path of your project folder. Needed when several projects are open and your agent_id is unknown.' },
+};
+
+/** For tools that return only results of the caller's workspace unless it names another project. */
+const READ_SCOPE_PARAMS = {
+  ...CALLER_CWD_PARAM,
+  project: { type: 'string', description: 'Name or absolute path of another project, to read it instead of your workspace.' },
 };
 
 export const MCP_TOOLS: McpToolDef[] = [
@@ -125,13 +135,15 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'eh_file_activity',
-    description: 'Get recent file activity across all agents. Shows which files were read/written, by whom, and when.',
+    description: 'Recent file activity in your workspace: which files were read or written, by whom and when, newest first. Repeated activity is one entry with its latest time and the number of times. Paths count from relativeTo.',
     inputSchema: {
       type: 'object',
       properties: {
         file_path: { type: 'string', description: 'Optional: filter to a specific file' },
-        limit: { type: 'number', description: 'Max results (default 20)' },
-        agent_id: { type: 'string', description: 'Your agent/session ID (for context)' },
+        sinceMs: { type: 'number', description: 'Optional: only activity after this timestamp (epoch ms)' },
+        limit: { type: 'number', description: 'Max entries (default 20, or 100 with sinceMs; at most 500)' },
+        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...READ_SCOPE_PARAMS,
       },
       required: ['agent_id'],
     },
@@ -378,7 +390,7 @@ export const MCP_TOOLS: McpToolDef[] = [
 
   {
     name: 'eh_verify_task',
-    description: 'Run the verify command for a completed task and update its verification status. Returns exit code, output, and pass/fail result.',
+    description: 'Run the verify command for a completed task and update its verification status. Returns exit code, output, and pass/fail result. The user is asked before a command runs for the first time in a project; if the answer takes longer, the result is an error and a later call uses the answer.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -694,14 +706,15 @@ export const MCP_TOOLS: McpToolDef[] = [
 
   {
     name: 'eh_get_traces',
-    description: 'Get structured trace spans for agent activity. Returns spans with timing, type, and metadata, plus aggregate time distribution.',
+    description: 'Trace spans of the agents in your workspace (type, name, agent, start and duration in ms, details) and the share of time for each type. Paths count from relativeTo.',
     inputSchema: {
       type: 'object',
       properties: {
         agent_id: { type: 'string', description: 'Your agent/session ID' },
         filter_agent_id: { type: 'string', description: 'Filter spans by agent ID (optional)' },
         span_type: { type: 'string', description: 'Filter by span type: tool_call, task, agent_session, hook, llm_call (optional)' },
-        limit: { type: 'number', description: 'Max spans to return (default 50)' },
+        limit: { type: 'number', description: 'Newest spans to return (default 30, at most 200)' },
+        ...READ_SCOPE_PARAMS,
       },
       required: ['agent_id'],
     },
@@ -722,16 +735,19 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'eh_search_events',
-    description: 'Full-text search over persisted events. Applies MemPalace-style query sanitization to handle long or malformed input. Returns matching events with payload.',
+    description: 'Search the saved events of your workspace, newest first. An event matches if it contains all words of the query (file paths, tool names, messages). Long texts are cut around the match. Paths count from relativeTo.',
     inputSchema: {
       type: 'object',
       properties: {
         agent_id: { type: 'string', description: 'Your agent/session ID' },
-        query: { type: 'string', description: 'Search query (will be sanitized — long/malformed queries are auto-truncated)' },
+        query: { type: 'string', description: 'Words to find, in any order and case. A long query is reduced to its last question or sentence.' },
         agent_id_filter: { type: 'string', description: 'Filter results to a specific agent ID (optional)' },
         type: { type: 'string', description: 'Filter by event type (e.g. "tool.call", "agent.spawn")' },
         since: { type: 'number', description: 'Filter to events after this timestamp (epoch ms)' },
-        limit: { type: 'number', description: 'Max results to return (default 50)' },
+        limit: { type: 'number', description: 'Max events to return (default 20, at most 200)' },
+        offset: { type: 'number', description: 'Events to skip: nextOffset of the last answer' },
+        full: { type: 'boolean', description: 'Return long texts uncut (default false)' },
+        ...READ_SCOPE_PARAMS,
       },
       required: ['agent_id', 'query'],
     },
@@ -846,11 +862,15 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'eh_get_cached_read',
-    description: 'Look up a file already read by another agent in the shared read cache. Returns the cached content, token estimate, mtime, and the agents that have read it — or { found: false } when the path is not cached. Use to dedup file reads across cooperating agents before reading from disk.',
+    description: 'Look up a file already read by another agent in the shared read cache. Returns the content, token estimate, mtime and the agents that have read it, or { found: false } when the path is not cached. A long file comes in parts: pass nextOffset as offset. Use it before reading a file from disk.',
     inputSchema: {
       type: 'object',
       properties: {
-        path: { type: 'string', description: 'Absolute file path to look up in the shared read cache.' },
+        path: { type: 'string', description: 'File to look up: an absolute path, or relative to your folder.' },
+        offset: { type: 'number', description: 'First line to return (default 1)' },
+        limit: { type: 'number', description: 'Number of lines to return' },
+        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...READ_SCOPE_PARAMS,
       },
       required: ['path'],
     },
@@ -878,6 +898,8 @@ export interface FileActivityEntry {
   agentName: string;
   action: 'read' | 'write' | 'edit';
   timestamp: number;
+  /** Folder that the agent worked in. */
+  cwd?: string;
 }
 
 export class FileActivityTracker {
@@ -949,13 +971,11 @@ export class FileActivityTracker {
     ];
   }
 
-  query(filePath?: string, limit = 20): FileActivityEntry[] {
-    let results = this.entries;
-    if (filePath) {
-      const norm = filePath.split('\\').join('/').toLowerCase();
-      results = results.filter((e) => e.filePath.split('\\').join('/').toLowerCase() === norm);
-    }
-    return results.slice(-limit).reverse();
+  /** Newest first. Without `files` for every file; else for those with one of the paths. */
+  query(files?: string[], since = 0): FileActivityEntry[] {
+    const norm = (file: string): string => file.split('\\').join('/').toLowerCase();
+    const wanted = files && new Set(files.map(norm));
+    return this.entries.filter((e) => e.timestamp >= since && (!wanted || wanted.has(norm(e.filePath)))).reverse();
   }
 }
 
@@ -1025,10 +1045,12 @@ export interface McpServerDeps {
   folders?: () => string[];
   /** Whether one window has both projects open. Absent where there is only this editor window. */
   sameWorkspace?: (rootA: string, rootB: string) => boolean;
+  /** Asks the user before a verify command runs. Without it none runs. */
+  permitVerify?: (question: VerifyQuestion) => Promise<VerifyPermit>;
   modelTierManager?: ModelTierManager;
   tokenAnalyzer?: TokenAnalyzer;
   fileReadCache?: FileReadCache;
-  eventSearch?: { search: (query: string, opts?: { agentId?: string; type?: string; since?: number; limit?: number }) => unknown[] };
+  eventSearch?: { search: (query: string, opts?: EventSearchOptions) => unknown[] } & Partial<Pick<EventSearchEngine, 'workspaces' | 'searchWorkspaces'>>;
   projectGraphLifecycle?: ProjectGraphLifecycle;
   projectGraphScanner?: ProjectGraphScanner;
   scanRegistry?: ScanRegistry;
@@ -1059,13 +1081,21 @@ export interface KnowledgeScopeOfAgent {
   planId: string;
 }
 
-/**
- * True for the event of a knowledge tool that was saved with its input or
- * output. Some agents report both, and they can be entries of another project.
- */
-function containsKnowledge(event: unknown): boolean {
-  const { toolName: _name, ...rest } = ((event as Partial<AgentEvent> | null)?.payload ?? {}) as Record<string, unknown>;
-  return /eh_(read_shared|write_shared|get_shared_summary)/.test(JSON.stringify(rest));
+/** Of which projects a tool returns results. */
+interface ReadScope {
+  /** Folder that relative paths count from. */
+  base: string | null;
+  /** Whether a working folder belongs to it. Without a folder the project is unknown. */
+  includes(folder: string | null | undefined): Promise<boolean>;
+  /** What to tell the agent about results from these folders. Empty if it has asked for one project. */
+  leftOut(folders: Iterable<string | null | undefined>): Promise<{ note?: string }>;
+}
+
+const MAX_PROJECTS_NAMED = 3;
+
+/** An integer from a tool call between `min` and `max`, else `fallback`. */
+function countArg(value: unknown, fallback: number, max: number, min = 1): number {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.min(Math.max(Math.floor(value), min), max) : fallback;
 }
 
 /** What a tool call would change. */
@@ -1205,6 +1235,61 @@ export class McpServer {
     if (!isInside(a, b) && !isInside(b, a)) return false;
     const [repoA, repoB] = await Promise.all([resolveProjectRoot(a, []), resolveProjectRoot(b, [])]);
     return repoA !== null && repoB !== null && sameRoot(repoA, repoB);
+  }
+
+  /**
+   * Whose results the caller gets of a tool that could return those of all
+   * projects: its own workspace, or only the project that the call names.
+   */
+  private async readScope(args: Record<string, unknown>): Promise<ReadScope | { error: string }> {
+    const wanted = typeof args.project === 'string' ? args.project.trim() : '';
+    let root: string | null;
+    let base: string | null;
+    if (wanted) {
+      const named = await this.findProject(wanted);
+      if ('error' in named) return named;
+      root = base = named.root;
+    } else {
+      const own = typeof args.cwd === 'string' && args.cwd !== '' ? await this.projectFor(args) : await this.namedProject(args);
+      if (own && 'error' in own) return own;
+      root = own?.root ?? await this.callerRoot(args);
+      base = own?.cwd ?? root;
+      if (!root && (await this.knownProjects()).length > 1) {
+        return { error: 'Several projects are known, but not yours. Pass cwd with the absolute path of your project folder, or the name of a project.' };
+      }
+    }
+
+    const roots = new Map<string, Promise<string>>();
+    const rootOf = (folder: string): Promise<string> => {
+      let found = roots.get(folder);
+      // A folder that is gone or too wide to be a project belongs to no other one.
+      if (!found) roots.set(folder, found = resolveFormerRoot(folder, this.openFolders()).then((r) => r ?? path.resolve(folder)));
+      return found;
+    };
+    const checks = new Map<string, Promise<boolean>>();
+    const check = async (folder: string | null): Promise<boolean> => {
+      const other = folder === null ? null : await rootOf(folder);
+      if (!wanted) return this.sameWorkspace(root, other);
+      return other !== null && (sameRoot(root!, other) || isInside(root!, other));
+    };
+    return {
+      base,
+      includes: (folder) => {
+        const key = folder || '';
+        let result = checks.get(key);
+        if (!result) checks.set(key, result = check(folder || null));
+        return result;
+      },
+      leftOut: async (folders) => {
+        if (wanted) return {};
+        const all = [...new Set(folders)];
+        const projects = uniqueRoots(await Promise.all(all.map((folder) => (folder ? rootOf(folder) : null))));
+        if (projects.length === 0) return all.length > 0 ? { note: 'Results without a known project are left out.' } : {};
+        const more = projects.length - MAX_PROJECTS_NAMED;
+        const names = `${projects.slice(0, MAX_PROJECTS_NAMED).join(', ')}${more > 0 ? ` and ${more} more` : ''}`;
+        return { note: `Results of other projects are left out: ${names}. Pass project to read one.` };
+      },
+    };
   }
 
   /** True when the agent orchestrates the plan, or was started for it or given a task in it by its orchestrator. */
@@ -1706,7 +1791,8 @@ export class McpServer {
     try {
       const result = await this.executeTool(toolName, args);
       return this.success(req.id ?? null, {
-        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+        // Without indentation, which would cost the agent tokens.
+        content: [{ type: 'text', text: JSON.stringify(result) }],
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1783,10 +1869,23 @@ export class McpServer {
       }
 
       case 'eh_file_activity': {
-        const filePath = args.file_path as string | undefined;
-        const limit = typeof args.limit === 'number' ? Math.min(args.limit, 100) : 20;
-        const entries = fileActivityTracker.query(filePath, limit);
-        return { entries };
+        const scope = await this.readScope(args);
+        if ('error' in scope) return scope;
+        const filePath = typeof args.file_path === 'string' && args.file_path ? args.file_path : undefined;
+        const since = typeof args.sinceMs === 'number' ? args.sinceMs : undefined;
+        const files = filePath && scope.base ? [filePath, path.resolve(scope.base, filePath)] : filePath ? [filePath] : undefined;
+        const own: FileActivityEntry[] = [];
+        const foreign = new Set<string | undefined>();
+        for (const entry of fileActivityTracker.query(files, since)) {
+          const ofAgent = entry.cwd ?? agentStateManager.getAgent(entry.agentId)?.cwd;
+          const ofFile = path.isAbsolute(entry.filePath) ? path.dirname(entry.filePath) : ofAgent;
+          // Also what others do to the files of this workspace, and what its agents do elsewhere.
+          if (await scope.includes(ofFile) || (ofAgent && await scope.includes(ofAgent))) own.push(entry);
+          else foreign.add(ofFile);
+        }
+        const base = new AnswerBase(scope.base);
+        const { rows, total } = fileRows(own, base, countArg(args.limit, since === undefined ? 20 : 100, 500));
+        return { ...base.header(), entries: rows, ...(total > rows.length && { more: total - rows.length }), ...await scope.leftOut(foreign) };
       }
 
       case 'eh_wait_for_unlock': {
@@ -2224,21 +2323,19 @@ export class McpServer {
           return { verified: true, exitCode: 0, output: 'No verify command defined — auto-passed.', verificationStatus: 'passed' };
         }
 
-        // Execute verify command
+        const command = task.verifyCommand;
         const cwd = plan.projectRoot ?? this.defaultRoot()
           ?? agentStateManager.getAgent(args.agent_id as string)?.cwd ?? process.cwd();
+        const permit = await this.deps.permitVerify?.({ project: cwd, command, taskId })
+          ?? { allowed: false, error: 'Event Horizon cannot ask the user about the verify command yet. Try again in a few seconds.' };
+        if (!permit.allowed) return { verified: false, error: permit.error };
+        // The plan can have changed while the question was open.
+        const now = planBoardManager.getPlan(plan.id)?.tasks.find((t) => t.id === taskId);
+        if (now?.status !== 'done' || now.verifyCommand !== command) {
+          return { verified: false, error: 'The task changed while the user was asked about its verify command. Call eh_verify_task again.' };
+        }
         try {
-          const result = await new Promise<{ exitCode: number; output: string }>((resolve) => {
-            exec(task.verifyCommand!, { cwd, timeout: 60_000, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
-              const output = ((stdout ?? '') + (stderr ? `\n--- stderr ---\n${stderr}` : '')).slice(0, 2000);
-              if (error) {
-                // code is a string (e.g. an errno name) when the process never ran; report it as a failure.
-                resolve({ exitCode: typeof error.code === 'number' ? error.code : 1, output });
-              } else {
-                resolve({ exitCode: 0, output });
-              }
-            });
-          });
+          const result = await runVerifyCommand(command, cwd);
 
           const mtm = this.deps.modelTierManager;
           if (result.exitCode === 0) {
@@ -2938,10 +3035,35 @@ export class McpServer {
         if (!traceStore) return { error: 'Trace store not available' };
         const filterAgentId = args.filter_agent_id as string | undefined;
         const spanType = args.span_type as SpanType | undefined;
-        const limit = typeof args.limit === 'number' ? Math.min(args.limit, 200) : 50;
-        const spans = traceStore.getSpans(filterAgentId, spanType, limit);
-        const aggregate = traceStore.getAggregate(filterAgentId);
-        return { spans, aggregate, totalSpans: traceStore.size, openSpans: traceStore.openCount };
+        const scope = await this.readScope(args);
+        if ('error' in scope) return scope;
+        const foreign = new Set<string | undefined>();
+        const inScope = async <T extends Pick<TraceSpan, 'agentId' | 'metadata'>>(spans: readonly T[]): Promise<T[]> => {
+          const own: T[] = [];
+          for (const span of spans) {
+            if (filterAgentId && span.agentId !== filterAgentId) continue;
+            const folder = (span.metadata.cwd as string | undefined) ?? agentStateManager.getAgent(span.agentId)?.cwd;
+            if (await scope.includes(folder)) own.push(span);
+            else foreign.add(folder);
+          }
+          return own;
+        };
+        const ofType = <T extends Pick<TraceSpan, 'spanType'>>(spans: T[]): T[] => (spanType ? spans.filter((s) => s.spanType === spanType) : spans);
+        const all = await inScope(traceStore.finished());
+        const finished = ofType(all);
+        const open = ofType(await inScope(traceStore.open()));
+        const shown = finished.slice(-countArg(args.limit, 30, 200));
+        const base = new AnswerBase(scope.base);
+        for (const { agentId } of shown) {
+          const agent = agentStateManager.getAgent(agentId);
+          base.agent(agentId, { name: agent?.name, type: agent?.type });
+        }
+        const spans = spanRows(shown, base);
+        return {
+          ...base.header(), spans,
+          aggregate: traceStore.getAggregate(undefined, all), totalSpans: finished.length, openSpans: open.length,
+          ...await scope.leftOut(foreign),
+        };
       }
 
       // ── Cost insights ──────────────────────────────────────────────────────
@@ -2976,13 +3098,31 @@ export class McpServer {
         const { eventSearch } = this.deps;
         if (!eventSearch) return { error: 'Event search not available (persistence may be disabled)' };
         const query = args.query as string;
-        const limit = typeof args.limit === 'number' ? Math.min(args.limit, 200) : 50;
-        const opts: { agentId?: string; type?: string; since?: number; limit?: number } = { limit };
-        if (args.agent_id_filter) opts.agentId = args.agent_id_filter as string;
-        if (args.type) opts.type = args.type as string;
-        if (typeof args.since === 'number') opts.since = args.since;
-        const results = eventSearch.search(query, opts).filter((event) => !containsKnowledge(event));
-        return { query, count: results.length, events: results };
+        const scope = await this.readScope(args);
+        if ('error' in scope) return scope;
+        // Saved calls of the knowledge tools can contain entries of another project.
+        const filter: EventSearchOptions = { hideKnowledge: true };
+        if (args.agent_id_filter) filter.agentId = args.agent_id_filter as string;
+        if (args.type) filter.type = args.type as string;
+        if (typeof args.since === 'number') filter.since = args.since;
+
+        const own: Array<string | null> = [];
+        const foreign: Array<string | null> = [];
+        for (const folder of eventSearch.workspaces?.() ?? []) ((await scope.includes(folder)) ? own : foreign).push(folder);
+        const limit = countArg(args.limit, 20, 200);
+        const offset = countArg(args.offset, 0, Number.MAX_SAFE_INTEGER, 0);
+        const ofOwn = foreign.length > 0 ? { ...filter, workspaces: own } : filter;
+        // One more than asked tells whether there are others.
+        const found = eventSearch.search(query, { ...ofOwn, limit: limit + 1, offset }) as AgentEvent[];
+        const left = foreign.length > 0 ? eventSearch.searchWorkspaces?.(query, { ...filter, workspaces: foreign }) ?? [] : [];
+
+        const base = new AnswerBase(scope.base);
+        const events = eventRows(found.slice(0, limit), base, { query, full: args.full === true });
+        return {
+          ...base.header(), count: events.length, events,
+          ...(found.length > limit && { nextOffset: offset + limit }),
+          ...await scope.leftOut(left),
+        };
       }
 
       case 'eh_extract_concepts': {
@@ -3212,15 +3352,21 @@ export class McpServer {
       }
 
       case 'eh_get_cached_read': {
-        const path = args.path as string;
-        const entry = this.deps.fileReadCache?.get(path);
-        if (!entry) {
-          return { found: false };
-        }
+        const scope = await this.readScope(args);
+        if ('error' in scope) return { found: false, ...scope };
+        const given = args.path as string;
+        const file = scope.base ? path.resolve(scope.base, given) : given;
+        const entry = this.deps.fileReadCache?.get(given) ?? this.deps.fileReadCache?.get(file);
+        if (!entry) return { found: false };
+        const folder = path.dirname(entry.path);
+        if (!(await scope.includes(folder))) return { found: false, ...await scope.leftOut([folder]) };
         return {
           found: true,
-          path: entry.path,
-          content: entry.content,
+          ...filePart(
+            entry.content,
+            typeof args.offset === 'number' ? args.offset : undefined,
+            typeof args.limit === 'number' ? args.limit : undefined,
+          ),
           tokenEstimate: entry.tokenEstimate,
           mtimeMs: entry.mtimeMs,
           readers: [...entry.readers],

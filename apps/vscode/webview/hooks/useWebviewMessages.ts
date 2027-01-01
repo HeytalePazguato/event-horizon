@@ -192,6 +192,11 @@ export function useWebviewMessages(deps: WebviewMessageDeps): void {
         }
         return;
       }
+      if (msg?.type === 'verify-approvals-update') {
+        const data = msg as unknown as { approvals?: import('@event-horizon/ui').VerifyApproval[] };
+        useCommandCenterStore.getState().setVerifyApprovals(data.approvals ?? []);
+        return;
+      }
       if (msg?.type === 'init-settings') {
         const data = msg as unknown as {
           settings?: import('@event-horizon/ui').VisualSettings;
@@ -200,6 +205,7 @@ export function useWebviewMessages(deps: WebviewMessageDeps): void {
           tourCompleted?: boolean;
           viewMode?: 'universe' | 'operations';
           fileLockingEnabled?: boolean;
+          askBeforeVerify?: boolean;
           planShowAllColumns?: boolean;
           fontSize?: 'small' | 'default' | 'large';
         };
@@ -210,6 +216,7 @@ export function useWebviewMessages(deps: WebviewMessageDeps): void {
         if (data.tourCompleted !== undefined) store.setTourCompleted(data.tourCompleted);
         if (data.viewMode) store.setViewMode(data.viewMode);
         if (data.fileLockingEnabled !== undefined) store.setFileLockingEnabled(data.fileLockingEnabled);
+        if (data.askBeforeVerify !== undefined) store.setAskBeforeVerify(data.askBeforeVerify);
         if (data.planShowAllColumns !== undefined) store.setPlanShowAllColumns(data.planShowAllColumns);
         if (data.fontSize) store.setFontSize(data.fontSize);
         // Mark settings hydrated so the initial view can render without flash

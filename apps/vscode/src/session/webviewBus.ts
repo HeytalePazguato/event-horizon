@@ -52,6 +52,7 @@ export const MESSAGE_SCOPE = {
   'tell-all-result': 'window',
   'toggle-view': 'window',
   'traces-update': 'host',
+  'verify-approvals-update': 'host',
   'wormhole-update': 'host',
 
   // ── From the tab ──
@@ -88,6 +89,7 @@ export const MESSAGE_SCOPE = {
   'setup-agent': 'window',
   'spawn-agent': 'window',
   'tell-all-prompt': 'window',
+  'verify-approval-remove': 'host',
 
   // ── From a window on behalf of its tab ──
   'agents-configured': 'host',

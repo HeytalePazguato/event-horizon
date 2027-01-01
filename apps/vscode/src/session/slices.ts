@@ -19,6 +19,7 @@ import type { SharedKnowledgeStore } from '../sharedKnowledge';
 import type { SpawnRegistry } from '../spawnRegistry';
 import type { TokenAnalyzer } from '../tokenAnalyzer';
 import type { TraceStore } from '../traceStore';
+import type { VerifyState } from '../verifyApprovals';
 import type { WorktreeManager } from '../worktreeManager';
 import type { StateHub, StateSlice } from './stateHub';
 
@@ -88,6 +89,8 @@ export interface SharedManagers {
   fileActivity: FileActivityTracker;
   hostMemory: HostMemory;
   medals: StateHolder<MedalState>;
+  /** Which verify commands of plans may run. */
+  verifyApprovals: StateHolder<VerifyState>;
   /** Null until a tab has counted something. */
   singularity: StateHolder<Record<string, unknown> | null>;
   /**
@@ -159,6 +162,7 @@ const SLICES: { [K in keyof SharedManagers]: (manager: SharedManagers[K]) => Sli
   fileActivity: standard,
   hostMemory: standard,
   medals: standard,
+  verifyApprovals: standard,
   singularity: standard,
   signingToken: standard,
 };

@@ -16,6 +16,7 @@ import { PlanBoardManager } from '../../planBoard';
 import type { EventJournal } from '../../session/eventJournal';
 import type { WebviewPayload } from '../../session/protocol';
 import { completeGeneration, createGeneration, DATABASE_FILE, UNSAVED_FILE, useGeneration } from '../../session/stateStore';
+import { NO_VERIFY_APPROVALS } from '../../verifyApprovals';
 
 // Above the deadlines of until(), whose errors say what was missing.
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
@@ -112,6 +113,7 @@ async function createWindow(windowId: string, { editor = windowId, state = {}, o
     workers: server.spawnRegistry,
     fileActivity: server.fileActivityTracker,
     hostMemory: new HostMemory(),
+    verifyApprovals: new StateHolder(NO_VERIFY_APPROVALS),
     medals: new StateHolder(readMedals(null)),
     singularity: new StateHolder<Record<string, unknown> | null>(null),
     signingToken: new StateHolder<string | null>(null),

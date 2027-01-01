@@ -810,7 +810,7 @@ describe('Plan MCP tools', () => {
     const agentStateManager = new AgentStateManager();
     const fileActivityTracker = new FileActivityTracker();
     planBoardManager = new PlanBoardManager();
-    mcp = new McpServer({ lockManager, agentStateManager, fileActivityTracker, planBoardManager, messageQueue: new MessageQueue(), roleManager: new RoleManager(), agentProfiler: new AgentProfiler(), sharedKnowledge: new SharedKnowledgeStore() });
+    mcp = new McpServer({ lockManager, agentStateManager, fileActivityTracker, planBoardManager, messageQueue: new MessageQueue(), roleManager: new RoleManager(), agentProfiler: new AgentProfiler(), sharedKnowledge: new SharedKnowledgeStore(), permitVerify: async () => ({ allowed: true }) });
   });
 
   function rpc(method: string, params?: Record<string, unknown>, id: number | string = 1) {

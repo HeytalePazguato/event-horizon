@@ -20,14 +20,16 @@ Coordinate file access between agents. See [File Locking](file-locking.md).
 | `eh_release_lock` | Release a lock the agent holds |
 | `eh_wait_for_unlock` | Block until a locked file becomes available |
 | `eh_list_agents` | List all currently connected agents |
-| `eh_file_activity` | Get file activity (who touched what) since a timestamp |
-| `eh_get_cached_read` | Get the content of a file that another agent has already read, if it is in the shared read cache |
+| `eh_file_activity` | Get file activity (who touched what) of your workspace, newest first; `sinceMs`, `file_path` and `limit` narrow it |
+| `eh_get_cached_read` | Get the content of a file that another agent has already read, if it is in the shared read cache. A long file comes in parts |
 
 ---
 
 ## Projects and `cwd`
 
 All windows share one session, so tools work within the [project of the calling agent](windows-and-projects.md#projects-and-workspaces). Plan, knowledge and graph tools accept `cwd`, the absolute path of your project folder, for the case that Event Horizon does not know it.
+
+`eh_search_events`, `eh_file_activity`, `eh_get_traces` and `eh_get_cached_read` return results of your own workspace. Pass `project` with the name or folder of another project to read that one. Their answers describe each agent once under `agents`, and paths count from `relativeTo`.
 
 Agents of other workspaces may read a project and send messages, but not change it. A refused call returns an error that says so. See [Access between projects](windows-and-projects.md#access-between-projects).
 
@@ -46,7 +48,7 @@ Create and work [coordination plans](orchestration.md#plans).
 | `eh_claim_task` | Atomically claim a task — no other agent can take it |
 | `eh_update_task` | Update one or more tasks' status and notes (`task_ids` batches); `aborted` confirms a cancellation |
 | `eh_cancel_task` | Cancel a task (orchestrator only); the assignee confirms with `aborted` |
-| `eh_verify_task` | Run a task's verify command to confirm it works |
+| `eh_verify_task` | Run a task's verify command to confirm it works. The [user is asked](orchestration.md#verify-commands) before a command runs for the first time |
 | `eh_retry_task` | Retry a failed task (with [model escalation](budget.md#tiered-model-selection)) |
 | `eh_recommend_task` | Get scored task recommendations for an agent |
 | `eh_archive_plan` | Archive a completed plan |
@@ -260,7 +262,7 @@ Spending controls and cost analysis. See [Budget & Cost](budget.md).
 |------|--------------|
 | `eh_get_budget` | Get current spend and remaining budget for a plan |
 | `eh_request_budget_increase` | Request a higher budget ceiling |
-| `eh_get_traces` | Get execution traces |
+| `eh_get_traces` | Get execution traces of your workspace |
 | `eh_get_cost_insights` | Get cost analysis — cache efficiency, duplicate reads, recommendations |
 
 ---
@@ -269,7 +271,7 @@ Spending controls and cost analysis. See [Budget & Cost](budget.md).
 
 | Tool | What it does |
 |------|--------------|
-| `eh_search_events` | Full-text search across all persisted events (tool names, file paths, agent names, payload text) |
+| `eh_search_events` | Search the saved events of your workspace (tool names, file paths, agent names, payload text). `offset` gets more, `full` returns long texts uncut |
 
 ---
 

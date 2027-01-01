@@ -29,6 +29,8 @@ import { StateHolder, type SharedManagers } from './session/slices';
 import { WebviewBus, readMedals } from './session/webviewBus';
 import { FileReadCache } from './fileReadCache';
 import { CostTracker } from './costTracker';
+import { NO_VERIFY_APPROVALS, VerifyApprovals } from './verifyApprovals';
+import { askAboutVerifyCommand, mustAskBeforeVerify } from './verifyQuestion';
 import { mayCache as mayCacheFile } from './secretScanner';
 import { createProjectIgnore } from './projectIgnore';
 
@@ -408,7 +410,7 @@ function createFileReadCache(folders: () => string[]): FileReadCache {
 }
 
 /** The MCP server reads these when a tool runs, so they can be set after it was created. */
-function connectMcpServer(services: HostServices, fileReadCache: FileReadCache, windows: SharedSession['registry']): void {
+function connectMcpServer(services: HostServices, fileReadCache: FileReadCache, windows: SharedSession['registry'], approvals: VerifyApprovals): void {
   setMcpOnEvent(services.onAgentEvent);
   setMcpPurgeStaleAgents(services.purgeStaleAgents);
   const mcp = _getMcpServer();
@@ -417,6 +419,7 @@ function connectMcpServer(services: HostServices, fileReadCache: FileReadCache, 
   mcpDeps.folders = () => windows.allFolders();
   mcpDeps.sameWorkspace = (a, b) => windows.sameWorkspace(a, b);
   mcpDeps.fileReadCache = fileReadCache;
+  mcpDeps.permitVerify = (question) => approvals.permit(question);
   mcpDeps.onPlanLoaded = services.onPlanLoaded;
   mcpDeps.onPlanClosed = services.onPlanClosed;
   mcpDeps.showBudgetRequest = async (planId, currentLimit, requestedAmount, reason) => {
@@ -477,6 +480,7 @@ export function activate(context: vscode.ExtensionContext): void {
     fileActivity: fileActivityTracker,
     hostMemory: new HostMemory(),
     medals: new StateHolder(readMedals(null)),
+    verifyApprovals: new StateHolder(NO_VERIFY_APPROVALS),
     singularity: new StateHolder<Record<string, unknown> | null>(null),
     signingToken: new StateHolder<string | null>(null),
   };
@@ -526,7 +530,16 @@ export function activate(context: vscode.ExtensionContext): void {
   });
   session = shared;
   const { services } = shared;
-  connectMcpServer(services, fileReadCache, shared.registry);
+  const verifyApprovals = new VerifyApprovals({
+    windowId,
+    state: managers.verifyApprovals,
+    windows: shared.registry,
+    requests: shared,
+    isHost: () => shared.coordinator.role === 'host',
+    mustAsk: mustAskBeforeVerify,
+    ask: askAboutVerifyCommand,
+  });
+  connectMcpServer(services, fileReadCache, shared.registry, verifyApprovals);
   serveTabs(bus, managers, services);
   followSettings(context, shared);
   createStatusBar(context, agentStateManager, shared);
