@@ -7,9 +7,8 @@ Event Horizon ships to two extension marketplaces. CI owns both publish flows �
 Microsoft's marketplace (`marketplace.visualstudio.com`) is the primary surface for VS Code and covers Visual Studio Code installs exclusively.
 
 - **Publisher**: `HeytalePazguato`
-- **Personal Access Token**: generated at https://dev.azure.com/ under a member of the publisher's organization. Scope: **Marketplace > Manage** (All accessible organizations).
-- **Repo secret**: `VSCE_PAT` (GitHub → Settings → Secrets and variables → Actions).
-- **CI step**: the `release` job in `.github/workflows/ci.yml` runs `npx @vscode/vsce publish --no-dependencies --packagePath *.vsix` when a push to `master` produces a new tag.
+- **Access**: Trusted Publishing. On https://marketplace.visualstudio.com/manage, open the publisher, select **Trusted Publishing**, expand **Create** and enter repository owner `HeytalePazguato`, repository `event-horizon`, workflow `ci.yml`, and no environment. No token is stored.
+- **CI step**: on a push to `master`, the `publish-marketplace` job in `.github/workflows/ci.yml` publishes the VSIX of the GitHub release with `vsce publish --oidc`. A version that is already there is skipped, so a failed job can be run again.
 - **Pre-releases**: the `package-prerelease` job packages the VSIX with `--pre-release` for every push to `release/*` branches, but does not publish pre-releases to the VS Code Marketplace (only GitHub Releases and Open VSX).
 
 ## 2. Open VSX Registry
@@ -23,7 +22,7 @@ Step-by-step setup for the `HeytalePazguato` namespace:
 3. **Sign the Eclipse Publisher Agreement** at https://open-vsx.org/user-settings/namespaces. The namespace becomes writable after signing.
 4. **Generate an access token** at https://open-vsx.org/user-settings/tokens. Copy the token value once — it is not shown again.
 5. **Store the token** as the repo secret `OVSX_PAT` (GitHub → Settings → Secrets and variables → Actions → New repository secret).
-6. **CI step** — the `release` job in `.github/workflows/ci.yml` runs `Publish to Open VSX` after the VS Code Marketplace publish on pushes to `master`. It uses `continue-on-error: true`, so an expired or missing `OVSX_PAT` never blocks the primary GitHub Release or the VS Code Marketplace publish. Open VSX gets stable releases only — pre-release testing happens by installing the VSIX from the GitHub pre-release page (see "Manual publish fallback" below), because Open VSX rejects duplicate version numbers and we use the same `X.Y.Z` for a release branch's alphas/betas/rcs and its eventual stable tag.
+6. **CI step** — the `publish-open-vsx` job in `.github/workflows/ci.yml` runs after the GitHub release on pushes to `master`. It does not depend on the VS Code Marketplace job. If it fails, fix the cause and run the failed job again; a version that is already there is skipped. Open VSX gets stable releases only — pre-release testing happens by installing the VSIX from the GitHub pre-release page (see "Manual publish fallback" below), because Open VSX rejects duplicate version numbers and we use the same `X.Y.Z` for a release branch's alphas/betas/rcs and its eventual stable tag.
 
 ## 3. Manual publish fallback
 
@@ -41,7 +40,7 @@ For a pre-release VSIX, append `--pre-release`:
 npx ovsx publish *.vsix --pre-release -p "$OVSX_PAT"
 ```
 
-The VS Code Marketplace equivalent uses `vsce` and `$VSCE_PAT`:
+The VS Code Marketplace equivalent uses `vsce` and a personal access token in `$VSCE_PAT`. Microsoft retires tokens for all organizations on January 27, 2027; after that, run the failed CI job again instead:
 
 ```bash
 npx @vscode/vsce publish --no-dependencies --packagePath *.vsix
