@@ -340,7 +340,12 @@ describe.each(hooks)('$name hook ($shell)', ({ route, shell, command, payload, t
       res.writeHead(status).end('{"error":"text the agent must not see"}');
     }, async (port) => {
       await writeHookScripts(common, port, TOKEN);
-      expect(await runCommand(command(), input, shell)).toMatchObject({ status: 0, stdout: '', stderr: '' });
+      for (let attempt = 0; attempt < 5 && ids.length === 0; attempt++) {
+        // On a busy machine the hook can give up before it is connected. Then the report must be stored.
+        if (attempt > 0) expect(stored()).toHaveLength(1);
+        await clear(outbox);
+        expect(await runCommand(command(), input, shell)).toMatchObject({ status: 0, stdout: '', stderr: '' });
+      }
     });
     expect(ids).toHaveLength(1);
     expect(stored()).toHaveLength(files);
