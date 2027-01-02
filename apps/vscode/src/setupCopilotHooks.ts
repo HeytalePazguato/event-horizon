@@ -14,6 +14,8 @@ import * as vscode from 'vscode';
 import * as fsp from 'fs/promises';
 import * as path from 'path';
 import * as os from 'os';
+import { accessHeaders, endAccess, writeMcpEntry, type AccessReason } from './agentAccess.js';
+import { canProvideMcpServer, copilotMcpChanged } from './copilotMcp.js';
 import { getAuthToken } from './eventServer.js';
 import { EH_PORT, assertPortNotBusy, pointsAtEh } from './port.js';
 import { hookScriptsCurrent, reportCommand, runsHookScript, writeHookScripts } from './hookScripts.js';
@@ -137,45 +139,34 @@ export async function setupCopilotHooks(): Promise<void> {
 }
 
 /**
- * Register Event Horizon as an MCP server in VS Code's MCP config.
- * Copilot agent mode reads MCP servers from .vscode/mcp.json (workspace) or
- * the user-level setting via "MCP: Open User Configuration".
- * We write to the workspace .vscode/mcp.json so it's project-scoped.
+ * Gives Copilot the MCP tools. The editor asks this extension for the server and
+ * its key (see copilotMcp.ts), so `.vscode/mcp.json` needs no entry. Editors
+ * without that function get one, without a key because projects share that file, and sign in.
  */
-export async function registerCopilotMcpServer(): Promise<void> {
-  const folders = vscode.workspace.workspaceFolders;
-  if (!folders || folders.length === 0) return;
+export async function registerCopilotMcpServer(reason: AccessReason = 'refresh'): Promise<void> {
+  const provided = canProvideMcpServer();
+  if (provided) await accessHeaders('copilot', reason);
+  const entry = provided ? null : { type: 'http', url: `http://127.0.0.1:${EH_PORT}/mcp` };
+  await writeProjectEntries(entry);
+  copilotMcpChanged();
+}
 
-  // v2.0.0: MCP URL no longer carries ?token=. Clients discover auth via
-  // RFC 9728 .well-known/oauth-protected-resource and obtain JWT access
-  // tokens through OAuth 2.1 client_credentials flow.
-  const mcpUrl = `http://127.0.0.1:${EH_PORT}/mcp`;
+export async function unregisterCopilotMcpServer(): Promise<void> {
+  await endAccess('copilot');
+  await writeProjectEntries(null);
+  copilotMcpChanged();
+}
 
-  for (const folder of folders) {
-    const vscodePath = path.join(folder.uri.fsPath, '.vscode');
-    const mcpJsonPath = path.join(vscodePath, 'mcp.json');
-
-    let config: Record<string, unknown> = {};
-    try {
-      const raw = await fsp.readFile(mcpJsonPath, 'utf8');
-      config = JSON.parse(raw);
-    } catch {
-      // File doesn't exist — start fresh
-    }
-
-    const servers = (config.servers ?? {}) as Record<string, unknown>;
-    servers['event-horizon'] = { type: 'http', url: mcpUrl };
-    config.servers = servers;
-
-    await fsp.mkdir(vscodePath, { recursive: true });
-    await fsp.writeFile(mcpJsonPath, JSON.stringify(config, null, 2), 'utf8');
+async function writeProjectEntries(entry: object | null): Promise<void> {
+  for (const folder of vscode.workspace.workspaceFolders ?? []) {
+    await writeMcpEntry(path.join(folder.uri.fsPath, '.vscode', 'mcp.json'), 'servers', entry, true);
   }
 }
 
 export async function runSetupCopilotHooks(): Promise<void> {
   try {
     await setupCopilotHooks();
-    await registerCopilotMcpServer();
+    await registerCopilotMcpServer('connect');
     void vscode.window.showInformationMessage(
       'Event Horizon: Copilot hooks + MCP tools installed. Copilot agent sessions will now send events and can use coordination tools.',
     );

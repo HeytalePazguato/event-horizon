@@ -9,6 +9,7 @@
  * access without a question, because only it has its refresh token.
  */
 import * as crypto from 'crypto';
+import { AGENT_NAMES, type AccessReason, type ConnectedAgent } from './agentAccess.js';
 import { KEY_PREFIX, REFRESH_TTL_SECONDS, type McpAccess, type SignInOutcome, type SignInRequest, type SignInResult } from './mcpOAuth.js';
 import type { StateHolder } from './session/slices.js';
 import type { WindowRegistry } from './session/windowRegistry.js';
@@ -18,7 +19,10 @@ import { visibleText } from './verifyCommand.js';
 
 interface Program {
   id: string;
-  kind: 'login' | 'key';
+  /** `agent`: an agent that the user has connected in Event Horizon. */
+  kind: 'login' | 'key' | 'agent';
+  /** Of the kind `agent`. */
+  agent?: ConnectedAgent;
   name: string;
   since: number;
   lastUsed: number | null;
@@ -34,6 +38,8 @@ export interface McpClientsState {
   allowed: Array<{ signInId: string; name: string; at: number }>;
   /** False: new programs are refused without a question. */
   ask: boolean;
+  /** Connected agents whose access the user has removed. */
+  removedAgents?: ConnectedAgent[];
 }
 
 export const NO_MCP_CLIENTS: McpClientsState = { programs: [], refused: [], allowed: [], ask: true };
@@ -63,6 +69,8 @@ const ASK = 'mcpClients.ask';
 const ANSWER = 'mcpClients.answer';
 const FOCUS = 'mcpClients.focus';
 export const CREATE_KEY = 'mcpClients.createKey';
+export const AGENT_KEY = 'mcpClients.agentKey';
+export const END_AGENT = 'mcpClients.endAgent';
 
 /** How long a sign-in and the permission for it last. */
 const SIGN_IN_MS = 10 * 60_000;
@@ -93,7 +101,7 @@ export function programName(name: string): string {
 
 /** The refresh tokens of a program that was not used for this long have ended. */
 const isAlive = ({ kind, since, lastUsed }: Program): boolean =>
-  kind === 'key' || Date.now() - (lastUsed ?? since) < REFRESH_TTL_SECONDS * 1000 + DAY_MS;
+  kind !== 'login' || Date.now() - (lastUsed ?? since) < REFRESH_TTL_SECONDS * 1000 + DAY_MS;
 
 export function listClients(state: StateHolder<McpClientsState>): McpClientRow[] {
   const { programs, refused } = state.get();
@@ -103,10 +111,47 @@ export function listClients(state: StateHolder<McpClientsState>): McpClientRow[]
   ];
 }
 
-/** Ends the access of a program at once, or forgets that it was refused. */
-export function removeClient(state: StateHolder<McpClientsState>, id: string): void {
-  const { programs, refused, ...rest } = state.get();
-  state.set({ ...rest, programs: programs.filter((p) => p.id !== id), refused: refused.filter((r) => r.clientId !== id) });
+/** Ends the access of a program at once, or forgets that it was refused. Returns the agent, if it was a connected one. */
+export function removeClient(state: StateHolder<McpClientsState>, id: string): ConnectedAgent | null {
+  const { programs, refused, removedAgents = [], ...rest } = state.get();
+  const agent = programs.find((p) => p.id === id)?.agent ?? null;
+  state.set({
+    ...rest,
+    programs: programs.filter((p) => p.id !== id),
+    refused: refused.filter((r) => r.clientId !== id),
+    removedAgents: agent ? [...removedAgents.filter((a) => a !== agent), agent] : removedAgents,
+  });
+  return agent;
+}
+
+/**
+ * The key of a connected agent, which is the same at each call, so that the
+ * settings of the agent stay as they are. It is computed and not stored. Null
+ * if the user has removed the access and did not connect the agent again.
+ */
+export function agentKey(state: StateHolder<McpClientsState>, agent: ConnectedAgent, reason: AccessReason, secret: string): string | null {
+  const keyOf = (id: string): string =>
+    KEY_PREFIX + crypto.createHmac('sha256', secret).update(`mcp-agent\0${agent}\0${id}`).digest('base64url');
+  const { programs, removedAgents = [], ...rest } = state.get();
+  const known = programs.find((p) => p.agent === agent);
+  if (known) {
+    const key = keyOf(known.id);
+    if (known.hash !== hashOf(key)) {
+      // The secret was renewed.
+      known.hash = hashOf(key);
+      state.set({ ...rest, programs, removedAgents });
+    }
+    return key;
+  }
+  if (reason !== 'connect' && removedAgents.includes(agent)) return null;
+  const id = crypto.randomUUID();
+  const key = keyOf(id);
+  state.set({
+    ...rest,
+    programs: [...programs.filter(isAlive), { id, kind: 'agent', agent, name: AGENT_NAMES[agent], since: Date.now(), lastUsed: null, hash: hashOf(key) }],
+    removedAgents: removedAgents.filter((a) => a !== agent),
+  });
+  return key;
 }
 
 export function setAskAboutClients(state: StateHolder<McpClientsState>, ask: boolean): void {
@@ -179,6 +224,16 @@ export class McpClients implements McpAccess {
     });
     requests.handle(FOCUS, (_params, windowId) => { this.focused = windowId; });
     requests.handle(CREATE_KEY, (name) => createKey(state, String(name)));
+    requests.handle(AGENT_KEY, (params) => {
+      if (!options.isHost()) throw new Error('This window is not the host yet');
+      const { agent, reason } = params as { agent: ConnectedAgent; reason: AccessReason };
+      if (!Object.hasOwn(AGENT_NAMES, agent)) throw new Error('Unknown agent');
+      return agentKey(state, agent, reason, options.secret());
+    });
+    requests.handle(END_AGENT, (agent) => {
+      const program = state.get().programs.find((p) => p.agent !== undefined && p.agent === agent);
+      if (program) removeClient(state, program.id);
+    });
     windows.onChange(() => {
       if (!this.asked || this.isOpen(this.asked.windowId)) return;
       // The question has gone with its window.

@@ -26,15 +26,15 @@ The hooks send event payloads to `http://127.0.0.1:28765/copilot`.
 
 ---
 
-## Allow the sign-in
+## Access to the MCP tools
 
-The [MCP tools](../mcp-tools.md) need your permission once. VS Code asks you to sign in when Copilot uses **event-horizon** for the first time. Choose to continue.
+Connecting Copilot in Event Horizon also gives it the [MCP tools](../mcp-tools.md). From VS Code 1.101 on you do not have to sign in: VS Code gets the server and its key from Event Horizon. No key is written to `.vscode/mcp.json`, because projects share that file. In an older editor Event Horizon adds an entry without a key there, and the editor asks you to sign in.
+
+See the access, and remove it, under [Connected Programs](../configuration.md#connected-programs). After you removed it, connect the agent again in Event Horizon, or sign in: let VS Code sign in when it asks. Then:
 
 1. Your browser opens a page with a code of four characters.
-2. The editor window that you used last asks whether the program may connect. If you do not see the question, click the bell in the lower right corner.
-3. If the code is the same, choose **Allow**.
-
-You are asked again only if you sign in again, for example after 30 days without use. See all connected programs, and remove them, under [Connected Programs](../configuration.md#connected-programs).
+2. Go back to the editor window that you used last. A field is open at the top.
+3. Type the code there and press Enter. The code does not belong in the terminal.
 
 ---
 

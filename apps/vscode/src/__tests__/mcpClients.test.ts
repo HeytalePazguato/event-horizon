@@ -1,7 +1,7 @@
 /** Who may use the MCP tools: the question, its limits, and keys. Two windows in one process. */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  createKey, listClients, McpClients, NO_MCP_CLIENTS, programName, removeClient, setAskAboutClients,
+  agentKey, createKey, listClients, McpClients, NO_MCP_CLIENTS, programName, removeClient, setAskAboutClients,
   type McpClientsState, type SignInAnswer, type SignInQuestion,
 } from '../mcpClients.js';
 import type { SignInRequest } from '../mcpOAuth.js';
@@ -352,4 +352,47 @@ describe('the name of a program', () => {
   ])('%j becomes %j', (name, clean) => expect(programName(name)).toBe(clean));
 
   it('is short', () => expect(programName('x'.repeat(1000))).toBe(`${'x'.repeat(40)}...`));
+});
+
+describe('a connected agent', () => {
+  const key = (reason: 'connect' | 'refresh', secret = 'secret') => agentKey(state(), 'claude-code', reason, secret);
+
+  it('gets in without a question, with the same key at each start', async () => {
+    const first = key('refresh')!;
+    expect(key('refresh')).toBe(first);
+    expect(key('connect')).toBe(first);
+    expect(hostWindow().clients.useKey(first)).toBe(true);
+    expect(listClients(state())).toMatchObject([{ kind: 'agent', name: 'Claude Code' }]);
+    expect(JSON.stringify(state().get())).not.toContain(first);
+    await settle();
+    expect(shown).toEqual([]);
+    expect(agentKey(state(), 'cursor', 'refresh', 'secret')).not.toBe(first);
+  });
+
+  it('stays out after the user removed it, until the user connects it again', () => {
+    const first = key('refresh')!;
+    expect(removeClient(state(), listClients(state())[0].id)).toBe('claude-code');
+    expect(hostWindow().clients.useKey(first)).toBe(false);
+    expect(key('refresh')).toBeNull();
+    const second = key('connect')!;
+    expect(second).not.toBe(first);
+    expect(key('refresh')).toBe(second);
+  });
+
+  it('gets a new key when the secret was renewed', () => {
+    const first = key('refresh')!;
+    const second = key('refresh', 'renewed')!;
+    expect(hostWindow().clients.useKey(first)).toBe(false);
+    expect(hostWindow().clients.useKey(second)).toBe(true);
+    expect(listClients(state())).toHaveLength(1);
+  });
+
+  it('gets its key from the host in any window, and loses it when disconnected', async () => {
+    const ask = (method: string, params: unknown) => hostWindow().handlers.get(method)!(params, 'other');
+    const own = ask('mcpClients.agentKey', { agent: 'opencode', reason: 'connect' }) as string;
+    expect(hostWindow().clients.useKey(own)).toBe(true);
+    expect(() => ask('mcpClients.agentKey', { agent: 'toString', reason: 'connect' })).toThrow();
+    ask('mcpClients.endAgent', 'opencode');
+    expect(hostWindow().clients.useKey(own)).toBe(false);
+  });
 });

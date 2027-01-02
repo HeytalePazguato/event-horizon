@@ -15,7 +15,7 @@ Internal hooks continue to authenticate with the startup token directly via `Aut
 
 ## Auth flow for MCP clients (authorization_code + PKCE + refresh_token)
 
-This is the flow Claude Code, Cursor, and the MCP TypeScript SDK use by default. Before `/oauth/authorize` gives a code, the user allows the sign-in in the editor. See [Who may connect](#who-may-connect).
+This is the flow Claude Code, Cursor, and the MCP TypeScript SDK use by default. Before `/oauth/authorize` gives a code, the user confirms the sign-in in the editor. See [Who may connect](#who-may-connect).
 
 ```
 ┌──────────────┐                                   ┌─────────────────┐
@@ -109,17 +109,34 @@ This is the flow Claude Code, Cursor, and the MCP TypeScript SDK use by default.
 
 ## Who may connect
 
-### The question
+### Agents that you connect
 
-Each new sign-in causes one question in the editor: the program's name, a code of four characters and the address that gets the result. The browser page shows the same code. The name comes from the program itself and proves nothing, so allow a program only if you have just started its sign-in and the codes are equal.
+Connecting Claude Code, OpenCode, Copilot or Cursor in Event Horizon is your permission. The agent needs no sign-in and gets a key of its own:
 
-- **Allow** lets this one sign-in through. The program then appears in the list of connected programs and renews its access by itself.
-- **Refuse** is remembered for this client. It is not asked about again until you remove it from the list.
-- **Stop Asking** refuses this and every other new program until you turn the questions on again in the settings window of Event Horizon.
+| Agent | Where its key is |
+|-------|------------------|
+| Claude Code | `~/.claude.json` |
+| OpenCode | `~/.config/opencode/opencode.json` |
+| Cursor | `~/.cursor/mcp.json` |
+| Copilot | In no file. VS Code 1.101 or later gets it from the extension when it starts the server. In an older editor Copilot signs in. |
 
-The question appears in the editor window that you used last. If that is not known, it appears in the window that hosts the session. Only one question is open at a time, at most five sign-ins wait, and after three without a permission within ten minutes no new question appears until the first of them is ten minutes old.
+Event Horizon makes these files readable only by you. Whoever can read or copy one can use the key, so do not share or commit it. The key is an HMAC over the ID of the access, made with the startup token; the session stores only its SHA-256 hash. It counts only for `/mcp`.
 
-The browser page waits for the answer for ten minutes. An answer that comes later still counts for ten minutes if the page is open: reload it. If the program has stopped waiting, start its sign-in again. This asks once more.
+**Remove** in the list ends the access and takes the key out of the settings. It stays removed until you connect the agent again; the agent can also sign in like any other program. Disconnecting an agent ends its access and removes the MCP entry.
+
+### The code
+
+Each sign-in of any other program opens a field in the editor. It shows the name of the program and the address that gets the result. The browser page shows a code of four characters. Typing the code into the field lets this one sign-in through. The program then appears in the list of connected programs and renews its access by itself.
+
+This is the method that is known as number matching. A button could be clicked by mistake, or to get rid of repeated requests. The code is only on the page of the sign-in, so a program that asks in the background cannot get in. The name comes from the program itself and proves nothing: type the code only if you have just started the sign-in.
+
+- **Three wrong codes**, or closing the field with Esc, end this sign-in. Start it again in the program.
+- **Refuse this program**, the first button of the field, is remembered for this client. It is not asked about again until you remove it from the list.
+- **Refuse all new programs**, the second button, lasts until you turn the questions on again in the settings window of Event Horizon.
+
+The field opens in the editor window that you used last. If that is not known, it opens in the window that hosts the session. Only one is open at a time, at most five sign-ins wait, and after three without a permission within ten minutes no new one opens until the first of them is ten minutes old.
+
+The browser page waits for ten minutes. A code that comes later still counts for ten minutes if the page is open: reload it. If the program has stopped waiting, start its sign-in again.
 
 ### Why every sign-in asks again
 
@@ -144,19 +161,19 @@ Make one key for each program. Event Horizon stores only a SHA-256 hash of it. K
 
 ### The list
 
-**Connected Programs** in the settings window of Event Horizon shows each program with its name, its kind (signed in, key or refused), since when, and its last use to the minute. **Remove** ends the access at once, including access and refresh tokens that were already given out. The list is part of the shared session: it is the same in all windows and survives a reload and a change of the host window.
+**Connected Programs** in the settings window of Event Horizon shows each program with its name, its kind (connected agent, signed in, key or refused), since when, and its last use to the minute. **Remove** ends the access at once, including access and refresh tokens that were already given out. The list is part of the shared session: it is the same in all windows and survives a reload and a change of the host window.
 
 ### Workers that Event Horizon starts
 
 A worker needs no sign-in and causes no question. It gets a key of its own in the environment variable `EH_WORKER_KEY`, and its CLI sends it in the header `X-Event-Horizon-Worker`. The key is an HMAC over the ID of the worker, made with the startup token. It counts only for `/mcp` and only while the worker is in the session's list of running workers, so it ends with the worker.
 
-The key is in no file, command line or log. The MCP entries contain only the name of the variable:
+The key is in no file, command line or log. The MCP entries contain only the name of its variable:
 
 | CLI | Where the entry is |
 |-----|--------------------|
 | Claude Code | `~/.event-horizon/claude-worker-mcp.json`, passed with `--mcp-config` |
 | OpenCode | The environment variable `OPENCODE_CONFIG_CONTENT` of the worker. If you use this variable yourself and it is not plain JSON, the worker uses the sign-in of OpenCode instead. |
-| Cursor | `~/.cursor/mcp.json`. The editor of Cursor uses the same entry. It has no key, so it signs in as usual. |
+| Cursor | `~/.cursor/mcp.json`. The editor of Cursor uses the same entry, with its own key in another header. |
 
 Workers are not in the list of connected programs. To end the access of one, stop it.
 
@@ -225,7 +242,7 @@ If you skip step 2, hooks from v1.x will return `401 Unauthorized` on every requ
 - **Constant-time comparisons**: secret, token, and PKCE comparisons all use `crypto.timingSafeEqual` to prevent timing side-channels.
 - **Web pages**: a page in the browser cannot use the server. Every request with a foreign `Host` or `Origin` gets `403`. This also covers DNS rebinding, where a foreign page makes its own host name point to `127.0.0.1`.
 - **Redirect addresses**: a code is sent only to `http://127.0.0.1`, `http://localhost` or `http://[::1]` with any port, to Cursor's own handler (`cursor://anysphere.cursor-mcp/oauth/...`), or to exactly `https://vscode.dev/redirect` or `https://insiders.vscode.dev/redirect`. VS Code needs these two websites in remote windows and as a fallback; they pass the code on to the editor. Registration leaves out all other addresses and fails with `invalid_redirect_uri` if none remains.
-- **Other users of the same computer**: binding to `127.0.0.1` keeps the network out, but not other accounts. Such an account can start a sign-in and cause a question, under any name. It gets no access unless you allow it, so compare the code. It can also use up the limits, so that your own sign-in has to wait; a key works meanwhile.
+- **Other users of the same computer**: binding to `127.0.0.1` keeps the network out, but not other accounts. Such an account can start a sign-in and cause a question, under any name. It gets no access unless you type its code, which you do not see. It can also use up the limits, so that your own sign-in has to wait; a key works meanwhile.
 - **Scripts with the startup token**: tokens from `client_credentials` need no question and are not in the list, because such a caller already has the token of your session.
 - **Clients of earlier versions**: access that was given without a question has ended. The client signs in once more and causes a question. Its old `client_id` stays valid, but has no name to show. If it tries to renew its old access, it gets `invalid_client`, so that it registers again with its name.
 
@@ -234,7 +251,8 @@ If you skip step 2, hooks from v1.x will return `401 Unauthorized` on every requ
 | Caller                           | Auth                                                      | Why                                                                                     |
 |----------------------------------|-----------------------------------------------------------|-----------------------------------------------------------------------------------------|
 | First-party hooks (Claude Code, OpenCode, Copilot, Cursor) | `Authorization: Bearer <startup-token>`                   | Already configured with the startup token at install time. Running an OAuth flow from a shell hook adds token-refresh complexity for no security gain. |
-| Standard MCP clients (default)   | OAuth 2.1 authorization_code + PKCE + refresh_token → JWT | MCP spec default. Clients discover the server via RFC 9728, register via DCR, and run the full browser-redirect flow. The user allows each sign-in. |
+| Standard MCP clients (default)   | OAuth 2.1 authorization_code + PKCE + refresh_token → JWT | MCP spec default. Clients discover the server via RFC 9728, register via DCR, and run the full browser-redirect flow. The user types the code of each sign-in into the editor. |
+| Agents connected in Event Horizon | `Authorization: Bearer <key>`                        | Connecting the agent is the permission. Event Horizon writes the key into the agent's user settings. |
 | Programs without OAuth           | `Authorization: Bearer <key>`                             | The user makes a key for the program and pastes it into its settings.                   |
 | CLI / scripts / automation       | OAuth 2.1 client_credentials → JWT                        | Skips the browser redirect. Any caller that already knows the startup token can trade it for a JWT at `/oauth/token` without DCR. |
 

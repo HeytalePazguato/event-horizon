@@ -7,14 +7,15 @@ import * as path from 'path';
 import * as os from 'os';
 import * as fsp from 'fs/promises';
 import { isDeepStrictEqual } from 'util';
-import { runSetupClaudeCodeHooks, isClaudeCodeHooksInstalled, removeClaudeCodeHooks } from './setupHooks.js';
-import { runSetupOpenCodeHooks, isOpenCodeHooksInstalled, removeOpenCodeHooks } from './setupOpenCodeHooks.js';
-import { runSetupCopilotHooks, isCopilotHooksInstalled, removeCopilotHooks } from './setupCopilotHooks.js';
-import { setupCursorHooks, isCursorHooksInstalled, removeCursorHooks, registerCursorMcpServer } from './setupCursorHooks.js';
+import { runSetupClaudeCodeHooks, isClaudeCodeHooksInstalled, removeClaudeCodeHooks, registerMcpServer, unregisterMcpServer } from './setupHooks.js';
+import { runSetupOpenCodeHooks, isOpenCodeHooksInstalled, removeOpenCodeHooks, registerOpenCodeMcpServer, unregisterOpenCodeMcpServer } from './setupOpenCodeHooks.js';
+import { runSetupCopilotHooks, isCopilotHooksInstalled, removeCopilotHooks, registerCopilotMcpServer, unregisterCopilotMcpServer } from './setupCopilotHooks.js';
+import { setupCursorHooks, isCursorHooksInstalled, removeCursorHooks, registerCursorMcpServer, unregisterCursorMcpServer } from './setupCursorHooks.js';
 import type { SkillInfo } from './skillScanner.js';
 import { EventSearchEngine } from './eventSearch.js';
 import { commandDocument } from './verifyCommand.js';
 import { mustAskBeforeVerify, setAskBeforeVerify } from './verifyQuestion.js';
+import type { AccessReason, ConnectedAgent } from './agentAccess.js';
 import { takeBackApproval } from './verifyApprovals.js';
 import { listClients, removeClient, setAskAboutClients } from './mcpClients.js';
 import type { HostManagers, HostServices } from './hostServices.js';
@@ -529,6 +530,14 @@ function readRole(value: unknown): Omit<RoleDefinition, 'builtIn'> | null {
   return { id, name, description, instructions, skills };
 }
 
+/** Writes the MCP entry of an agent, with its key if it has one. */
+const WRITE_ACCESS: Record<ConnectedAgent, (reason: AccessReason) => Promise<void>> = {
+  'claude-code': registerMcpServer,
+  opencode: registerOpenCodeMcpServer,
+  copilot: registerCopilotMcpServer,
+  cursor: registerCursorMcpServer,
+};
+
 /**
  * Serves the tabs of all windows from this window's managers: publishes their
  * changes and runs the actions on them. The bus leaves it idle in a replica.
@@ -536,7 +545,7 @@ function readRole(value: unknown): Omit<RoleDefinition, 'builtIn'> | null {
 export function serveTabs(
   bus: WebviewBus,
   managers: HostManagers,
-  services: Pick<HostServices, 'database' | 'databaseProblem' | 'periodicUpdates' | 'graphs' | 'projectOfWindow' | 'openProjects' | 'onProjectsChange'>,
+  services: Pick<HostServices, 'database' | 'databaseProblem' | 'periodicUpdates' | 'graphs' | 'projectOfWindow' | 'projectRootFor' | 'openProjects' | 'onProjectsChange'>,
 ): void {
   const { agents, metrics, costs, plans, roles, profiles, knowledge, workers, medals, singularity, verifyApprovals, mcpClients } = managers;
 
@@ -594,7 +603,8 @@ export function serveTabs(
     try {
       const since = Date.now() - 10 * 60 * 1000;
       const events = services.database?.queryEvents({ since, limit: 200 }) ?? [];
-      const sessions = services.database?.getSessions(since).slice(0, 50) ?? [];
+      const sessions = (services.database?.getSessions(since).slice(0, 50) ?? [])
+        .map((session) => ({ ...session, cwd: services.projectRootFor(session.cwd ?? undefined) }));
       return events.length > 0 || sessions.length > 0 ? { type: 'event-history', events, sessions } : null;
     } catch {
       return null; // the tab works without it
@@ -606,7 +616,7 @@ export function serveTabs(
     const reply = (message: SharedMessage): void => bus.replyTo(windowId, message);
     void connectedAgents().then(reply);
 
-    const known = agents.getAllAgents();
+    const known = agents.getAllAgents().map((agent) => ({ ...agent, cwd: services.projectRootFor(agent.cwd) }));
     if (known.length > 0 || refresh) reply({ type: 'init-state', agents: known, metrics: metrics.getAllMetrics() });
     // The ledger includes agents that are gone, which the metrics no longer contain.
     reply({ type: 'cost-totals', totalUsd: costs.grandTotal(), byAgent: Object.fromEntries(costs.ledger.allTotals()) });
@@ -895,7 +905,11 @@ export function serveTabs(
         if (text(message.project) && text(message.command)) takeBackApproval(verifyApprovals, { project: message.project as string, command: message.command as string });
         return;
       case 'mcp-client-remove':
-        if (text(message.id)) removeClient(mcpClients, message.id as string);
+        if (text(message.id)) {
+          const agent = removeClient(mcpClients, message.id as string);
+          // Without its key the agent can sign in like any other program.
+          if (agent) void WRITE_ACCESS[agent]('refresh').catch((err: unknown) => console.warn(`[Event Horizon] Could not update the settings of ${agent}:`, err));
+        }
         return;
       case 'mcp-clients-ask':
         if (typeof message.ask === 'boolean') setAskAboutClients(mcpClients, message.ask);
@@ -933,18 +947,24 @@ export function postToTab(message: WebviewPayload): void {
   void universePanel?.webview.postMessage(message);
 }
 
+/** Removes the hooks, the access to the MCP tools and its entry in the settings of the agent. */
+const disconnect = (removeHooks: () => Promise<unknown>, removeAccess: () => Promise<void>) => async (): Promise<void> => {
+  await removeHooks();
+  await removeAccess();
+};
+
 /** Connected agents with the functions that set them up and remove them. */
 const AGENT_SETUP: Record<string, { setup(): Promise<unknown>; remove(): Promise<unknown>; removed: string }> = {
-  'claude-code': { setup: runSetupClaudeCodeHooks, remove: removeClaudeCodeHooks, removed: 'Claude Code hooks removed.' },
-  'opencode': { setup: runSetupOpenCodeHooks, remove: removeOpenCodeHooks, removed: 'OpenCode plugin removed.' },
-  'copilot': { setup: runSetupCopilotHooks, remove: removeCopilotHooks, removed: 'Copilot hooks removed.' },
-  'cursor': { setup: setupCursor, remove: removeCursorHooks, removed: 'Cursor hooks removed.' },
+  'claude-code': { setup: runSetupClaudeCodeHooks, remove: disconnect(removeClaudeCodeHooks, unregisterMcpServer), removed: 'Claude Code hooks removed.' },
+  'opencode': { setup: runSetupOpenCodeHooks, remove: disconnect(removeOpenCodeHooks, unregisterOpenCodeMcpServer), removed: 'OpenCode plugin removed.' },
+  'copilot': { setup: runSetupCopilotHooks, remove: disconnect(removeCopilotHooks, unregisterCopilotMcpServer), removed: 'Copilot hooks removed.' },
+  'cursor': { setup: setupCursor, remove: disconnect(removeCursorHooks, unregisterCursorMcpServer), removed: 'Cursor hooks removed.' },
 };
 
 async function setupCursor(): Promise<void> {
   try {
     await setupCursorHooks();
-    await registerCursorMcpServer();
+    await registerCursorMcpServer('connect');
     void vscode.window.showInformationMessage('Event Horizon: Cursor hooks installed.');
   } catch (err) {
     void vscode.window.showErrorMessage(`Event Horizon: Failed to set up Cursor hooks. ${err instanceof Error ? err.message : String(err)}`);
@@ -1065,8 +1085,9 @@ export function createUniverseTab(
         if (!agent) return;
         void (msg.type === 'setup-agent' ? agent.setup() : agent.remove()).then(() => {
           if (msg.type === 'remove-agent') void vscode.window.showInformationMessage(`Event Horizon: ${agent.removed}`);
-          sendToHost({ type: 'agents-configured' });
-        });
+        }).catch((err: unknown) => {
+          void vscode.window.showErrorMessage(`Event Horizon: ${err instanceof Error ? err.message : String(err)}`);
+        }).finally(() => sendToHost({ type: 'agents-configured' }));
         return;
       }
       case 'mcp-key-create':

@@ -21,6 +21,7 @@ import * as fsp from 'fs/promises';
 import * as path from 'path';
 import * as os from 'os';
 import { execFile } from 'child_process';
+import { accessHeaders, endAccess, writeMcpEntry, type AccessReason } from './agentAccess.js';
 import { getAuthToken } from './eventServer.js';
 import { EH_PORT, assertPortNotBusy, pointsAtEh } from './port.js';
 import { hookScriptsCurrent, reportCommand, runsHookScript, writeHookScripts } from './hookScripts.js';
@@ -210,38 +211,25 @@ export async function updateLegacyOpenCodeConfigHooks(): Promise<void> {
   } catch { /* file doesn't exist or not writable — skip */ }
 }
 
-/**
- * Register Event Horizon as an MCP server in OpenCode's config.
- * Reads ~/.config/opencode/opencode.json, merges our entry under "mcp".
- */
-export async function registerOpenCodeMcpServer(): Promise<void> {
-  const configPath = path.join(os.homedir(), '.config', 'opencode', 'opencode.json');
-  // v2.0.0: MCP URL no longer carries ?token=. OpenCode's MCP client
-  // discovers auth via RFC 9728 .well-known/oauth-protected-resource and
-  // obtains JWT access tokens through OAuth 2.1 client_credentials flow.
-  const mcpUrl = `http://127.0.0.1:${EH_PORT}/mcp`;
+const openCodeJson = (): string => path.join(os.homedir(), '.config', 'opencode', 'opencode.json');
 
-  let config: Record<string, unknown> = {};
-  try {
-    const raw = await fsp.readFile(configPath, 'utf8');
-    config = JSON.parse(raw);
-  } catch {
-    // File doesn't exist or is invalid — start fresh
-  }
+/** Register Event Horizon as an MCP server in OpenCode's config, without changing other servers. */
+export async function registerOpenCodeMcpServer(reason: AccessReason = 'refresh'): Promise<void> {
+  const headers = await accessHeaders('opencode', reason);
+  await writeMcpEntry(openCodeJson(), 'mcp', {
+    type: 'remote', url: `http://127.0.0.1:${EH_PORT}/mcp`, enabled: true, ...(headers.Authorization && { oauth: false, headers }),
+  });
+}
 
-  const mcp = (config.mcp ?? {}) as Record<string, unknown>;
-  mcp['event-horizon'] = { type: 'remote', url: mcpUrl, enabled: true };
-  config.mcp = mcp;
-
-  const dir = path.dirname(configPath);
-  await fsp.mkdir(dir, { recursive: true });
-  await fsp.writeFile(configPath, JSON.stringify(config, null, 2), 'utf8');
+export async function unregisterOpenCodeMcpServer(): Promise<void> {
+  await endAccess('opencode');
+  await writeMcpEntry(openCodeJson(), 'mcp', null);
 }
 
 export async function runSetupOpenCodeHooks(): Promise<void> {
   try {
     const { detected } = await setupOpenCodeHooks();
-    await registerOpenCodeMcpServer();
+    await registerOpenCodeMcpServer('connect');
     const v2Note = detected === 1
       ? ' OpenCode v2 is supported too — reinstall from the Connect panel after upgrading.'
       : '';

@@ -94,6 +94,7 @@ function createWindow(windowId: string) {
     databaseProblem: 'The saved history is not available.',
     periodicUpdates: () => [{ type: 'traces-update', spans: [], aggregate: {} }],
     graphs: new ProjectGraphLifecycle(),
+    projectRootFor: (cwd: string | undefined) => cwd,
     projectOfWindow: async () => null,
     openProjects: async () => [path.resolve('/work/alpha')],
     onProjectsChange: () => {},

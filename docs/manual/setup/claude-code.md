@@ -65,15 +65,15 @@ If you have no statusLine, nothing is installed by default, because a custom sta
 
 ---
 
-## Allow the sign-in
+## Access to the MCP tools
 
-The [MCP tools](../mcp-tools.md) need your permission once. In a Claude Code session, enter `/mcp`, choose **event-horizon** and **Authenticate**. Workers that Event Horizon starts need no sign-in.
+Connecting Claude Code in Event Horizon also gives it the [MCP tools](../mcp-tools.md). You do not have to sign in: Event Horizon writes a key for Claude Code into `~/.claude.json`, which only you can read. Restart running sessions once after connecting. Do not share or commit that file while the key is in it.
+
+See the access, and remove it, under [Connected Programs](../configuration.md#connected-programs). After you removed it, connect the agent again in Event Horizon, or sign in: enter `/mcp`, choose **event-horizon** and **Authenticate**. Then:
 
 1. Your browser opens a page with a code of four characters.
-2. The editor window that you used last asks whether the program may connect. If you do not see the question, click the bell in the lower right corner.
-3. If the code is the same, choose **Allow**.
-
-You are asked again only if you sign in again, for example after 30 days without use. See all connected programs, and remove them, under [Connected Programs](../configuration.md#connected-programs).
+2. Go back to the editor window that you used last. A field is open at the top.
+3. Type the code there and press Enter. The code does not belong in the terminal.
 
 ---
 

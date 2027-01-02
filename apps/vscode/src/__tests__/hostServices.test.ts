@@ -184,6 +184,27 @@ async function readDatabase<T>(read: (db: EventHorizonDB) => T): Promise<T> {
   }
 }
 
+describe('agents in the tab', () => {
+  it('does not count the temporary session of `claude --resume`', async () => {
+    const { services, managers, events } = setup();
+    await services.start({ dir });
+    services.onAgentEvent(event('message.receive', { cwd: dir }, 'temporary'));
+    services.onAgentEvent(event('agent.spawn', { cwd: dir, startSource: 'resume' }, 'resumed'));
+    services.onAgentEvent(event('message.receive', { cwd: dir }, 'resumed'));
+    expect(managers.agents.getAllAgents().map((a) => a.id)).toEqual(['resumed']);
+    expect(events.map((e) => e.agentId)).toEqual(['resumed', 'resumed']);
+  });
+
+  it('names an agent after its project while it works in a subfolder', async () => {
+    const { services, managers, events } = setup();
+    await services.start({ dir });
+    const sub = path.join(dir, 'apps', 'vscode');
+    services.onAgentEvent(event('agent.spawn', { cwd: sub }));
+    expect(events[0].payload.cwd).toBe(dir);
+    expect(managers.agents.getAgent('claude-1')?.cwd).toBe(sub);
+  });
+});
+
 describe('start and stop', () => {
   it('leaves no timer, watcher or listener behind', async () => {
     vi.useFakeTimers(FAKE_TIMERS as never);
