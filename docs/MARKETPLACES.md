@@ -4,9 +4,9 @@ Event Horizon is distributed via two marketplaces: the **VS Code Marketplace** f
 
 ## Editor → marketplace matrix
 
-| Editor | Marketplace | Repo secret |
+| Editor | Marketplace | Access |
 |--------|-------------|-------------|
-| VS Code | VS Code Marketplace | `VSCE_PAT` |
+| VS Code | VS Code Marketplace | Trusted Publishing, no secret |
 | Cursor | Open VSX | `OVSX_PAT` |
 | VSCodium | Open VSX | `OVSX_PAT` |
 | Windsurf | Open VSX | `OVSX_PAT` |
@@ -15,7 +15,7 @@ Event Horizon is distributed via two marketplaces: the **VS Code Marketplace** f
 | Coder / code-server | Open VSX | `OVSX_PAT` |
 | Visual Studio (full IDE) | NOT SUPPORTED | — |
 
-Every Open VSX row is published by the `ovsx publish` step in `.github/workflows/ci.yml` using the `OVSX_PAT` secret.
+Every Open VSX row is published by the `publish-open-vsx` job in `.github/workflows/ci.yml` using the `OVSX_PAT` secret. The VS Code Marketplace trusts that workflow file through a Trusted Publishing policy (owner `HeytalePazguato`, repository `event-horizon`, workflow `ci.yml`), set on the publisher's page. Renaming the file or the repository breaks the policy.
 
 ## Why not Visual Studio IDE?
 
@@ -32,7 +32,7 @@ Microsoft's VS Code Marketplace Terms of Use restrict consumption of its gallery
 
 ## CI flow
 
-- Push to `master` → the `release` job in `ci.yml` tags the release, publishes the VSIX to the VS Code Marketplace via `vsce`, then publishes to Open VSX via `ovsx publish` (`continue-on-error: true`).
+- Push to `master` → the `release` job in `ci.yml` tags the release and attaches the VSIX to it. Then `publish-marketplace` and `publish-open-vsx` publish that VSIX, independently of each other. Both skip a version that the store already has, so a failed job can be run again.
 - Push to `release/*` → the `package-prerelease` job builds a pre-release VSIX and creates a GitHub pre-release. Pre-releases are **not** pushed to the VS Code Marketplace or to Open VSX — since both marketplaces reject duplicate version numbers and we use the same `X.Y.Z` across a release branch's alphas/betas/rcs and its stable tag, publishing a pre-release would block the stable publish. Test pre-releases by downloading the VSIX from the GitHub pre-release page and installing it manually.
 
 See [`docs/PUBLISHING.md`](PUBLISHING.md) for the end-to-end publisher setup, token generation, namespace claim, and manual-publish fallback.

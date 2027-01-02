@@ -450,15 +450,70 @@ jobs:
           files: apps/vscode/*.vsix
           generate_release_notes: true
 
-      - name: Publish to VS Code Marketplace
-        if: steps.tag.outputs.TAG_EXISTS != 'true'
-        run: cd apps/vscode && npx @vscode/vsce publish --no-dependencies --packagePath *.vsix
-        env:
-          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+  # Both stores get the VSIX of the GitHub release. They skip a version they
+  # already have, so a failed job can be run again.
+  publish-marketplace:
+    name: Publish to VS Code Marketplace
+    runs-on: ubuntu-latest
+    needs: release
+    permissions:
+      contents: read
+      # The Marketplace trusts this workflow file (Trusted Publishing); there is no stored token.
+      id-token: write
 
-      - name: Publish to Open VSX
-        if: steps.tag.outputs.TAG_EXISTS != 'true'
-        continue-on-error: true
-        run: cd apps/vscode && npx ovsx publish --no-dependencies --packagePath *.vsix
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Download VSIX
+        run: gh release download "v$(node -p "require('./apps/vscode/package.json').version")" --pattern '*.vsix' --output apps/vscode/release.vsix
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Publish
+        run: cd apps/vscode && pnpm exec vsce publish --oidc --skip-duplicate --packagePath release.vsix
+
+  publish-open-vsx:
+    name: Publish to Open VSX
+    runs-on: ubuntu-latest
+    needs: release
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Download VSIX
+        run: gh release download "v$(node -p "require('./apps/vscode/package.json').version")" --pattern '*.vsix' --output apps/vscode/release.vsix
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Publish
+        run: cd apps/vscode && pnpm exec ovsx publish --skip-duplicate --packagePath release.vsix
         env:
           OVSX_PAT: ${{ secrets.OVSX_PAT }}
