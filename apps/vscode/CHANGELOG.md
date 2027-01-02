@@ -4,6 +4,8 @@ All notable changes to the Event Horizon VS Code extension will be documented in
 
 ## [Unreleased]
 
+## [3.5.0] — 2027-01-01
+
 ### After updating
 - **Reload every open editor window once.** All windows must run this version.
 - **Restart OpenCode and running Claude Code sessions once.** They still hold the old access token.
