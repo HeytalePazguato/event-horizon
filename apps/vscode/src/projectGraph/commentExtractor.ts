@@ -72,11 +72,16 @@ function parseSourceLocationLine(loc: string | undefined): number | null {
   return isNaN(n) ? null : n;
 }
 
+// C# groups consecutive `///` lines into one `documentation_comment` node.
+function isCommentNode(node: TSNode): boolean {
+  return node.type === 'comment' || node.type === 'documentation_comment';
+}
+
 /**
  * Collect all comment nodes from the AST via depth-first traversal.
  */
 function collectCommentNodes(node: TSNode, out: TSNode[]): void {
-  if (node.type === 'comment') {
+  if (isCommentNode(node)) {
     out.push(node);
     return;
   }
@@ -92,7 +97,7 @@ function collectCommentNodes(node: TSNode, out: TSNode[]): void {
 function findNextDeclarationSibling(commentNode: TSNode): TSNode | null {
   let sibling = commentNode.nextNamedSibling;
   while (sibling) {
-    if (sibling.type === 'comment') {
+    if (isCommentNode(sibling)) {
       sibling = sibling.nextNamedSibling;
       continue;
     }
@@ -255,10 +260,19 @@ export async function extractRationale(
     const commentNodes: TSNode[] = [];
     collectCommentNodes(tree.rootNode, commentNodes);
 
-    for (const commentNode of commentNodes) {
-      const raw = commentNode.text;
+    // A C# documentation comment is read line by line, so that a TODO or WHY on
+    // any of its lines is found.
+    const comments = commentNodes.flatMap((commentNode) => {
       const startLine = commentNode.startPosition.row + 1;
-      const endLine = commentNode.endPosition.row + 1;
+      if (commentNode.type !== 'documentation_comment') {
+        return [{ commentNode, raw: commentNode.text, startLine, endLine: commentNode.endPosition.row + 1 }];
+      }
+      return commentNode.text.trimEnd().split(/\r?\n/).map((line, i) => (
+        { commentNode, raw: line.trim(), startLine: startLine + i, endLine: startLine + i }
+      ));
+    });
+
+    for (const { commentNode, raw, startLine, endLine } of comments) {
 
       if (isJSDoc(raw)) {
         const nextDecl = findNextDeclarationSibling(commentNode);

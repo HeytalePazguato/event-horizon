@@ -50,11 +50,13 @@ export interface PersistedKnowledgeEntry {
   tags?: string[];
   validFrom: number;
   validUntil?: number;
-  /** Agent ID or 'user'. Columns below were added in 3.3.0 — see ensureKnowledgeColumns. */
+  /** Agent ID or 'user'. Columns from here on were added later — see ensureKnowledgeColumns. */
   authorId?: string;
   createdAt?: number;
   tier?: string;
   source?: string;
+  projectRoot?: string;
+  assignment?: string;
 }
 
 export interface AgentSession {
@@ -106,6 +108,21 @@ export interface EventQueryOptions {
   limit?: number;
   offset?: number;
 }
+
+export interface EventSearchOptions {
+  agentId?: string;
+  type?: string;
+  since?: number;
+  /** Working folders as stored with the events; null stands for events without one. */
+  workspaces?: Array<string | null>;
+  /** Leaves out tool calls that were saved with shared knowledge in their input or output. */
+  hideKnowledge?: boolean;
+  limit?: number;
+  offset?: number;
+}
+
+/** More words than this do not make a search more exact. */
+const MAX_SEARCH_WORDS = 12;
 
 // ── Schema ─────────────────────────────────────────────────────────────────
 
@@ -195,17 +212,19 @@ CREATE TRIGGER IF NOT EXISTS events_ad AFTER DELETE ON events BEGIN
 END;
 `;
 
-/** Columns the knowledge table gained in 3.3.0 when it became the system of record. */
+/** Columns the knowledge table gained in 3.3.0, when it became the system of record, and in 3.5.0 for projects. */
 const KNOWLEDGE_ADDED_COLUMNS: Array<[name: string, type: string]> = [
   ['author_id', 'TEXT'],
   ['created_at', 'INTEGER'],
   ['tier', 'TEXT'],
   ['source', 'TEXT'],
+  ['project_root', 'TEXT'],
+  ['assignment', 'TEXT'],
 ];
 
 /**
- * Idempotently add any missing 3.3.0 knowledge columns. Databases created before
- * 3.3.0 already have the table without them, so `CREATE TABLE IF NOT EXISTS`
+ * Idempotently add any missing knowledge columns. Databases of older versions
+ * already have the table without them, so `CREATE TABLE IF NOT EXISTS`
  * alone can't introduce them. Returns true if the schema changed.
  */
 function ensureKnowledgeColumns(db: Database): boolean {
@@ -219,6 +238,103 @@ function ensureKnowledgeColumns(db: Database): boolean {
   }
   return changed;
 }
+
+// ── Several databases ──────────────────────────────────────────────────────
+
+/**
+ * Runs `work` in one transaction of `db`, with the tables of `source` readable
+ * as `source.<table>`. All sql.js databases of a process share one file system,
+ * so no row has to pass through JavaScript.
+ */
+export function withAttached(db: Database, source: Database, work: () => void): void {
+  const file = source.exec('PRAGMA database_list')[0].values[0][2];
+  db.run('ATTACH ? AS source', [file]);
+  try {
+    inTransaction(db, work);
+  } finally {
+    db.run('DETACH source');
+  }
+}
+
+export function inTransaction(db: Database, work: () => void): void {
+  db.run('BEGIN');
+  try {
+    work();
+    db.run('COMMIT');
+  } catch (err) {
+    db.run('ROLLBACK');
+    throw err;
+  }
+}
+
+/**
+ * Opens a copy of `data`. With `verify`, a damaged or incomplete file is
+ * refused; otherwise SQLite reports the damage only when it reads that part.
+ */
+export async function openDatabase(data?: ArrayLike<number>, verify = false): Promise<Database> {
+  const SQL = await initSqlJs({ locateFile: locateSqlWasm });
+  const db = new SQL.Database(data && (data instanceof Uint8Array ? data : new Uint8Array(data)));
+  try {
+    if (verify) {
+      const result = db.exec('PRAGMA quick_check(1)')[0]?.values[0]?.[0];
+      if (result !== 'ok') throw new Error(`Damaged database: ${String(result)}`);
+    }
+    // Enable WAL-like performance (pragmas)
+    db.run('PRAGMA journal_mode = MEMORY');
+    db.run('PRAGMA synchronous = OFF');
+    return db;
+  } catch (err) {
+    db.close();
+    throw err;
+  }
+}
+
+/** Bytes of the file that an export writes, without making one. */
+export function databaseBytes(db: Database): number {
+  const pragma = (name: string): number => db.exec(`PRAGMA ${name}`)[0].values[0][0] as number;
+  return pragma('page_count') * pragma('page_size');
+}
+
+interface SearchClause {
+  where: string;
+  params: SqlValue[];
+}
+
+/** Each word must occur in the payload, the agent's name or the event type. */
+function wordsClause(query: string): SearchClause {
+  const words = query.split(/\s+/).filter(Boolean).slice(0, MAX_SEARCH_WORDS);
+  return {
+    where: words.map(() => `(payload LIKE ? ESCAPE '^' OR agent_name LIKE ? ESCAPE '^' OR type LIKE ? ESCAPE '^')`).join(' AND ') || '1',
+    // Payloads are stored as JSON, which writes the backslashes of a Windows path twice.
+    params: words.flatMap((word) => Array<string>(3).fill(`%${JSON.stringify(word).slice(1, -1).replace(/[%_^]/g, '^$&')}%`)),
+  };
+}
+
+/** The cheap conditions come first, because SQLite checks them in this order. */
+function searchClause(match: SearchClause, opts: EventSearchOptions): SearchClause {
+  const where: string[] = [];
+  const params: SqlValue[] = [];
+  if (opts.agentId) { where.push('agent_id = ?'); params.push(opts.agentId); }
+  if (opts.type) { where.push('type = ?'); params.push(opts.type); }
+  if (opts.since) { where.push('timestamp >= ?'); params.push(opts.since); }
+  if (opts.workspaces) {
+    where.push(`(workspace IN (SELECT value FROM json_each(?))${opts.workspaces.includes(null) ? ' OR workspace IS NULL' : ''})`);
+    params.push(JSON.stringify(opts.workspaces));
+  }
+  where.push(match.where);
+  params.push(...match.params);
+  if (opts.hideKnowledge) {
+    const names = ['read_shared', 'write_shared', 'get_shared_summary'].map((name) => `%eh^_${name.replace(/_/g, '^_')}%`);
+    const contains = (text: string): string => names.map(() => `${text} LIKE ? ESCAPE '^'`).join(' OR ');
+    // The name of the tool alone is no content.
+    where.push(`NOT (payload LIKE '%eh^_%^_shared%' ESCAPE '^' AND (${contains("json_remove(payload, '$.toolName')")}))`);
+    params.push(...names);
+  }
+  return { where: where.join(' AND '), params };
+}
+
+/** Rows per step of `copyEventsFrom`; a step takes well under 100 ms. */
+const COPY_BATCH_ROWS = 1000;
 
 // ── Database class ─────────────────────────────────────────────────────────
 
@@ -241,14 +357,10 @@ export class EventHorizonDB {
   /**
    * Create or load a database.
    * @param data Optional existing database buffer to load from.
+   * @param options.verify Refuse a damaged database instead of opening it.
    */
-  static async create(data?: ArrayLike<number>): Promise<EventHorizonDB> {
-    const SQL = await initSqlJs({ locateFile: locateSqlWasm });
-    const db = data ? new SQL.Database(new Uint8Array(data)) : new SQL.Database();
-
-    // Enable WAL-like performance (pragmas)
-    db.run('PRAGMA journal_mode = MEMORY');
-    db.run('PRAGMA synchronous = OFF');
+  static async create(data?: ArrayLike<number>, options: { verify?: boolean } = {}): Promise<EventHorizonDB> {
+    const db = await openDatabase(data, options.verify);
 
     // Create schema
     db.run(SCHEMA_SQL);
@@ -291,8 +403,10 @@ export class EventHorizonDB {
 
   // ── Events ─────────────────────────────────────────────────────────────
 
-  insertEvent(event: AgentEvent, workspace?: string, category?: string): void {
+  /** False when an event with this ID is already stored. */
+  insertEvent(event: AgentEvent, workspace?: string, category?: string): boolean {
     this._insertEventRaw(event, workspace, category);
+    return this.db.getRowsModified() > 0;
   }
 
   /**
@@ -380,8 +494,12 @@ export class EventHorizonDB {
                  ORDER BY timestamp DESC
                  LIMIT ? OFFSET ?`;
 
+    return this.readEvents(sql, [...params, limit, offset]);
+  }
+
+  private readEvents(sql: string, params: SqlValue[]): AgentEvent[] {
     const stmt = this.db.prepare(sql);
-    stmt.bind([...params, limit, offset]);
+    stmt.bind(params);
 
     const results: AgentEvent[] = [];
     while (stmt.step()) {
@@ -403,46 +521,70 @@ export class EventHorizonDB {
     return results;
   }
 
-  searchEvents(query: string, limit = 50): AgentEvent[] {
+  /** The newest events that contain all words of the query, in any order and case. */
+  searchEvents(query: string, options: number | EventSearchOptions = {}): AgentEvent[] {
+    const opts = typeof options === 'number' ? { limit: options } : options;
+    const run = (match: SearchClause): AgentEvent[] => {
+      const { where, params } = searchClause(match, opts);
+      return this.readEvents(
+        `SELECT id, type, agent_id, agent_name, agent_type, timestamp, payload, workspace, category
+         FROM events WHERE ${where} ORDER BY timestamp DESC LIMIT ? OFFSET ?`,
+        [...params, opts.limit ?? 50, opts.offset ?? 0],
+      );
+    };
     if (this.ftsEnabled) {
-      // FTS5 full-text search
-      const sql = `SELECT e.id, e.type, e.agent_id, e.agent_name, e.agent_type, e.timestamp, e.payload, e.workspace, e.category
-                   FROM events e
-                   JOIN events_fts fts ON e.id = fts.id
-                   WHERE events_fts MATCH ?
-                   ORDER BY e.timestamp DESC
-                   LIMIT ?`;
       try {
-        const stmt = this.db.prepare(sql);
-        stmt.bind([query, limit]);
-
-        const results: AgentEvent[] = [];
-        while (stmt.step()) {
-          const row = stmt.getAsObject();
-          results.push({
-            id: row['id'] as string,
-            type: row['type'] as AgentEvent['type'],
-            agentId: row['agent_id'] as string,
-            agentName: (row['agent_name'] as string) ?? '',
-            agentType: (row['agent_type'] as string) as AgentEvent['agentType'],
-            timestamp: row['timestamp'] as number,
-            payload: JSON.parse(row['payload'] as string),
-            workspace: (row['workspace'] as string) ?? undefined,
-            category: (row['category'] as string) ?? undefined,
-          });
-        }
-        stmt.free();
-        return results;
-      } catch {
-        // FTS query syntax error — fall back to LIKE search
-      }
+        return run({ where: 'id IN (SELECT id FROM events_fts WHERE events_fts MATCH ?)', params: [query] });
+      } catch { /* the query is not valid in the syntax of FTS */ }
     }
+    return run(wordsClause(query));
+  }
 
-    // Fallback: LIKE-based search on payload
-    return this.queryEvents({ limit }).filter((e) => {
-      const payloadStr = JSON.stringify(e.payload).toLowerCase();
-      return payloadStr.includes(query.toLowerCase());
-    });
+  /** The working folders of all events that `searchEvents` would find without a limit. */
+  searchWorkspaces(query: string, opts: EventSearchOptions = {}): Array<string | null> {
+    const { where, params } = searchClause(wordsClause(query), opts);
+    const rows = this.db.exec(`SELECT DISTINCT workspace FROM events WHERE ${where}`, params)[0]?.values ?? [];
+    return rows.map(([folder]) => folder as string | null);
+  }
+
+  /** The working folders of all events; null if some have none. Reads only the index, one step for each folder. */
+  eventWorkspaces(): Array<string | null> {
+    this.flushSync();
+    const rows = this.db.exec(
+      `WITH RECURSIVE folder(name) AS (
+         SELECT MIN(workspace) FROM events
+         UNION ALL SELECT (SELECT MIN(workspace) FROM events WHERE workspace > folder.name) FROM folder WHERE folder.name IS NOT NULL
+       )
+       SELECT name FROM folder WHERE name IS NOT NULL
+       UNION ALL SELECT NULL WHERE EXISTS (SELECT 1 FROM events WHERE workspace IS NULL)`,
+    )[0]?.values ?? [];
+    return rows.map(([folder]) => folder as string | null);
+  }
+
+  /**
+   * For each agent and time, the folder that the agent's events named last before
+   * it, else first after it. Null if none did.
+   */
+  findAgentFolders(questions: Array<{ agentId: string; at: number }>): Array<string | null> {
+    this.flushSync();
+    // Events of an agent are in the index in the order of their rowid, so each
+    // search ends at the first match and does not read the whole history.
+    const folder = (time: string, order: string): string => `(
+      SELECT CASE WHEN json_valid(payload) THEN json_extract(payload, '$.cwd') END AS cwd
+      FROM events INDEXED BY idx_events_agent
+      WHERE agent_id = asked.agent AND ${time}
+        -- Shorter ones are the root of a disk, which some agents report when they know no folder.
+        AND CASE WHEN json_valid(payload) THEN length(json_extract(payload, '$.cwd')) > 3 END
+      ORDER BY rowid ${order} LIMIT 1)`;
+    const rows = this.db.exec(
+      `WITH asked AS MATERIALIZED (
+         SELECT key AS position, json_extract(value, '$.agentId') AS agent, json_extract(value, '$.at') AS at FROM json_each(?)
+       )
+       SELECT COALESCE(${folder('timestamp <= asked.at', 'DESC')}, ${folder('timestamp > asked.at', 'ASC')})
+       FROM asked ORDER BY position`,
+      [JSON.stringify(questions)],
+    )[0]?.values ?? [];
+    return rows.map(([cwd]) => (typeof cwd === 'string' ? cwd : null));
   }
 
   getEventCount(): number {
@@ -456,8 +598,8 @@ export class EventHorizonDB {
   insertKnowledge(entry: PersistedKnowledgeEntry): void {
     this.db.run(
       `INSERT OR REPLACE INTO knowledge (id, key, value, scope, plan_id, author, timestamp, tags, valid_from, valid_until,
-                                         author_id, created_at, tier, source)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                                         author_id, created_at, tier, source, project_root, assignment)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         entry.id,
         entry.key,
@@ -473,6 +615,8 @@ export class EventHorizonDB {
         entry.createdAt ?? null,
         entry.tier ?? null,
         entry.source ?? null,
+        entry.projectRoot ?? null,
+        entry.assignment ?? null,
       ]
     );
     this._dirty = true;
@@ -517,6 +661,8 @@ export class EventHorizonDB {
         createdAt: (row['created_at'] as number) ?? undefined,
         tier: (row['tier'] as string) ?? undefined,
         source: (row['source'] as string) ?? undefined,
+        projectRoot: (row['project_root'] as string) ?? undefined,
+        assignment: (row['assignment'] as string) ?? undefined,
       });
     }
     stmt.free();
@@ -713,6 +859,72 @@ export class EventHorizonDB {
     return count;
   }
 
+  /** All ledger entries. */
+  getCostEntries(): CostLedgerRow[] {
+    const agentIds = this.db.exec('SELECT DISTINCT agent_id FROM cost_ledger')[0]?.values ?? [];
+    return agentIds.flatMap(([agentId]) => this.queryCostByAgent(agentId as string));
+  }
+
+  // ── Merging another database ───────────────────────────────────────────
+
+  /** All changes made by `work`, or none when it throws. */
+  atomically(work: () => void): void {
+    inTransaction(this.db, work);
+    this._dirty = true;
+  }
+
+  /**
+   * Adds the events whose ID is not stored yet, in steps, so that other work of
+   * the process can run in between. Repeating an interrupted copy completes it.
+   * @returns Number of events added.
+   */
+  async copyEventsFrom(source: EventHorizonDB): Promise<number> {
+    let added = 0;
+    let after = Number.MIN_SAFE_INTEGER;
+    for (;;) {
+      const last = source.db.exec(
+        'SELECT MAX(r) FROM (SELECT rowid AS r FROM events WHERE rowid > ? ORDER BY rowid LIMIT ?)',
+        [after, COPY_BATCH_ROWS],
+      )[0].values[0][0] as number | null;
+      if (last === null) return added;
+      withAttached(this.db, source.db, () => {
+        // queryEvents would fail on a payload that is not JSON.
+        this.db.run(
+          `INSERT OR IGNORE INTO main.events (id, type, agent_id, agent_name, agent_type, timestamp, payload, workspace, category)
+           SELECT id, type, agent_id, agent_name, agent_type, timestamp, payload, workspace, category
+           FROM source.events
+           WHERE rowid > ? AND rowid <= ? AND id IS NOT NULL AND typeof(timestamp) = 'integer' AND json_valid(payload)
+           ORDER BY rowid`,
+          [after, last],
+        );
+        added += this.db.getRowsModified();
+      });
+      this._dirty = true;
+      after = last;
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  }
+
+  /** Adds sessions. Of two rows for the same session the one that saw more events stays. */
+  mergeSessions(sessions: AgentSession[]): void {
+    for (const session of sessions) {
+      const held = this.db.exec(
+        'SELECT event_count FROM agent_sessions WHERE agent_id = ? AND session_start = ?',
+        [session.agentId, session.sessionStart],
+      )[0]?.values[0][0] as number | undefined;
+      if (held === undefined || held < session.eventCount) this.upsertSession(session);
+    }
+  }
+
+  /** Adds cost entries. They are cumulative, so of two entries with one ID the newer one stays. */
+  mergeCostEntries(entries: CostLedgerRow[]): void {
+    for (const entry of entries) {
+      const held = this.db.exec('SELECT timestamp FROM cost_ledger WHERE id = ?', [entry.id])[0]?.values[0][0] as
+        number | undefined;
+      if (held === undefined || held < entry.timestamp) this.upsertCostEntry(entry);
+    }
+  }
+
   // ── Maintenance ────────────────────────────────────────────────────────
 
   /**
@@ -738,13 +950,15 @@ export class EventHorizonDB {
     return data;
   }
 
-  /**
-   * Get the approximate database size in bytes.
-   * Exports directly rather than via `save()` so the dirty flag is left untouched —
-   * measuring the size must not make unsaved changes look persisted.
-   */
+  /** The full database with queued events. Unlike `save()`, unsaved changes still count as unsaved. */
+  exportCopy(): Uint8Array {
+    this.flushSync();
+    return this.db.export();
+  }
+
+  /** Size of the database file that `save()` would write. */
   getDbSizeBytes(): number {
-    return this.db.export().length;
+    return databaseBytes(this.db);
   }
 
   /** Close the database connection. */

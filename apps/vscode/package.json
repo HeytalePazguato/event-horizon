@@ -1,7 +1,7 @@
 {
   "name": "event-horizon-vscode",
   "publisher": "HeytalePazguato",
-  "version": "3.4.0",
+  "version": "3.5.0",
   "private": true,
   "displayName": "Event Horizon",
   "description": "Multi-agent orchestration for AI coding agents. One agent creates the plan, spawns the team, and manages the project. Shared plans, file locking, inter-agent messaging, budget controls, and live visualization. Works with Claude Code, OpenCode, Copilot, and Cursor.",
@@ -54,7 +54,16 @@
     "type": "git",
     "url": "https://github.com/HeytalePazguato/event-horizon.git"
   },
+  "activationEvents": [
+    "onStartupFinished"
+  ],
   "contributes": {
+    "mcpServerDefinitionProviders": [
+      {
+        "id": "eventHorizon.mcp",
+        "label": "Event Horizon"
+      }
+    ],
     "commands": [
       {
         "command": "eventHorizon.open",
@@ -86,6 +95,10 @@
         "command": "eventHorizon.exportData",
         "title": "Event Horizon: Export Data...",
         "icon": "$(export)"
+      },
+      {
+        "command": "eventHorizon.createMcpKey",
+        "title": "Event Horizon: Create Key for an MCP Program"
       }
     ],
     "menus": {
@@ -116,14 +129,6 @@
     "configuration": {
       "title": "Event Horizon",
       "properties": {
-        "eventHorizon.port": {
-          "type": "number",
-          "default": 28765,
-          "minimum": 1024,
-          "maximum": 65535,
-          "description": "Port for the local event server that receives agent hooks. Requires extension restart.",
-          "order": 1
-        },
         "eventHorizon.fileLockingEnabled": {
           "type": "boolean",
           "default": false,
@@ -139,6 +144,13 @@
           "type": "boolean",
           "default": false,
           "description": "Enable git worktree isolation for spawned agents. Each agent gets its own copy of the repository — eliminates file conflicts entirely. Works with any git host (GitHub, GitLab, Bitbucket). Disable if you don't want extra branches.",
+          "order": 2
+        },
+        "eventHorizon.verifyCommands.ask": {
+          "type": "boolean",
+          "default": true,
+          "scope": "machine",
+          "markdownDescription": "Ask before a verify command of a plan runs for the first time in a project. The text of the command comes from the plan file, which can be part of a repository of somebody else. Turn this off only for unattended runs with plans that you trust. Counts only in your user settings, not in those of a workspace.",
           "order": 2
         },
         "eventHorizon.animationSpeed": {
@@ -541,27 +553,27 @@
     "@event-horizon/renderer": "workspace:*",
     "@event-horizon/ui": "workspace:*",
     "html2canvas": "^1.4.1",
-    "sql.js": "^1.16.0",
-    "tree-sitter-c-sharp": "^0.23.0",
+    "sql.js": "^1.17.0",
+    "tree-sitter-c-sharp": "^0.25.2",
     "tree-sitter-javascript": "^0.25.0",
     "tree-sitter-php": "^0.24.2",
     "tree-sitter-python": "^0.25.0",
     "tree-sitter-typescript": "^0.23.0",
-    "web-tree-sitter": "^0.27.2",
-    "ws": "^8.22.2"
+    "web-tree-sitter": "^0.27.3",
+    "ws": "^8.23.4"
   },
   "devDependencies": {
-    "@types/node": "^26.6.6",
-    "@types/react": "^19.3.0",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
-    "@types/sql.js": "^1.4.11",
+    "@types/sql.js": "^1.16.1",
     "@types/vscode": "^1.100.0",
     "@types/ws": "^8.18.2",
-    "@vscode/vsce": "^4.1.0",
+    "@vscode/vsce": "^4.1.1",
     "esbuild": "^0.28.2",
-    "ovsx": "^1.4.0",
+    "ovsx": "^1.5.1",
     "react": "^19.3.0",
     "react-dom": "^19.3.0",
-    "typescript": "^5.9.3"
+    "typescript": "^6.0.3"
   }
 }

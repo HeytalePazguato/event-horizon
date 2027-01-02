@@ -68,29 +68,6 @@ describe('animationSpeed', () => {
   });
 });
 
-// ── setEventServerPort ──────────────────────────────────────────────────────
-
-describe('eventServerPort', () => {
-  it('defaults to 28765', () => {
-    expect(useCommandCenterStore.getState().eventServerPort).toBe(28765);
-  });
-
-  it('sets a valid port', () => {
-    useCommandCenterStore.getState().setEventServerPort(3000);
-    expect(useCommandCenterStore.getState().eventServerPort).toBe(3000);
-  });
-
-  it('clamps to minimum 1024', () => {
-    useCommandCenterStore.getState().setEventServerPort(80);
-    expect(useCommandCenterStore.getState().eventServerPort).toBe(1024);
-  });
-
-  it('clamps to maximum 65535', () => {
-    useCommandCenterStore.getState().setEventServerPort(70000);
-    expect(useCommandCenterStore.getState().eventServerPort).toBe(65535);
-  });
-});
-
 // ── toggleSettings ──────────────────────────────────────────────────────────
 
 describe('toggleSettings', () => {

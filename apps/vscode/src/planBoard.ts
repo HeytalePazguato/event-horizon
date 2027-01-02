@@ -62,6 +62,8 @@ export interface PlanBoard {
   id: string;
   name: string;
   sourceFile: string;
+  /** Root folder of the project the plan belongs to. Null when unknown. */
+  projectRoot: string | null;
   status: PlanStatus;
   tasks: PlanTask[];
   createdAt: number;
@@ -82,12 +84,24 @@ export interface PlanBoard {
   lastSelfWriteHash: string | null;
 }
 
+/** What changed between two drains: whole boards, and the IDs of removed plans. */
+export interface PlanBoardPatch {
+  /** Applied first. A plan that was removed and loaded again is in both lists. */
+  remove: string[];
+  set: PlanBoard[];
+  activePlanId: string | null;
+}
+
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
 /** Derive a plan ID from a file path (e.g. "AUTH_PLAN.md" → "auth-plan"). */
 export function slugifyFilename(filePath: string): string {
   const base = filePath.split(/[\\/]/).pop()?.replace(/\.md$/i, '') ?? 'inline';
-  return base.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'plan';
+  return slugify(base);
+}
+
+function slugify(text: string): string {
+  return text.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'plan';
 }
 
 // ── Markdown parser ─────────────────────────────────────────────────────────
@@ -270,6 +284,7 @@ export function parsePlanMarkdown(markdown: string, sourceFile: string): PlanBoa
     id: slugifyFilename(sourceFile),
     name: planName,
     sourceFile,
+    projectRoot: null,
     status: 'active',
     tasks,
     createdAt: now,
@@ -290,6 +305,23 @@ export function normalizeSourceFile(sourceFile: string): string {
   if (sourceFile === 'inline') return sourceFile;
   const resolved = path.resolve(sourceFile);
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function isInProject(board: PlanBoard, projectRoot: string): boolean {
+  const root = normalizeSourceFile(projectRoot);
+  if (board.projectRoot) return normalizeSourceFile(board.projectRoot) === root;
+  // Plans saved before projectRoot existed: fall back to where the source file lies.
+  if (!path.isAbsolute(board.sourceFile)) return false;
+  const rel = path.relative(root, normalizeSourceFile(board.sourceFile));
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+/** Active before completed, then latest update. Creation time and ID settle ties. */
+function compareForDefault(a: PlanBoard, b: PlanBoard): number {
+  return Number(b.status === 'active') - Number(a.status === 'active') ||
+    b.lastUpdatedAt - a.lastUpdatedAt ||
+    b.createdAt - a.createdAt ||
+    (a.id < b.id ? -1 : 1);
 }
 
 export type ApplyFileChangeReason = 'not-orchestrator' | 'renumber' | 'duplicate-ids' | 'parse-error' | 'not-found';
@@ -314,6 +346,21 @@ export function resolveBlockedStatus(tasks: PlanTask[]): void {
   }
 }
 
+/** A detached copy with defaults for the fields that older versions did not save. */
+function loadBoard(saved: PlanBoard): PlanBoard {
+  const board = structuredClone(saved);
+  board.tasks ??= [];
+  board.revision ??= 1;
+  board.sourceMissing ??= false;
+  board.lastSelfWriteHash ??= null;
+  board.projectRoot ??= null;
+  for (const t of board.tasks) {
+    t.changedAtRevision ??= board.revision;
+    t.cancelReason ??= null;
+  }
+  return board;
+}
+
 // ── Plan Board Manager (multi-plan) ─────────────────────────────────────────
 
 export class PlanBoardManager {
@@ -324,6 +371,12 @@ export class PlanBoardManager {
   private taskClaimListeners: Array<(task: PlanTask, planId: string) => void> = [];
   private taskCancellingListeners: Array<(task: PlanTask, planId: string) => void> = [];
   private modelTierManager: ModelTierManager | null;
+  // Bookkeeping for drainPatch. Every ID in it is in `boards` or was at the last
+  // drain, so it stays small when nobody drains.
+  private drainedIds = new Set<string>();
+  private changedIds = new Set<string>();
+  private removedIds = new Set<string>();
+  private drainedActiveId: string | null = null;
 
   constructor(modelTierManager?: ModelTierManager) {
     this.modelTierManager = modelTierManager ?? null;
@@ -334,6 +387,10 @@ export class PlanBoardManager {
     this.modelTierManager = m;
   }
 
+  /**
+   * `changedPlanId` is null when the change names no single plan to write back to
+   * its file, so a listener that writes plan files must ignore null.
+   */
   onChange(listener: (boards: Map<string, PlanBoard>, changedPlanId: string | null) => void): void {
     this.changeListeners.push(listener);
   }
@@ -403,18 +460,21 @@ export class PlanBoardManager {
    * Install a merged board in place of the live one: bumps once with the touched
    * IDs, re-evaluates plan completion, notifies, and fires cancelling listeners.
    */
-  private commitMerge(live: PlanBoard, merged: PlanBoard, diff: MergeDiff, force = false): void {
+  private commitMerge(live: PlanBoard, merged: PlanBoard, diff: MergeDiff, force = false, activate = false): void {
+    const activeChanged = activate && this.activePlanId !== merged.id;
+    if (activate) this.activePlanId = merged.id;
     const changed = force || PlanBoardManager.mergeChanged(live, merged, diff);
     if (merged.status === 'completed' && merged.tasks.some((t) => t.status !== 'done' && t.status !== 'aborted')) {
       merged.status = 'active';
     }
     this.checkAutoComplete(merged);
-    if (changed || merged.status !== live.status) {
+    const boardChanged = changed || merged.status !== live.status;
+    if (boardChanged) {
       if (diff.removed.length > 0) this.recordRemoved(merged, diff.removed);
       this.bump(merged, [...diff.added, ...diff.updated, ...diff.cancelling]);
     }
     this.boards.set(merged.id, merged);
-    this.notifyChange(merged.id);
+    if (boardChanged || activeChanged) this.notifyChange(merged.id);
     this.notifyCancelling(merged, diff.cancelling);
   }
 
@@ -423,24 +483,30 @@ export class PlanBoardManager {
    * same source file, the new content is merged into it by task ID (claims,
    * notes and verification survive). Otherwise the plan is loaded fresh.
    */
-  loadOrMergePlan(markdown: string, sourceFile: string, agentId?: string): LoadOrMergeResult {
+  loadOrMergePlan(
+    markdown: string,
+    sourceFile: string,
+    agentId?: string,
+    projectRoot?: string | null,
+  ): LoadOrMergeResult {
     const existing = this.findBySourceFile(sourceFile);
     if (existing) {
       const parsed = this.parseWithTiers(markdown, existing.sourceFile);
       const { board, diff, applied } = mergePlan(existing, parsed);
       if (!applied) return { board: existing, diff, applied: false };
       if (agentId && !board.orchestratorAgentId) board.orchestratorAgentId = agentId;
-      const orchestratorChanged = board.orchestratorAgentId !== existing.orchestratorAgentId;
-      this.activePlanId = board.id;
-      this.commitMerge(existing, board, diff, orchestratorChanged);
+      if (projectRoot && !board.projectRoot) board.projectRoot = projectRoot;
+      const ownershipChanged = board.orchestratorAgentId !== existing.orchestratorAgentId ||
+        board.projectRoot !== existing.projectRoot;
+      this.commitMerge(existing, board, diff, ownershipChanged, true);
       return { board, diff, applied: true };
     }
-    return { board: this.loadFresh(markdown, sourceFile, agentId), diff: null, applied: true };
+    return { board: this.loadFresh(markdown, sourceFile, agentId, projectRoot), diff: null, applied: true };
   }
 
   /** Load a plan from markdown (back-compat wrapper around `loadOrMergePlan`). */
-  loadPlan(markdown: string, sourceFile: string, agentId?: string): PlanBoard {
-    return this.loadOrMergePlan(markdown, sourceFile, agentId).board;
+  loadPlan(markdown: string, sourceFile: string, agentId?: string, projectRoot?: string | null): PlanBoard {
+    return this.loadOrMergePlan(markdown, sourceFile, agentId, projectRoot).board;
   }
 
   /**
@@ -451,6 +517,7 @@ export class PlanBoardManager {
     planId: string,
     markdown: string,
     absPath: string,
+    projectRoot?: string | null,
   ): { success: boolean; error?: string; board?: PlanBoard; diff?: MergeDiff; applied?: boolean } {
     const live = this.boards.get(planId);
     if (!live) return { success: false, error: `Plan not found: ${planId}` };
@@ -467,8 +534,8 @@ export class PlanBoardManager {
     if (!applied) return { success: true, board: live, diff, applied: false };
     board.sourceFile = absPath;
     board.sourceMissing = false;
-    this.activePlanId = board.id;
-    this.commitMerge(live, board, diff, true);
+    if (projectRoot && !board.projectRoot) board.projectRoot = projectRoot;
+    this.commitMerge(live, board, diff, true, true);
     return { success: true, board, diff, applied: true };
   }
 
@@ -511,12 +578,14 @@ export class PlanBoardManager {
     return { applied: true, diff };
   }
 
-  /** Fresh (non-merge) load. Replaces an existing plan with the same ID. */
-  private loadFresh(markdown: string, sourceFile: string, agentId?: string): PlanBoard {
+  /** Fresh (non-merge) load. Replaces an existing plan of the same file; never an inline one. */
+  private loadFresh(markdown: string, sourceFile: string, agentId?: string, projectRoot?: string | null): PlanBoard {
     const board = this.parseWithTiers(markdown, sourceFile);
+    const inline = sourceFile === 'inline';
+    if (inline) board.id = `inline-${slugify(board.name)}`;
 
-    // Handle ID collisions from different files
-    if (this.boards.has(board.id) && this.boards.get(board.id)!.sourceFile !== sourceFile) {
+    // Handle ID collisions from different files (inline content has no file to match)
+    if (this.boards.has(board.id) && (inline || this.boards.get(board.id)!.sourceFile !== sourceFile)) {
       let suffix = 2;
       while (this.boards.has(`${board.id}-${suffix}`)) suffix++;
       board.id = `${board.id}-${suffix}`;
@@ -529,12 +598,14 @@ export class PlanBoardManager {
 
     // Reloading over an existing plan continues its revision sequence
     const previous = this.boards.get(board.id);
+    board.projectRoot = projectRoot || previous?.projectRoot || null;
     if (previous) {
       board.revision = previous.revision;
       this.bump(board, board.tasks.map((t) => t.id));
     }
 
     this.boards.set(board.id, board);
+    this.changedIds.add(board.id);
     this.activePlanId = board.id;
     this.notifyChange(board.id);
     return board;
@@ -547,6 +618,7 @@ export class PlanBoardManager {
   private bump(board: PlanBoard, taskIds: Iterable<string> = []): void {
     board.revision++;
     board.lastUpdatedAt = Date.now();
+    this.changedIds.add(board.id);
     const ids = new Set(taskIds);
     if (ids.size === 0) return;
     for (const t of board.tasks) {
@@ -554,10 +626,17 @@ export class PlanBoardManager {
     }
   }
 
-  /** Remember the hash of content we just wrote to the source file. Not a revision change. */
+  /**
+   * Remember the hash of content we just wrote to the source file. Not a revision
+   * change, and reported without a plan ID: the write-back calls this, and naming
+   * the plan would schedule another write.
+   */
   setSelfWriteHash(planId: string, hash: string | null): void {
     const board = this.boards.get(planId);
-    if (board) board.lastSelfWriteHash = hash;
+    if (!board || board.lastSelfWriteHash === hash) return;
+    board.lastSelfWriteHash = hash;
+    this.changedIds.add(planId);
+    this.notifyChange(null);
   }
 
   /** Flag whether the plan's source file is missing. Bumps the revision only on change. */
@@ -626,6 +705,20 @@ export class PlanBoardManager {
     if (planId) return this.boards.get(planId) ?? null;
     if (this.activePlanId) return this.boards.get(this.activePlanId) ?? null;
     return null;
+  }
+
+  /**
+   * The plan to use when an agent names none: one where it holds a task, else
+   * one it orchestrates, else one of its project. Never an archived plan.
+   */
+  getDefaultPlan(agentId: string, projectRoot: string | null): PlanBoard | null {
+    const candidates = this.getAllPlans().filter((b) => b.status !== 'archived').sort(compareForDefault);
+    // `cancelling` counts: the worker still has to confirm it with `aborted`.
+    const held: TaskStatus[] = ['claimed', 'in_progress', 'cancelling'];
+    return candidates.find((b) => b.tasks.some((t) => t.assignee === agentId && held.includes(t.status)))
+      ?? candidates.find((b) => b.orchestratorAgentId === agentId)
+      ?? (projectRoot ? candidates.find((b) => isInProject(b, projectRoot)) : undefined)
+      ?? null;
   }
 
   /** Get all plans. */
@@ -917,6 +1010,34 @@ export class PlanBoardManager {
   }
 
   /**
+   * Gives back the unfinished tasks of an agent that has ended, so that another
+   * one can claim them. Tasks being cancelled are left to `confirmAbortForLostAgent`.
+   * Returns the IDs of the released tasks.
+   */
+  releaseTasksOf(agentId: string, note: string): string[] {
+    const unfinished: TaskStatus[] = ['claimed', 'in_progress', 'blocked', 'pending'];
+    const released: string[] = [];
+    for (const board of this.boards.values()) {
+      if (board.status === 'archived') continue;
+      const tasks = board.tasks.filter((t) => t.assignee === agentId && unfinished.includes(t.status));
+      if (tasks.length === 0) continue;
+      for (const task of tasks) {
+        task.status = 'pending';
+        task.assignee = null;
+        task.assigneeName = null;
+        task.claimedAt = null;
+        task.notes.push({ agentId: 'event-horizon', agentName: 'Event Horizon', text: note, ts: Date.now() });
+      }
+      resolveBlockedStatus(board.tasks);
+      const ids = tasks.map((t) => t.id);
+      this.bump(board, ids);
+      this.notifyChange(board.id);
+      released.push(...ids);
+    }
+    return released;
+  }
+
+  /**
    * Remove tasks from a board, strip them from other tasks' `blockedBy`, and
    * re-derive blocked/pending. No bump/notify. Returns IDs of surviving tasks
    * that changed (plus the removed IDs, harmless for `bump`).
@@ -974,7 +1095,7 @@ export class PlanBoardManager {
   /** Delete a plan permanently. */
   deletePlan(planId: string): { success: boolean; error?: string } {
     if (!this.boards.has(planId)) return { success: false, error: `Plan not found: ${planId}` };
-    this.boards.delete(planId);
+    this.forget(planId);
     if (this.activePlanId === planId) {
       this.activePlanId = this.findNextActivePlanId();
     }
@@ -1075,6 +1196,7 @@ export class PlanBoardManager {
   retryTask(
     taskId: string,
     planId?: string,
+    nextTier?: (modelTier: string) => string | null,
   ): { success: boolean; error?: string; task?: PlanTask; uncascaded?: string[]; planId?: string; retryAfterMs?: number } {
     const board = this.resolvePlan(planId);
     if (!board) {
@@ -1095,10 +1217,32 @@ export class PlanBoardManager {
     }
 
     const { uncascaded } = this.applyRetry(board, task);
+    if (task.modelTier) task.modelTier = nextTier?.(task.modelTier) ?? task.modelTier;
+    task.verificationStatus = null;
     this.bump(board, [task.id, ...uncascaded]);
     this.notifyChange(board.id);
     const retryAfterMs = Math.min(1000 * Math.pow(2, task.retryCount - 1), 30000);
     return { success: true, task, uncascaded, planId: board.id, retryAfterMs };
+  }
+
+  /**
+   * Record the outcome of a task's verify command. Looks the task up again, as
+   * the plan may have been reloaded while the command ran.
+   */
+  setVerification(
+    planId: string,
+    taskId: string,
+    status: VerificationStatus,
+    note?: { agentId: string; agentName: string; text: string },
+  ): boolean {
+    const board = this.boards.get(planId);
+    const task = board?.tasks.find((t) => t.id === taskId);
+    if (!board || !task) return false;
+    task.verificationStatus = status;
+    if (note) task.notes.push({ ...note, ts: Date.now() });
+    this.bump(board, [taskId]);
+    this.notifyChange(planId);
+    return true;
   }
 
   /** Reset a failed task for retry without bumping/notifying (callers bump once). */
@@ -1190,36 +1334,83 @@ export class PlanBoardManager {
     return { sourceFile: board.sourceFile, taskStatuses };
   }
 
+  private forget(planId: string): void {
+    this.boards.delete(planId);
+    this.changedIds.delete(planId);
+    if (this.drainedIds.has(planId)) this.removedIds.add(planId);
+  }
+
   /** Serialize all plans for persistence. */
   serialize(): PlanBoard[] {
     return Array.from(this.boards.values()).map((b) => structuredClone(b));
   }
 
-  /** Restore from persistence (no notification). */
-  restore(boards: PlanBoard[]): void {
-    this.boards.clear();
-    for (const board of boards) {
-      board.revision ??= 1;
-      board.sourceMissing ??= false;
-      board.lastSelfWriteHash ??= null;
-      for (const t of board.tasks) {
-        t.changedAtRevision ??= board.revision;
-        t.cancelReason ??= null;
-      }
-      this.boards.set(board.id, board);
-    }
-    this.activePlanId = this.findNextActivePlanId();
+  /** ID of the plan used when none is named. Not part of `serialize()`; pass it to `restore`. */
+  getActivePlanId(): string | null {
+    return this.activePlanId;
   }
 
-  /** Restore and notify listeners. */
+  /**
+   * Replace all plans (no notification, nothing left for drainPatch). Without a
+   * known `activePlanId` the first active plan is used.
+   */
+  restore(boards: PlanBoard[] | null | undefined, activePlanId?: string | null): void {
+    this.boards = new Map((boards ?? []).map((b) => [b.id, loadBoard(b)]));
+    const known = activePlanId === null || (activePlanId !== undefined && this.boards.has(activePlanId));
+    this.activePlanId = known ? activePlanId : this.findNextActivePlanId();
+    this.forgetChanges();
+  }
+
+  /** Restore and notify listeners. Unlike `restore`, this is a change that drainPatch reports. */
   restoreAndNotify(boards: PlanBoard[]): void {
+    const { drainedIds, drainedActiveId } = this;
     this.restore(boards);
+    this.changedIds = new Set(this.boards.keys());
+    this.removedIds = new Set(drainedIds);
+    this.drainedIds = drainedIds;
+    this.drainedActiveId = drainedActiveId;
     this.notifyChange(null);
+  }
+
+  /** What changed since the last call or restore, or null. */
+  drainPatch(): PlanBoardPatch | null {
+    if (this.changedIds.size === 0 && this.removedIds.size === 0 && this.activePlanId === this.drainedActiveId) {
+      return null;
+    }
+    const patch: PlanBoardPatch = {
+      remove: [...this.removedIds],
+      // In the order of `boards`, which decides the next active plan.
+      set: [...this.boards.values()].filter((b) => this.changedIds.has(b.id)).map((b) => structuredClone(b)),
+      activePlanId: this.activePlanId,
+    };
+    this.forgetChanges();
+    return patch;
+  }
+
+  /** Apply a patch from another window (no notification). Changes made here stay pending. */
+  applyPatch(patch: PlanBoardPatch): void {
+    for (const id of patch.remove) {
+      this.boards.delete(id);
+      this.drainedIds.delete(id);
+    }
+    for (const board of patch.set) {
+      this.boards.set(board.id, loadBoard(board));
+      this.drainedIds.add(board.id);
+    }
+    this.activePlanId = patch.activePlanId;
+    this.drainedActiveId = patch.activePlanId;
+  }
+
+  private forgetChanges(): void {
+    this.drainedIds = new Set(this.boards.keys());
+    this.changedIds.clear();
+    this.removedIds.clear();
+    this.drainedActiveId = this.activePlanId;
   }
 
   /** Clear all plans. */
   clear(): void {
-    this.boards.clear();
+    for (const id of [...this.boards.keys()]) this.forget(id);
     this.activePlanId = null;
     this.notifyChange(null);
   }

@@ -8,15 +8,15 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import * as vscode from 'vscode';
 import { ProjectGraphDB } from '../../projectGraph/projectGraphDb.js';
-import { ProjectGraphScanner } from '../../projectGraph/scanner.js';
+import { ProjectGraphScanner, type ScanTarget } from '../../projectGraph/scanner.js';
 import { TreeSitterExtractor } from '../../projectGraph/treeSitterExtractor.js';
 
 describe('ProjectGraphScanner skip patterns', () => {
   let workspaceDir: string;
   let db: ProjectGraphDB;
   let scanner: ProjectGraphScanner;
+  let target: ScanTarget;
 
   beforeEach(async () => {
     workspaceDir = fs.mkdtempSync(path.join(os.tmpdir(), 'eh-scan-skip-'));
@@ -40,18 +40,14 @@ describe('ProjectGraphScanner skip patterns', () => {
     const longLine = 'function a(){}'.repeat(200); // > 1000 chars on one line
     fs.writeFileSync(path.join(workspaceDir, 'inline-bundle.js'), `${longLine}\n`);
 
-    // Mock vscode workspace folder for the scanner's workspace check.
-    (vscode.workspace as unknown as { workspaceFolders: { uri: { fsPath: string } }[] }).workspaceFolders = [
-      { uri: { fsPath: workspaceDir } },
-    ];
 
     db = await ProjectGraphDB.create();
     const ts = new TreeSitterExtractor();
     scanner = new ProjectGraphScanner(
-      db.getStore(),
       { treeSitter: ts },
-      { workspaceFolder: workspaceDir, maxFiles: 1000, includeMarkdown: false },
+      { maxFiles: 1000, includeMarkdown: false },
     );
+    target = { root: workspaceDir, folders: [workspaceDir], store: db.getStore() };
   });
 
   afterEach(async () => {
@@ -60,7 +56,7 @@ describe('ProjectGraphScanner skip patterns', () => {
   });
 
   it('only the normal source file produces graph nodes', async () => {
-    const summary = await scanner.scanWorkspace();
+    const summary = await scanner.scanWorkspace(target);
 
     // Vendor dir, minified file, oversized file, inline-bundle file all
     // skipped one way or another. Only `app.ts` makes it through.

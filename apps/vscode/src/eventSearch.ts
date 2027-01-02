@@ -1,11 +1,11 @@
 /**
  * Event search module with MemPalace-style query sanitization.
- * Wraps EventHorizonDB FTS queries with a 4-stage sanitization pipeline
+ * Wraps EventHorizonDB searches with a 4-stage sanitization pipeline
  * that handles arbitrarily long or malformed user input.
  */
 
 import type { AgentEvent } from '@event-horizon/core';
-import type { EventHorizonDB } from './persistence.js';
+import type { EventHorizonDB, EventSearchOptions } from './persistence.js';
 
 export class EventSearchEngine {
   constructor(private db: EventHorizonDB) {}
@@ -45,18 +45,17 @@ export class EventSearchEngine {
     return trimmed.slice(-500);
   }
 
-  search(
-    query: string,
-    opts?: { agentId?: string; type?: string; since?: number; limit?: number },
-  ): AgentEvent[] {
-    const sanitized = this.sanitizeQuery(query);
-    let results = this.db.searchEvents(sanitized, opts?.limit ?? 50);
+  search(query: string, opts: EventSearchOptions = {}): AgentEvent[] {
+    return this.db.searchEvents(this.sanitizeQuery(query), opts);
+  }
 
-    // Post-filter
-    if (opts?.agentId) results = results.filter(e => e.agentId === opts.agentId);
-    if (opts?.type) results = results.filter(e => e.type === opts.type);
-    if (opts?.since) results = results.filter(e => e.timestamp >= opts.since!);
+  /** Working folders with at least one result. */
+  searchWorkspaces(query: string, opts: EventSearchOptions = {}): Array<string | null> {
+    return this.db.searchWorkspaces(this.sanitizeQuery(query), opts);
+  }
 
-    return results;
+  /** Working folders of all stored events. */
+  workspaces(): Array<string | null> {
+    return this.db.eventWorkspaces();
   }
 }

@@ -3,16 +3,19 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { McpServer, FileActivityTracker } from '../mcpServer.js';
+import { McpServer, FileActivityTracker, MCP_TOOLS, type McpServerDeps } from '../mcpServer.js';
 import { LockManager } from '../lockManager.js';
 import { AgentStateManager } from '@event-horizon/core';
-import { PlanBoardManager } from '../planBoard.js';
+import { PlanBoardManager, type PlanBoard } from '../planBoard.js';
+import { BudgetManager } from '../budgetManager.js';
+import type { SpawnedAgentInfo, SpawnOpts, SpawnRegistry } from '../spawnRegistry.js';
 import { MessageQueue } from '../messageQueue.js';
 import { RoleManager } from '../roleManager.js';
 import { AgentProfiler } from '../agentProfiler.js';
 import { SharedKnowledgeStore } from '../sharedKnowledge.js';
-import { ProjectGraphDB } from '../projectGraph/projectGraphDb.js';
-import { GraphQueryEngine } from '../projectGraph/queryEngine.js';
+import { ProjectGraphLifecycle } from '../projectGraph/lifecycle.js';
+import { EventHorizonDB } from '../persistence.js';
+import { EventSearchEngine } from '../eventSearch.js';
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -310,27 +313,36 @@ describe('FileActivityTracker', () => {
     for (let i = 0; i < 5; i++) {
       tracker.record({ filePath: `f${i}.ts`, agentId: 'a1', agentName: 'A', action: 'read', timestamp: i });
     }
-    expect(tracker.query(undefined, 100)).toHaveLength(3);
-  });
-
-  it('respects limit param', () => {
-    for (let i = 0; i < 10; i++) {
-      fileActivityTracker.record({ filePath: `f${i}.ts`, agentId: 'a1', agentName: 'A', action: 'read', timestamp: i });
-    }
-    expect(fileActivityTracker.query(undefined, 5)).toHaveLength(5);
+    expect(tracker.query().map((e) => e.filePath)).toEqual(['f4.ts', 'f3.ts', 'f2.ts']);
+    expect(tracker.query(['F3.ts'])).toHaveLength(1);
+    expect(tracker.query(undefined, 4)).toHaveLength(1);
   });
 });
 
 // ── eh_query_graph ──────────────────────────────────────────────────────────
 
+/** A project folder with an empty graph, as the only open one. */
+async function projectWithGraph() {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'eh-mcp-graph-')));
+  const projectGraphLifecycle = new ProjectGraphLifecycle();
+  const store = await projectGraphLifecycle.openForBuild(root);
+  return {
+    store,
+    deps: { projectGraphLifecycle, folders: () => [root] },
+    remove: () => {
+      projectGraphLifecycle.closeAll();
+      fs.rmSync(root, { recursive: true, force: true });
+    },
+  };
+}
+
 describe('eh_query_graph', () => {
-  let db: ProjectGraphDB;
+  let project: Awaited<ReturnType<typeof projectWithGraph>>;
   let mcpWithGraph: McpServer;
 
   beforeEach(async () => {
-    db = await ProjectGraphDB.create();
-    const store = db.getStore();
-    const engine = new GraphQueryEngine(store);
+    project = await projectWithGraph();
+    const { store } = project;
     mcpWithGraph = new McpServer({
       lockManager,
       agentStateManager,
@@ -340,7 +352,7 @@ describe('eh_query_graph', () => {
       roleManager: new RoleManager(),
       agentProfiler: new AgentProfiler(),
       sharedKnowledge: new SharedKnowledgeStore(),
-      projectGraphQueryEngine: engine,
+      ...project.deps,
     });
 
     store.upsertNode({
@@ -356,16 +368,14 @@ describe('eh_query_graph', () => {
     });
   });
 
-  afterEach(() => {
-    db.close();
-  });
+  afterEach(() => project.remove());
 
   function graphCall(args: Record<string, unknown>) {
     return mcpWithGraph.handleRequest({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'eh_query_graph', arguments: args }, id: 1 });
   }
 
-  it('returns informative message when engine is not wired', async () => {
-    const bare = new McpServer({ lockManager, agentStateManager, fileActivityTracker, planBoardManager: new PlanBoardManager(), messageQueue: new MessageQueue(), roleManager: new RoleManager(), agentProfiler: new AgentProfiler(), sharedKnowledge: new SharedKnowledgeStore() });
+  it('returns informative message when there is no graph', async () => {
+    const bare = new McpServer({ lockManager, agentStateManager, fileActivityTracker, planBoardManager: new PlanBoardManager(), messageQueue: new MessageQueue(), roleManager: new RoleManager(), agentProfiler: new AgentProfiler(), sharedKnowledge: new SharedKnowledgeStore(), folders: () => [process.cwd()] });
     const res = await bare.handleRequest({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'eh_query_graph', arguments: { op: 'search', query: 'foo' } }, id: 1 });
     const content = (res.result as { content: Array<{ text: string }> }).content[0];
     const parsed = JSON.parse(content.text);
@@ -376,10 +386,7 @@ describe('eh_query_graph', () => {
   it('search op returns matching nodes', async () => {
     const res = await graphCall({ op: 'search', query: 'parseToken' });
     const content = (res.result as { content: Array<{ text: string }> }).content[0];
-    const nodes = JSON.parse(content.text);
-    expect(Array.isArray(nodes)).toBe(true);
-    expect(nodes.length).toBeGreaterThan(0);
-    expect(nodes[0].label).toBe('parseToken');
+    expect(JSON.parse(content.text).found).toEqual({ '/src/auth.ts': ['parseToken'] });
   });
 
   it('search op returns error when query missing', async () => {
@@ -396,29 +403,24 @@ describe('eh_query_graph', () => {
     expect(parsed.error).toContain('node_id is required');
   });
 
-  it('callers op returns empty array for leaf node', async () => {
+  it('callers op returns no rows for leaf node', async () => {
     const res = await graphCall({ op: 'callers', node_id: 'fn:parseToken' });
     const content = (res.result as { content: Array<{ text: string }> }).content[0];
-    const nodes = JSON.parse(content.text);
-    expect(Array.isArray(nodes)).toBe(true);
-    expect(nodes).toHaveLength(0);
+    expect(JSON.parse(content.text)).toMatchObject({ of: 'parseToken /src/auth.ts', callers: {} });
   });
 
   it('explain op returns full node detail', async () => {
     const res = await graphCall({ op: 'explain', node_id: 'fn:parseToken' });
     const content = (res.result as { content: Array<{ text: string }> }).content[0];
     const result = JSON.parse(content.text);
-    expect(result.node).not.toBeNull();
-    expect(result.node.label).toBe('parseToken');
-    expect(Array.isArray(result.in)).toBe(true);
-    expect(Array.isArray(result.out)).toBe(true);
+    expect(result.node).toBe('parseToken /src/auth.ts');
+    expect(result).not.toHaveProperty('stale');
   });
 
-  it('explain op returns null for unknown node', async () => {
+  it('explain op says that a node is unknown', async () => {
     const res = await graphCall({ op: 'explain', node_id: 'fn:nonexistent' });
     const content = (res.result as { content: Array<{ text: string }> }).content[0];
-    const result = JSON.parse(content.text);
-    expect(result).toBeNull();
+    expect(JSON.parse(content.text).error).toContain('Not in the graph: fn:nonexistent');
   });
 
   it('path op returns error when source_id missing', async () => {
@@ -435,12 +437,10 @@ describe('eh_query_graph', () => {
     expect(parsed.error).toContain('file_path is required');
   });
 
-  it('recent_activity op returns empty result for unknown file', async () => {
+  it('recent_activity op says that a file is unknown', async () => {
     const res = await graphCall({ op: 'recent_activity', file_path: '/src/auth.ts' });
     const content = (res.result as { content: Array<{ text: string }> }).content[0];
-    const result = JSON.parse(content.text);
-    expect(Array.isArray(result.agents)).toBe(true);
-    expect(Array.isArray(result.activities)).toBe(true);
+    expect(JSON.parse(content.text).error).toContain('Not in the graph: /src/auth.ts');
   });
 });
 
@@ -449,7 +449,12 @@ describe('eh_query_graph', () => {
 describe('eh_rescan_files', () => {
   type ScanResult = { filesProcessed: number; filesSkipped: number; nodesCreated: number; edgesCreated: number; durationMs: number; filesMatched: number };
 
+  let project: Awaited<ReturnType<typeof projectWithGraph>>;
+  beforeEach(async () => { project = await projectWithGraph(); });
+  afterEach(() => project.remove());
+
   const baseDeps = () => ({
+    ...project.deps,
     lockManager,
     agentStateManager,
     fileActivityTracker,
@@ -475,22 +480,21 @@ describe('eh_rescan_files', () => {
     expect(parseResult(res).error).toContain('scanner not available');
   });
 
-  it('returns no-workspace error when lifecycle has no active store', async () => {
-    const noWorkspace = new McpServer({
+  it('returns an error when the project has no graph', async () => {
+    const server = new McpServer({
       ...baseDeps(),
-      projectGraphScanner: { rescanFiles: async () => ({ filesProcessed: 0, filesSkipped: 0, nodesCreated: 0, edgesCreated: 0, durationMs: 1, filesMatched: 0 }) } as never,
-      projectGraphLifecycle: { getActiveStore: () => null } as never,
+      projectGraphScanner: { rescanFiles: async () => { throw new Error('unexpected'); } } as never,
+      projectGraphLifecycle: new ProjectGraphLifecycle({ mayOpen: () => false }),
     });
-    const res = await rescanCall(noWorkspace, []);
-    const parsed = parseResult(res);
+    const parsed = parseResult(await rescanCall(server, []));
     expect(parsed.ok).toBe(false);
-    expect(parsed.error).toContain('No workspace');
+    expect(parsed.error).toContain('No project graph yet');
   });
 
   it('empty paths returns no-op summary without throwing', async () => {
     const server = new McpServer({
       ...baseDeps(),
-      projectGraphScanner: { rescanFiles: async (_p: string[], _o?: unknown) => ({ filesProcessed: 0, filesSkipped: 0, nodesCreated: 0, edgesCreated: 0, durationMs: 1, filesMatched: 0 } as ScanResult) } as never,
+      projectGraphScanner: { rescanFiles: async () => ({ filesProcessed: 0, filesSkipped: 0, nodesCreated: 0, edgesCreated: 0, durationMs: 1, filesMatched: 0 } as ScanResult) } as never,
     });
     const res = await rescanCall(server, []);
     const parsed = parseResult(res);
@@ -506,8 +510,8 @@ describe('eh_rescan_files', () => {
     const server = new McpServer({
       ...baseDeps(),
       projectGraphScanner: {
-        rescanFiles: async (paths: string[]) => {
-          if (paths[0] === 'first.ts') {
+        rescanFiles: async (_target: unknown, paths: string[]) => {
+          if (path.basename(paths[0]) === 'first.ts') {
             order.push('first:start');
             await new Promise<void>((r) => { resolveFirst = r; });
             order.push('first:end');
@@ -521,11 +525,8 @@ describe('eh_rescan_files', () => {
     });
 
     const p1 = server.handleRequest({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'eh_rescan_files', arguments: { paths: ['first.ts'] } }, id: 1 });
+    await vi.waitFor(() => expect(order).toContain('first:start'));
     const p2 = server.handleRequest({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'eh_rescan_files', arguments: { paths: ['second.ts'] } }, id: 2 });
-
-    // First call runs synchronously to its first await; second is queued behind it.
-    expect(order).toContain('first:start');
-    expect(order).not.toContain('second:start');
 
     resolveFirst();
     await Promise.all([p1, p2]);
@@ -549,7 +550,12 @@ describe('eh_build_graph + eh_scan_status', () => {
     ({ ScanRegistry } = await import('../projectGraph/scanRegistry.js'));
   });
 
+  let project: Awaited<ReturnType<typeof projectWithGraph>>;
+  beforeEach(async () => { project = await projectWithGraph(); });
+  afterEach(() => project.remove());
+
   const baseDeps = () => ({
+    ...project.deps,
     lockManager,
     agentStateManager,
     fileActivityTracker,
@@ -618,12 +624,11 @@ describe('eh_build_graph + eh_scan_status', () => {
     // Resolve the scan and let the registry catch up.
     const summary: ScanResult = { filesProcessed: 5, filesSkipped: 1, nodesCreated: 12, edgesCreated: 8, durationMs: 42, filesMatched: 6 };
     scanResolve(summary);
-    await scanPromise;
-    // Yield once so the .then() in the background scan task runs.
-    await new Promise((r) => setImmediate(r));
-
-    const done = parseResult(await call(server, 'eh_scan_status', { scan_id: scanId }));
-    expect(done.status).toBe('done');
+    const done = await vi.waitFor(async () => {
+      const status = parseResult(await call(server, 'eh_scan_status', { scan_id: scanId }));
+      expect(status.status).toBe('done');
+      return status;
+    });
     expect(done.summary).toMatchObject({ filesProcessed: 5, nodesCreated: 12, edgesCreated: 8 });
     expect(done.durationMs).toBe(42);
   });
@@ -639,12 +644,11 @@ describe('eh_build_graph + eh_scan_status', () => {
     const start = parseResult(await call(server, 'eh_build_graph'));
     const scanId = start.scanId as string;
 
-    // Wait for the background task's catch to fire.
-    await new Promise((r) => setImmediate(r));
-    await new Promise((r) => setImmediate(r));
-
-    const result = parseResult(await call(server, 'eh_scan_status', { scan_id: scanId }));
-    expect(result.status).toBe('failed');
+    const result = await vi.waitFor(async () => {
+      const status = parseResult(await call(server, 'eh_scan_status', { scan_id: scanId }));
+      expect(status.status).toBe('failed');
+      return status;
+    });
     expect(result.error).toContain('disk full');
   });
 
@@ -674,6 +678,7 @@ describe('eh_build_graph + eh_scan_status', () => {
       projectGraphScanner: { scanWorkspace: async () => ({ filesProcessed: 0, filesSkipped: 0, nodesCreated: 0, edgesCreated: 0, durationMs: 0, filesMatched: 0 } as ScanResult) } as never,
     });
     const res = parseResult(await call(server, 'eh_scan_status', { scan_id: 'does-not-exist' }));
+    expect(res.status).toBe('failed');
     expect(res.error).toContain('Unknown scanId');
   });
 
@@ -723,8 +728,8 @@ describe('plan tool surface (file-backed)', () => {
   }
 
   beforeEach(() => {
-    tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'eh-mcp-ws-')));
-    outside = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'eh-mcp-out-')));
+    tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'eh-mcp-ws-')));
+    outside = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'eh-mcp-out-')));
     fs.mkdirSync(path.join(tmp, 'docs'));
     fs.writeFileSync(path.join(tmp, 'docs', 'plan.md'), PLAN);
     fs.writeFileSync(path.join(outside, 'plan.md'), PLAN);
@@ -898,5 +903,473 @@ describe('plan tool surface (file-backed)', () => {
     expect(closed).toEqual([a.plan_id, a.plan_id]);
     await t('eh_delete_plan', { agent_id: 'orch', plan_id: 'missing' });
     expect(closed).toHaveLength(2);
+  });
+});
+
+// ── Agents of several projects on one server ────────────────────────────────
+
+describe('plan tools with two projects', () => {
+  const plan = (name: string): string => [
+    `# ${name}`,
+    '- [ ] 1.1 Pending',
+    '- [ ] 1.2 Done',
+    '- [ ] 1.3 Failed',
+    '- [ ] 1.4 Running',
+    '',
+  ].join('\n');
+
+  type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+  /** Only A is open in the window; B is reached through the cwd of its agent. */
+  let rootA: string;
+  let rootB: string;
+  let pbm: PlanBoardManager;
+  let agents: AgentStateManager;
+  let knowledge: SharedKnowledgeStore;
+  let budget: BudgetManager;
+  let spawns: SpawnOpts[];
+  let server: McpServer;
+  const ws = vscode.workspace as unknown as { workspaceFolders: Array<{ uri: { fsPath: string } }> };
+  const prevFolders = ws.workspaceFolders;
+
+  async function t(name: string, args: Json): Promise<Json> {
+    const res = await server.handleRequest({ jsonrpc: '2.0', method: 'tools/call', params: { name, arguments: args }, id: 1 });
+    if (res.error) return { __error: res.error.message };
+    return JSON.parse((res.result as { content: Array<{ text: string }> }).content[0].text) as Json;
+  }
+
+  function addAgent(id: string, cwd?: string): void {
+    agents.apply({
+      id: `spawn-${id}`, agentId: id, agentName: id, agentType: 'claude-code',
+      type: 'agent.spawn', timestamp: Date.now(), payload: cwd ? { cwd } : {},
+    });
+  }
+
+  function makeProject(prefix: string, name: string): string {
+    const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+    fs.mkdirSync(path.join(root, '.git'));
+    fs.mkdirSync(path.join(root, 'docs'));
+    fs.mkdirSync(path.join(root, 'src'));
+    fs.writeFileSync(path.join(root, 'docs', 'PLAN.md'), plan(name));
+    return root;
+  }
+
+  /** Load a project's plan with one task in each status, the last one held by `worker`. */
+  function seed(root: string, name: string, orchestrator: string | undefined, worker: string): PlanBoard {
+    const board = pbm.loadPlan(plan(name), path.join(root, 'docs', 'PLAN.md'), orchestrator, root);
+    pbm.updateTask('1.2', worker, 'done', undefined, undefined, board.id);
+    pbm.updateTask('1.3', worker, 'failed', 'broken', undefined, board.id);
+    pbm.claimTask('1.4', worker, worker, board.id);
+    knowledge.write('fact', `plan fact of ${name}`, 'plan', 'agent-a', 'agent-a', board.id);
+    budget.setLimit(board.id, 10);
+    return board;
+  }
+
+  /** Everything a call could change in a plan, independent of the live objects. */
+  const snapshot = (id: string): string =>
+    JSON.stringify([pbm.getPlan(id), knowledge.serializePlan(id), budget.getRemaining(id)]);
+
+  beforeEach(() => {
+    rootA = makeProject('eh-proj-a-', 'Plan A');
+    rootB = makeProject('eh-proj-b-', 'Plan B');
+    ws.workspaceFolders = [{ uri: { fsPath: rootA } }];
+    pbm = new PlanBoardManager();
+    agents = new AgentStateManager();
+    knowledge = new SharedKnowledgeStore();
+    knowledge.write('ws-fact', 'workspace fact', 'workspace', 'peer', 'peer', undefined, undefined, undefined, undefined, 'all');
+    budget = new BudgetManager();
+    spawns = [];
+    server = new McpServer({
+      lockManager: new LockManager(100), agentStateManager: agents, fileActivityTracker: new FileActivityTracker(),
+      planBoardManager: pbm, messageQueue: new MessageQueue(), roleManager: new RoleManager(), agentProfiler: new AgentProfiler(),
+      sharedKnowledge: knowledge, budgetManager: budget,
+      spawnRegistry: {
+        spawn: async (_type: string, opts: SpawnOpts) => { spawns.push(opts); return { status: 'spawned' }; },
+        stop: async () => ({ stopped: true }),
+        findSpawnId: () => null,
+        findRecord: () => undefined,
+        linkSession: () => undefined,
+      } as unknown as SpawnRegistry,
+    });
+  });
+
+  afterEach(() => {
+    ws.workspaceFolders = prevFolders;
+    fs.rmSync(rootA, { recursive: true, force: true });
+    fs.rmSync(rootB, { recursive: true, force: true });
+  });
+
+  describe('workers', () => {
+    const folderOf = async (args: Json): Promise<unknown> => {
+      spawns.length = 0;
+      const result = await t('eh_spawn_agent', { prompt: 'go', agent_type: 'claude-code', ...args });
+      return spawns[0]?.cwd ?? result.error;
+    };
+
+    it('start in the project of the plan or of the caller', async () => {
+      (server as unknown as { deps: McpServerDeps }).deps.folders = () => [rootB, rootA];
+      addAgent('agent-a', path.join(rootA, 'src'));
+      addAgent('agent-x');
+      const a = seed(rootA, 'Plan A', 'agent-a', 'worker');
+      const b = seed(rootB, 'Plan B', 'agent-a', 'worker');
+      const x = pbm.loadPlan(plan('X'), 'inline', 'agent-x');
+      expect(await folderOf({ agent_id: 'agent-a', plan_id: a.id })).toBe(path.join(rootA, 'src'));
+      expect(await folderOf({ agent_id: 'agent-a', plan_id: b.id })).toBe(rootB);
+      expect(await folderOf({ agent_id: 'agent-a', plan_id: b.id, cwd: 'docs' })).toBe(path.join(rootB, 'docs'));
+      expect(await folderOf({ agent_id: 'agent-a', plan_id: a.id, cwd: rootB })).toBe(rootB);
+      expect(await folderOf({ agent_id: 'agent-x', plan_id: x.id })).toContain('Pass cwd');
+      (server as unknown as { deps: McpServerDeps }).deps.folders = () => [rootB];
+      expect(await folderOf({ agent_id: 'agent-x', plan_id: x.id })).toBe(rootB);
+    });
+
+    it('of other projects are not stopped with all workers', async () => {
+      const stopAll = vi.fn(async (ids: string[]) => ({ ids }));
+      const workers = new Map<string, Partial<SpawnedAgentInfo>>([
+        ['own-project', { cwd: rootA }],
+        ['own-plan', { cwd: rootB }],
+        ['started-by-it', { cwd: rootB, spawnedBy: 'agent-a' }],
+        ['other', { cwd: rootB, spawnedBy: 'agent-b' }],
+      ]);
+      Object.assign((server as unknown as { deps: McpServerDeps }).deps.spawnRegistry!, { stopAll, getSpawnedAgents: () => workers });
+      addAgent('agent-a', rootA);
+      workers.get('own-plan')!.planId = seed(rootA, 'Plan A', 'agent-a', 'worker').id;
+      workers.get('other')!.planId = seed(rootB, 'Plan B', 'agent-b', 'worker').id;
+      expect((await t('eh_stop_all_workers', { agent_id: 'agent-a' })).ids).toEqual(['own-project', 'own-plan', 'started-by-it']);
+      (server as unknown as { deps: McpServerDeps }).deps.folders = () => [rootA, rootB];
+      addAgent('agent-x'); pbm.loadPlan(plan('X'), 'inline', 'agent-x');
+      expect((await t('eh_stop_all_workers', { agent_id: 'agent-x' })).ids).toEqual([]);
+    });
+  });
+
+  describe('eh_load_plan', () => {
+    it.each(['relative', 'absolute'])('loads the plan of a project that is not open (%s path)', async (kind) => {
+      addAgent('agent-a', rootA);
+      addAgent('agent-b', rootB);
+      const a = await t('eh_load_plan', { agent_id: 'agent-a', file_path: 'docs/PLAN.md' });
+      const b = await t('eh_load_plan', {
+        agent_id: 'agent-b',
+        file_path: kind === 'relative' ? 'docs/PLAN.md' : path.join(rootB, 'docs', 'PLAN.md'),
+      });
+      expect(a).toMatchObject({ loaded: true, name: 'Plan A' });
+      expect(b).toMatchObject({ loaded: true, name: 'Plan B', watching: true });
+      expect(b.plan_id).not.toBe(a.plan_id);
+      expect(pbm.getPlan(a.plan_id)!.projectRoot).toBe(rootA);
+      expect(pbm.getPlan(b.plan_id)!.projectRoot).toBe(rootB);
+      // B is the newest plan; each agent still gets its own.
+      expect((await t('eh_get_plan', { agent_id: 'agent-a' })).plan_id).toBe(a.plan_id);
+      expect((await t('eh_get_plan', { agent_id: 'agent-b' })).plan_id).toBe(b.plan_id);
+    });
+
+    it('refuses the plan of a project that is neither open nor the agent\'s', async () => {
+      addAgent('agent-a', rootA);
+      const r = await t('eh_load_plan', { agent_id: 'agent-a', file_path: path.join(rootB, 'docs', 'PLAN.md') });
+      expect(r).toMatchObject({ loaded: false });
+      expect(r.error).toMatch(/outside/);
+    });
+
+    it('gives the plan the project of its file when that is another open folder', async () => {
+      ws.workspaceFolders = [{ uri: { fsPath: rootA } }, { uri: { fsPath: rootB } }];
+      addAgent('agent-a', rootA);
+      const r = await t('eh_load_plan', { agent_id: 'agent-a', file_path: path.join(rootB, 'docs', 'PLAN.md') });
+      expect(pbm.getPlan(r.plan_id)!.projectRoot).toBe(rootB);
+    });
+
+    it('uses the folders of all windows, not only those of this editor window', async () => {
+      // This editor window has A open; B is open in another one.
+      Object.assign((server as unknown as { deps: McpServerDeps }).deps, { folders: () => [rootA, rootB], sameWorkspace: () => false });
+      addAgent('agent-a', rootA);
+      addAgent('agent-b', rootB);
+      const b = await t('eh_load_plan', { agent_id: 'agent-b', file_path: 'docs/PLAN.md' });
+      expect(b).toMatchObject({ loaded: true, name: 'Plan B' });
+      fs.writeFileSync(path.join(rootB, 'docs', 'OTHER.md'), plan('Other B'));
+      const other = { file_path: path.join(rootB, 'docs', 'OTHER.md') };
+      expect((await t('eh_load_plan', { agent_id: 'agent-a', ...other })).error).toContain(rootB);
+      const r = await t('eh_load_plan', { agent_id: 'agent-b', ...other });
+      expect(r).toMatchObject({ loaded: true, name: 'Other B' });
+      expect(pbm.getPlan(r.plan_id)!.projectRoot).toBe(rootB);
+    });
+
+    it('gives an inline plan the project of its agent', async () => {
+      addAgent('agent-b', path.join(rootB, 'src'));
+      const r = await t('eh_load_plan', { agent_id: 'agent-b', content: plan('Inline') });
+      expect(pbm.getPlan(r.plan_id)!.projectRoot).toBe(rootB);
+    });
+  });
+
+  describe('a call without plan_id', () => {
+    interface Case {
+      tool: string;
+      args?: Json;
+      /** Check of the result when the agent's project has a plan. */
+      own: (r: Json, a: PlanBoard) => void;
+      /** Result fields kept when there is no default plan; null when the call works without one. */
+      none: Json | null;
+    }
+    const CASES: Case[] = [
+      { tool: 'eh_get_plan', own: (r, a) => expect(r.plan_id).toBe(a.id), none: { loaded: false } },
+      { tool: 'eh_get_task', args: { task_id: '1.1' }, own: (r, a) => expect(r).toMatchObject({ found: true, plan_id: a.id }), none: { found: false } },
+      {
+        tool: 'eh_cancel_task', args: { task_id: '1.1', reason: 'cut' },
+        own: (r, a) => { expect(r.success).toBe(true); expect(a.tasks.some((x) => x.id === '1.1')).toBe(false); },
+        none: { success: false },
+      },
+      { tool: 'eh_claim_task', args: { task_id: '1.1' }, own: (r, a) => expect(r).toMatchObject({ claimed: true, plan_id: a.id }), none: { claimed: false } },
+      {
+        tool: 'eh_claim_task', args: { agent_type: 'claude-code' },
+        own: (r, a) => expect(r).toMatchObject({ claimed: true, auto_selected: true, plan_id: a.id }), none: { claimed: false },
+      },
+      {
+        tool: 'eh_update_task', args: { task_id: '1.1', status: 'in_progress' },
+        own: (r, a) => { expect(r.updated).toEqual(['1.1']); expect(a.tasks[0].status).toBe('in_progress'); },
+        none: { updated: [], revision: 0 },
+      },
+      {
+        tool: 'eh_verify_task', args: { task_id: '1.2' },
+        own: (r, a) => { expect(r.verified).toBe(true); expect(a.tasks[1].verificationStatus).toBe('passed'); },
+        none: { verified: false },
+      },
+      { tool: 'eh_retry_task', args: { task_id: '1.3' }, own: (r, a) => expect(r).toMatchObject({ retried: true, plan_id: a.id }), none: { retried: false } },
+      { tool: 'eh_recommend_task', args: { agent_type: 'claude-code' }, own: (r) => expect(r.recommendation.task_id).toBe('1.1'), none: { recommendation: null } },
+      {
+        tool: 'eh_write_shared', args: { key: 'new', value: 'v' },
+        own: (r, a) => { expect(r.written).toBe(true); expect(knowledge.serializePlan(a.id).map((e) => e.key)).toContain('new'); },
+        none: { written: false },
+      },
+      { tool: 'eh_read_shared', own: (r) => expect(r.entries.map((e: Json) => e.value)).toEqual(['workspace fact', 'plan fact of Plan A']), none: null },
+      { tool: 'eh_get_shared_summary', own: (r) => expect(r.summary).toContain('plan fact of Plan A'), none: null },
+      {
+        tool: 'eh_delete_shared', args: { key: 'fact', scope: 'plan' },
+        own: (r, a) => { expect(r.deleted).toBe(true); expect(knowledge.serializePlan(a.id)).toEqual([]); },
+        none: { deleted: false },
+      },
+      { tool: 'eh_claim_orchestrator', own: (r, a) => { expect(r.claimed).toBe(true); expect(a.orchestratorAgentId).toBe('agent-a'); }, none: { claimed: false } },
+      { tool: 'eh_spawn_agent', args: { prompt: 'go' }, own: (_r, a) => expect(spawns.map((o) => o.planId)).toEqual([a.id]), none: {} },
+      {
+        tool: 'eh_reassign_task', args: { task_id: '1.4', new_agent_id: 'worker-2' },
+        own: (r, a) => { expect(r.reassigned).toBe(true); expect(a.tasks[3].assignee).toBe('worker-2'); },
+        none: { reassigned: false },
+      },
+      { tool: 'eh_get_team_status', own: (r, a) => expect(r.planProgress.plan_id).toBe(a.id), none: {} },
+      {
+        tool: 'eh_auto_assign', own: (r, a) => { expect(r.count).toBe(1); expect(a.tasks[0].status).toBe('claimed'); },
+        none: { assigned: [] },
+      },
+      { tool: 'eh_get_budget', own: (r, a) => expect(r.plan_id).toBe(a.id), none: {} },
+    ];
+    const label = (c: Case): string => `${c.tool}(${Object.keys(c.args ?? {}).join(', ')})`;
+
+    it('is covered here for every tool with an optional plan_id', async () => {
+      const res = await server.handleRequest({ jsonrpc: '2.0', method: 'tools/list', id: 1 });
+      const tools = (res.result as { tools: Array<{ name: string; inputSchema: Json }> }).tools;
+      const optional = tools
+        .filter((x) => x.inputSchema.properties.plan_id && !(x.inputSchema.required ?? []).includes('plan_id'))
+        .map((x) => x.name)
+        // plan_id there names an inline plan to bind, it has no default.
+        .filter((name) => name !== 'eh_load_plan');
+      expect([...new Set(CASES.map((c) => c.tool))].sort()).toEqual(optional.sort());
+    });
+
+    it.each(CASES.map((c) => [label(c), c] as const))('%s uses the plan of the agent\'s project', async (_label, c) => {
+      addAgent('agent-a', path.join(rootA, 'src'));
+      const a = seed(rootA, 'Plan A', 'agent-a', 'worker');
+      const b = seed(rootB, 'Plan B', undefined, 'worker');
+      expect(pbm.getPlan()!.id).toBe(b.id);
+      const before = snapshot(b.id);
+      c.own(await t(c.tool, { agent_id: 'agent-a', ...c.args }), a);
+      expect(snapshot(b.id)).toBe(before);
+    });
+
+    it.each(CASES.map((c) => [label(c), c] as const))('%s leaves the only plan alone when it belongs to another project', async (_label, c) => {
+      addAgent('agent-a', rootA);
+      const b = seed(rootB, 'Plan B', undefined, 'worker');
+      const before = snapshot(b.id);
+      const r = await t(c.tool, { agent_id: 'agent-a', ...c.args });
+      expect(snapshot(b.id)).toBe(before);
+      expect(spawns).toEqual([]);
+      if (c.none) {
+        expect(r).toMatchObject(c.none);
+        expect(r.error ?? r.message).toMatch(/plan_id/);
+        expect(r.plans).toEqual([{ plan_id: b.id, name: 'Plan B', project: rootB }]);
+      } else {
+        expect(r.error).toBeUndefined();
+        expect(JSON.stringify(r)).toContain('workspace fact');
+        expect(JSON.stringify(r)).not.toContain('plan fact');
+      }
+    });
+
+    it('treats an empty plan_id as missing', async () => {
+      addAgent('agent-a', rootA);
+      const a = seed(rootA, 'Plan A', 'agent-a', 'worker');
+      seed(rootB, 'Plan B', undefined, 'worker');
+      expect((await t('eh_get_plan', { agent_id: 'agent-a', plan_id: '' })).plan_id).toBe(a.id);
+    });
+
+    it('does not promote an agent on the plan of another project in tools that take no plan_id', async () => {
+      addAgent('agent-a', rootA);
+      const b = seed(rootB, 'Plan B', undefined, 'worker');
+      const before = snapshot(b.id);
+      const r = await t('eh_stop_agent', { agent_id: 'agent-a', target_agent_id: 'worker' });
+      expect(r.error).toMatch(/orchestrator/);
+      await t('eh_stop_all_workers', { agent_id: 'agent-a' });
+      await t('eh_sync_skills', { agent_id: 'agent-a', target_agent_type: 'claude-code' });
+      expect(snapshot(b.id)).toBe(before);
+    });
+  });
+
+  describe('an agent without a known folder', () => {
+    it('gets the only active plan', async () => {
+      const a = seed(rootA, 'Plan A', undefined, 'worker');
+      expect(await t('eh_claim_task', { agent_id: 'new-worker', task_id: '1.1' })).toMatchObject({ claimed: true, plan_id: a.id });
+      expect((await t('eh_claim_orchestrator', { agent_id: 'new-orch' })).claimed).toBe(true);
+      expect(a.orchestratorAgentId).toBe('new-orch');
+    });
+
+    it('must name its folder to change the only active plan when that is not in the open project', async () => {
+      const b = seed(rootB, 'Plan B', undefined, 'worker');
+      const claim = { agent_id: 'new-worker', task_id: '1.1' };
+      expect((await t('eh_get_plan', claim)).plan_id).toBe(b.id);
+      expect((await t('eh_claim_task', claim)).error).toContain('Pass cwd');
+      expect(await t('eh_claim_task', { ...claim, cwd: rootB })).toMatchObject({ claimed: true, plan_id: b.id });
+    });
+
+    it('gets the list of plans when several are active, without archived ones', async () => {
+      const a = seed(rootA, 'Plan A', undefined, 'worker');
+      const b = seed(rootB, 'Plan B', undefined, 'worker');
+      const old = pbm.loadPlan(plan('Old'), path.join(rootA, 'docs', 'OLD.md'), undefined, rootA);
+      pbm.archivePlan(old.id);
+      const r = await t('eh_claim_orchestrator', { agent_id: 'new-orch' });
+      expect(r.claimed).toBe(false);
+      expect(r.plans).toEqual([
+        { plan_id: a.id, name: 'Plan A', project: rootA },
+        { plan_id: b.id, name: 'Plan B', project: rootB },
+      ]);
+    });
+
+    it('is not taken for another agent of the same type', async () => {
+      // resolveAgentId would map this guessed ID to the agent of B.
+      addAgent('session-b', rootB);
+      seed(rootA, 'Plan A', undefined, 'worker');
+      const b = seed(rootB, 'Plan B', undefined, 'worker');
+      const before = snapshot(b.id);
+      expect((await t('eh_claim_orchestrator', { agent_id: 'claude-code' })).claimed).toBe(false);
+      expect(snapshot(b.id)).toBe(before);
+    });
+  });
+
+  it('treats an agent in the home folder as having no project', async () => {
+    addAgent('agent-home', os.homedir());
+    const b = seed(rootB, 'Plan B', undefined, 'worker');
+    const r = await t('eh_get_plan', { agent_id: 'agent-home' });
+    expect(r.loaded).toBe(false);
+    expect(r.plans.map((p: Json) => p.plan_id)).toEqual([b.id]);
+  });
+
+  it('lets an explicit plan_id win, also to read a plan of another project', async () => {
+    addAgent('agent-a', rootA);
+    seed(rootA, 'Plan A', 'agent-a', 'worker');
+    const b = seed(rootB, 'Plan B', undefined, 'worker');
+    expect((await t('eh_get_plan', { agent_id: 'agent-a', plan_id: b.id })).plan_id).toBe(b.id);
+    expect((await t('eh_recommend_task', { agent_id: 'agent-a', agent_type: 'claude-code', plan_id: b.id })).recommendation.task_id).toBe('1.1');
+    expect((await t('eh_claim_task', { agent_id: 'agent-a', task_id: '1.1', plan_id: b.id })).error).toContain(rootB);
+    expect(await t('eh_get_plan', { agent_id: 'agent-a', plan_id: 'missing' })).toEqual({ loaded: false, message: 'Plan not found: missing' });
+  });
+
+  it('writes, reads and deletes workspace knowledge without a default plan', async () => {
+    addAgent('agent-a', rootA);
+    seed(rootB, 'Plan B', undefined, 'worker');
+    expect((await t('eh_write_shared', { agent_id: 'agent-a', key: 'k', value: 'v', scope: 'workspace' })).written).toBe(true);
+    expect((await t('eh_read_shared', { agent_id: 'agent-a', key: 'k' })).entries[0].value).toBe('v');
+    expect((await t('eh_delete_shared', { agent_id: 'agent-a', key: 'k', scope: 'workspace' })).deleted).toBe(true);
+  });
+
+  describe('workspace knowledge', () => {
+    const write = (agent_id: string, value: string, more: Json = {}) =>
+      t('eh_write_shared', { agent_id, key: 'stack', value, scope: 'workspace', ...more });
+    const values = (r: Json): string[] => r.entries.map((e: Json) => e.value);
+
+    beforeEach(() => {
+      (server as unknown as { deps: McpServerDeps }).deps.folders = () => [rootA, rootB];
+      addAgent('agent-a', path.join(rootA, 'src'));
+      addAgent('agent-b', rootB);
+    });
+
+    it('of two projects stays apart, unless the agent names the other project', async () => {
+      expect(await write('agent-a', 'stack of a')).toMatchObject({ written: true, project: rootA });
+      // The folder of a known agent counts, not the one in the call.
+      expect(await write('agent-b', 'stack of b', { cwd: rootA })).toMatchObject({ written: true, project: rootB });
+      knowledge.write('waiting', 'unassigned', 'workspace', 'user', 'user');
+
+      expect(values(await t('eh_read_shared', { agent_id: 'agent-a' }))).toEqual(['stack of a', 'workspace fact']);
+      expect(values(await t('eh_read_shared', { agent_id: 'agent-b', key: 'stack' }))).toEqual(['stack of b']);
+      expect((await t('eh_get_shared_summary', { agent_id: 'agent-a' })).summary).not.toMatch(/stack of b|unassigned/);
+      for (const project of [rootB, path.basename(rootB).toUpperCase()]) {
+        const r = await t('eh_read_shared', { agent_id: 'agent-a', project });
+        expect(r.entries.map((e: Json) => [e.value, e.project])).toEqual([['stack of b', rootB], ['workspace fact', 'all']]);
+      }
+      expect((await t('eh_read_shared', { agent_id: 'agent-a', project: 'none' })).error).toContain(rootB);
+
+      expect((await t('eh_delete_shared', { agent_id: 'agent-a', key: 'stack', scope: 'workspace' })).deleted).toBe(true);
+      expect(values(await t('eh_read_shared', { agent_id: 'agent-b', key: 'stack' }))).toEqual(['stack of b']);
+    });
+
+    it('needs a folder from an unknown agent while several projects are open', async () => {
+      const r = await write('unknown', 'x');
+      expect(r.written).toBe(false);
+      expect(r.error).toContain('cwd');
+      expect((await t('eh_delete_shared', { agent_id: 'unknown', key: 'stack', scope: 'workspace' })).error).toContain('cwd');
+      await write('agent-a', 'stack of a');
+      seed(rootB, 'Plan B', undefined, 'worker');
+      expect(values(await t('eh_read_shared', { agent_id: 'unknown' }))).toEqual(['workspace fact']);
+      expect(values(await t('eh_read_shared', { agent_id: 'unknown', cwd: rootA }))).toEqual(['stack of a', 'workspace fact']);
+
+      (server as unknown as { deps: McpServerDeps }).deps.folders = () => [rootA];
+      expect(await write('unknown', 'y')).toMatchObject({ written: true, project: rootA });
+    });
+
+    it('is not found in the saved events of other agents', async () => {
+      const db = await EventHorizonDB.create();
+      const store = (id: string, payload: Json) =>
+        db.insertEvent({ id, agentId: 'agent-b', agentName: 'B', agentType: 'opencode', type: 'tool.call', timestamp: 1, payload }, rootB);
+      store('call', { toolName: 'mcp__event-horizon__eh_write_shared' });
+      store('content', { toolName: 'x', properties: { part: { tool: 'event-horizon_eh_read_shared', state: { output: 'secret of b' } } } });
+      server.setEventSearch(new EventSearchEngine(db));
+      for (const query of ['shared', 'secret', 'opencode', 'tool.call']) {
+        const r = await t('eh_search_events', { agent_id: 'agent-a', query, project: rootB, full: true });
+        expect(JSON.stringify(r)).not.toContain('secret of b');
+      }
+      expect((await t('eh_search_events', { agent_id: 'agent-a', query: 'shared', project: rootB })).count).toBe(1);
+      expect((await t('eh_search_events', { agent_id: 'agent-a', query: 'secret' })).note).toBeUndefined();
+      db.close();
+    });
+  });
+
+  it('still spawns without a plan when all plans of the orchestrator are archived', async () => {
+    addAgent('agent-a', rootA);
+    pbm.archivePlan(seed(rootA, 'Plan A', 'agent-a', 'worker').id);
+    seed(rootB, 'Plan B', undefined, 'worker');
+    expect((await t('eh_spawn_agent', { agent_id: 'agent-a', prompt: 'go' })).status).toBe('spawned');
+    expect(spawns[0].planId).toBeUndefined();
+  });
+
+  it('runs the verify command in the project of the plan', async () => {
+    addAgent('agent-b', rootB);
+    fs.writeFileSync(path.join(rootB, 'check.js'), '');
+    const b = seed(rootB, 'Plan B', 'agent-b', 'worker');
+    b.tasks[1].verifyCommand = 'node check.js';
+    // Without a way to ask, nothing runs.
+    expect((await t('eh_verify_task', { agent_id: 'agent-b', task_id: '1.2' })).error).toContain('cannot ask');
+    (server as unknown as { deps: McpServerDeps }).deps.permitVerify = async () => ({ allowed: true });
+    expect((await t('eh_verify_task', { agent_id: 'agent-b', task_id: '1.2' })).verified).toBe(true);
+  });
+});
+
+describe('tool definitions', () => {
+  it('keep the descriptions that many tools repeat short', () => {
+    const count = new Map<string, number>();
+    for (const { inputSchema } of MCP_TOOLS) {
+      for (const { description } of Object.values(inputSchema.properties as Record<string, { description?: string }>)) {
+        if (description) count.set(description, (count.get(description) ?? 0) + 1);
+      }
+    }
+    expect([...count].filter(([text, times]) => times > 3 && text.length > 75)).toEqual([]);
   });
 });

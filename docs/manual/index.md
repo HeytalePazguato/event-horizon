@@ -39,6 +39,10 @@ Both are driven by the same underlying event stream. Pick a default in [settings
 
     Install the extension, open the universe, connect your first agent — in about two minutes.
 
+-   :material-window-restore: **[Windows & Projects](windows-and-projects.md)**
+
+    What several editor windows share, and what stays within a project.
+
 -   :material-earth: **[Concepts](the-universe.md)**
 
     What the planets, ships, gauges, and dashboard tabs actually mean.
@@ -63,7 +67,7 @@ Both are driven by the same underlying event stream. Pick a default in [settings
 
 - **VS Code 1.100.0 or newer** (or a compatible editor — Cursor, VSCodium, Windsurf, Gitpod, Theia, code-server)
 - At least one supported AI coding agent installed (Claude Code, OpenCode, GitHub Copilot, or Cursor)
-- A free TCP port — `28765` by default, [configurable](configuration.md#eventhorizonport)
+- A free TCP port. Event Horizon always uses `28765` ([if another program has it](troubleshooting.md#port-already-in-use))
 
 You do **not** need a git repository, an account, or any API key to use Event Horizon. Some features (worktree isolation) need git; everything else works without it.
 

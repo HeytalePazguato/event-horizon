@@ -87,6 +87,7 @@ nav:
       - The Universe: the-universe.md
       - Command Center: command-center.md
       - Operations Dashboard: operations-dashboard.md
+      - Windows & Projects: windows-and-projects.md
       - Achievements: achievements.md
   - Working with Agents:
       - Multi-Agent Orchestration: orchestration.md

@@ -59,6 +59,7 @@ describe('plan file sync: end to end + token cost', () => {
   let planPath: string;
   let pbm: PlanBoardManager;
   let server: McpServer;
+  let agents: AgentStateManager;
   let mq: MessageQueue;
   let authority: PlanEditAuthority;
   let watcher: PlanFileWatcher;
@@ -98,7 +99,7 @@ describe('plan file sync: end to end + token cost', () => {
   }
 
   beforeEach(async () => {
-    tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'eh-sync-int-')));
+    tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'eh-sync-int-')));
     fs.mkdirSync(path.join(tmp, 'docs'));
     planPath = path.join(tmp, 'docs', 'plan.md');
     fs.writeFileSync(planPath, generatePlan());
@@ -112,6 +113,7 @@ describe('plan file sync: end to end + token cost', () => {
     fireChange = null;
 
     pbm = new PlanBoardManager();
+    agents = new AgentStateManager();
     mq = new MessageQueue();
     authority = new PlanEditAuthority();
     const lockManager = new LockManager(100);
@@ -169,7 +171,7 @@ describe('plan file sync: end to end + token cost', () => {
     });
 
     server = new McpServer({
-      lockManager, agentStateManager: new AgentStateManager(), fileActivityTracker: new FileActivityTracker(),
+      lockManager, agentStateManager: agents, fileActivityTracker: new FileActivityTracker(),
       planBoardManager: pbm, messageQueue: mq, roleManager: new RoleManager(), agentProfiler: new AgentProfiler(),
       sharedKnowledge: new SharedKnowledgeStore(),
       onPlanLoaded: (id, abs) => { if (abs && abs !== 'inline') watcher.watch(id, abs); },
@@ -321,5 +323,43 @@ describe('plan file sync: end to end + token cost', () => {
     expect(compactLen).toBeLessThanOrEqual(oldFull * 0.35);
     expect(deltaLen).toBeLessThanOrEqual(oldFull * 0.10);
     expect(pathReq).toBeLessThanOrEqual(inlineReq * 0.02);
+  });
+
+  it('syncs the plan of a project that is not open, apart from the plan of the open one', async () => {
+    const other = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'eh-sync-other-')));
+    try {
+      const otherPlan = path.join(other, 'docs', 'plan.md');
+      fs.mkdirSync(path.join(other, 'docs'));
+      fs.writeFileSync(otherPlan, '# Other Plan\n- [ ] 1.1 First\n- [ ] 1.2 Second\n');
+      for (const [id, cwd] of [['agent-a', tmp], ['agent-b', other]]) {
+        agents.apply({
+          id: `spawn-${id}`, agentId: id, agentName: id, agentType: 'claude-code',
+          type: 'agent.spawn', timestamp: Date.now(), payload: { cwd },
+        });
+      }
+
+      const a = await t('eh_load_plan', { agent_id: 'agent-a', file_path: REL });
+      const b = await t('eh_load_plan', { agent_id: 'agent-b', file_path: REL });
+      expect(b).toMatchObject({ loaded: true, watching: true, name: 'Other Plan' });
+      expect((await t('eh_get_plan', { agent_id: 'agent-a' })).plan_id).toBe(a.plan_id);
+      const diskA = fs.readFileSync(planPath, 'utf8');
+      const revisionA = pbm.getPlan(a.plan_id)!.revision;
+
+      // The last watcher created is the one of the other project's plan.
+      fs.appendFileSync(otherPlan, '- [ ] 1.3 Third\n');
+      authority.recordWrite('agent-b', otherPlan);
+      await fireAndSettle();
+      expect(pbm.getPlan(b.plan_id)!.tasks.map((x) => x.id)).toEqual(['1.1', '1.2', '1.3']);
+
+      expect((await t('eh_claim_task', { agent_id: 'agent-b', task_id: '1.1' })).plan_id).toBe(b.plan_id);
+      expect((await t('eh_update_task', { agent_id: 'agent-b', task_id: '1.1', status: 'done' })).updated).toEqual(['1.1']);
+      await waitFor(() => /^- \[x\] 1\.1 First/m.test(fs.readFileSync(otherPlan, 'utf8')), 5000);
+      await waitFor(writeBackIdle, 5000);
+
+      expect(fs.readFileSync(planPath, 'utf8')).toBe(diskA);
+      expect(pbm.getPlan(a.plan_id)!.revision).toBe(revisionA);
+    } finally {
+      fs.rmSync(other, { recursive: true, force: true });
+    }
   });
 });

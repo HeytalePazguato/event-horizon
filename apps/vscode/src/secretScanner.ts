@@ -63,44 +63,106 @@ export function isSecretPath(filePath: string, opts?: SecretPathOptions): boolea
 
 // ── Gitignore matcher (common subset) ────────────────────────────────────────
 
+/** One step of a pattern: a character code, or one of these. */
+const ANY_CHAR = -1; // `?`: one character except a slash
+const STAR = -2; // `*`: any characters except slashes
+const DEEP = -3; // `**`: any characters
+/** `**` followed by a slash: nothing, or any characters up to a slash. Always the pair OPTIONAL_DIRS, DIRS. */
+const OPTIONAL_DIRS = -4;
+const DIRS = -5;
+
+const SLASH = 47;
+
+/** Steps times characters for one path, about 200 ms. Thousands of ordinary rules stay far below it. */
+const MAX_MATCH_WORK = 20_000_000;
+
 interface GitignoreRule {
-  re: RegExp;
+  steps: Int32Array;
+  /** Shortest path that the rule can match. */
+  minLength: number;
   negate: boolean;
   dirOnly: boolean;
 }
 
-function globToRegexSource(glob: string): string {
-  let out = '';
+function compileGlob(glob: string, anchored: boolean): Pick<GitignoreRule, 'steps' | 'minLength'> {
+  const steps: number[] = anchored ? [] : [OPTIONAL_DIRS, DIRS];
+  let minLength = 0;
+  // Repetitions that add nothing are left out, so there are at most four steps for each character of minLength.
+  const addStar = (): void => {
+    const last = steps.at(-1);
+    if (last !== STAR && last !== DEEP) steps.push(STAR);
+  };
+  const addDeep = (): void => {
+    while (steps.length > 0 && [STAR, DEEP, OPTIONAL_DIRS, DIRS].includes(steps[steps.length - 1])) steps.pop();
+    steps.push(DEEP);
+  };
+  const addDirs = (): void => {
+    const last = steps.at(-1);
+    if (last !== DEEP && last !== DIRS) steps.push(OPTIONAL_DIRS, DIRS);
+  };
   for (let i = 0; i < glob.length; i++) {
-    const c = glob[i];
-    if (c === '*') {
-      if (glob[i + 1] === '*') {
-        // `**/` → any number of directories; `/**` or trailing `**` → everything below.
-        if (glob[i + 2] === '/') {
-          out += '(?:.*/)?';
-          i += 2;
-        } else {
-          out += '.*';
-          i += 1;
-        }
+    if (glob[i] === '*') {
+      if (glob[i + 1] !== '*') {
+        addStar();
+      } else if (glob[i + 2] === '/') {
+        addDirs();
+        i += 2;
       } else {
-        out += '[^/]*';
+        addDeep();
+        i += 1;
       }
-    } else if (c === '?') {
-      out += '[^/]';
-    } else if ('\\^$+.()|{}[]'.includes(c)) {
-      out += '\\' + c;
     } else {
-      out += c;
+      steps.push(glob[i] === '?' ? ANY_CHAR : glob.charCodeAt(i));
+      minLength++;
     }
   }
-  return out;
+  return { steps: Int32Array.from(steps), minLength };
+}
+
+/**
+ * Calls `onMatch` with the end of every part of `text` from its start up to a
+ * slash or its end that the steps match. It follows all possibilities at once
+ * instead of trying them one after another, so its time is at most the length
+ * of the text times the number of steps, whatever the pattern.
+ */
+function matchPrefixes(steps: Int32Array, text: string, onMatch: (end: number) => void): void {
+  const count = steps.length;
+  // reached[i]: the steps before i match the text read so far.
+  let reached = new Uint8Array(count + 1);
+  let next = new Uint8Array(count + 1);
+  reached[0] = 1;
+  for (let at = 0; ; at++) {
+    const code = at < text.length ? text.charCodeAt(at) : SLASH;
+    let isAlive = false;
+    next.fill(0);
+    for (let i = 0; i < count; i++) {
+      if (!reached[i]) continue;
+      const step = steps[i];
+      if (step === OPTIONAL_DIRS) {
+        reached[i + 1] = 1;
+        reached[i + 2] = 1;
+        continue;
+      }
+      if (step === STAR || step === DEEP) reached[i + 1] = 1;
+      if (step === DEEP || step === DIRS || (step === STAR && code !== SLASH)) {
+        next[i] = 1;
+        isAlive = true;
+      }
+      if (step === code || (step === ANY_CHAR && code !== SLASH) || (step === DIRS && code === SLASH)) {
+        next[i + 1] = 1;
+        isAlive = true;
+      }
+    }
+    if (reached[count] && code === SLASH) onMatch(at);
+    if (!isAlive || at >= text.length) return;
+    [reached, next] = [next, reached];
+  }
 }
 
 function parseGitignore(text: string): GitignoreRule[] {
   const rules: GitignoreRule[] = [];
   for (const rawLine of text.split(/\r?\n/)) {
-    let line = rawLine.replace(/\s+$/, '');
+    let line = rawLine.trimEnd();
     if (!line || line.startsWith('#')) continue;
     let negate = false;
     if (line.startsWith('!')) {
@@ -116,9 +178,7 @@ function parseGitignore(text: string): GitignoreRule[] {
     // A slash at the start or middle anchors the pattern to the .gitignore's directory.
     const anchored = line.includes('/');
     if (line.startsWith('/')) line = line.slice(1);
-    const src = globToRegexSource(line);
-    const re = new RegExp(anchored ? `^${src}$` : `(?:^|/)${src}$`);
-    rules.push({ re, negate, dirOnly });
+    rules.push({ ...compileGlob(line, anchored), negate, dirOnly });
   }
   return rules;
 }
@@ -127,7 +187,8 @@ function parseGitignore(text: string): GitignoreRule[] {
  * Build a matcher from `.gitignore` text. Returned function takes an absolute path and reports
  * whether it is ignored. Supports blank/comment lines, `*`, `?`, `**`, trailing `/` (dirs only),
  * leading `/` anchoring and `!` negation. A path under an ignored directory is ignored.
- * Paths outside `rootDir` are never ignored.
+ * Paths outside `rootDir` are never ignored. Every path counts as ignored if the rules are too
+ * many to check them all in a short time.
  */
 export function createGitignoreMatcher(
   gitignoreText: string,
@@ -145,20 +206,21 @@ export function createGitignoreMatcher(
     }
     const rel = norm.slice(root.length).replace(/^\/+/, '');
     if (!rel) return false;
-    const parts = rel.split('/').filter(Boolean);
+    const clean = rel.split('/').filter(Boolean).join('/');
 
-    // Walk each ancestor directory, then the file itself; an ignored ancestor wins.
-    for (let i = 0; i < parts.length; i++) {
-      const prefix = parts.slice(0, i + 1).join('/');
-      const isDir = i < parts.length - 1;
-      let ignored = false;
-      for (const rule of rules) {
-        if (rule.dirOnly && !isDir) continue;
-        if (rule.re.test(prefix)) ignored = !rule.negate;
-      }
-      if (ignored) return true;
+    // The file itself and each folder above it, by the end of their paths. The last matching rule
+    // decides for each one, and an ignored folder wins.
+    const ignored = new Map<number, boolean>();
+    let work = 0;
+    for (const rule of rules) {
+      if (rule.minLength > clean.length) continue;
+      work += rule.steps.length * (clean.length + 1);
+      if (work > MAX_MATCH_WORK) return true;
+      matchPrefixes(rule.steps, clean, (end) => {
+        if (!rule.dirOnly || end < clean.length) ignored.set(end, !rule.negate);
+      });
     }
-    return false;
+    return [...ignored.values()].includes(true);
   };
 }
 
@@ -166,7 +228,6 @@ export function createGitignoreMatcher(
 
 const KNOWN_SECRET_PATTERNS: RegExp[] = [
   /\bsk-ant-[A-Za-z0-9_-]{10,}/, // Anthropic
-  /\bsk-(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{20,}/, // OpenAI-style (needs a digit: skips "sk-some-long-name")
   /\bgh[pos]_[A-Za-z0-9]{30,}/, // GitHub ghp_ / gho_ / ghs_
   /\bgithub_pat_[A-Za-z0-9_]{20,}/, // GitHub fine-grained PAT
   /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/, // AWS access key id
@@ -174,8 +235,24 @@ const KNOWN_SECRET_PATTERNS: RegExp[] = [
   /\bAIza[0-9A-Za-z_-]{35}/, // Google API key
   /\bglpat-[A-Za-z0-9_-]{20,}/, // GitLab PAT
   /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----/, // PEM private keys
-  /\beyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]{5,}\./, // JWT
 ];
+
+/** OpenAI-style. Needs a digit, which skips "sk-some-long-name". */
+const SK_RE = /\bsk-[A-Za-z0-9_-]{20,}/g;
+const JWT_BODY_RE = /\.eyJ[A-Za-z0-9_-]{5,}(?=\.)/g;
+const JWT_CHAR_RE = /[A-Za-z0-9_-]/;
+
+/** A header and a body that both begin with `eyJ`. One pass: a single pattern would read a long run again from each `eyJ` in it. */
+function containsJwt(text: string): boolean {
+  for (const { index } of text.matchAll(JWT_BODY_RE)) {
+    let start = index;
+    while (start > 0 && JWT_CHAR_RE.test(text[start - 1])) start--;
+    const run = text.slice(start, index);
+    const header = run.search(/\beyJ/);
+    if (header >= 0 && run.length - header >= 8) return true;
+  }
+  return false;
+}
 
 const INTEGRITY_RE = /\bsha(?:1|256|384|512)-[A-Za-z0-9+/=]+/g;
 const TOKEN_RE = /[A-Za-z0-9+/=_-]{32,}/g;
@@ -194,7 +271,9 @@ export function shannonEntropy(s: string): number {
 }
 
 function isHighEntropyToken(token: string): boolean {
-  const t = token.replace(/=+$/, '');
+  let end = token.length;
+  while (token[end - 1] === '=') end--;
+  const t = token.slice(0, end);
   if (t.length < 32) return false;
   const hasDigit = /\d/.test(t);
   if (HEX_RE.test(t)) {
@@ -211,6 +290,10 @@ export function containsSecret(content: string): boolean {
   for (const re of KNOWN_SECRET_PATTERNS) {
     if (re.test(text)) return true;
   }
+  for (const [key] of text.matchAll(SK_RE)) {
+    if (/\d/.test(key)) return true;
+  }
+  if (containsJwt(text)) return true;
 
   const stripped = text.replace(INTEGRITY_RE, ' ');
   for (const m of stripped.matchAll(TOKEN_RE)) {

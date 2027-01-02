@@ -26,6 +26,18 @@ The hooks send event payloads to `http://127.0.0.1:28765/copilot`.
 
 ---
 
+## Access to the MCP tools
+
+Connecting Copilot in Event Horizon also gives it the [MCP tools](../mcp-tools.md). From VS Code 1.101 on you do not have to sign in: VS Code gets the server and its key from Event Horizon. No key is written to `.vscode/mcp.json`, because projects share that file. In an older editor Event Horizon adds an entry without a key there, and the editor asks you to sign in.
+
+See the access, and remove it, under [Connected Programs](../configuration.md#connected-programs). After you removed it, connect the agent again in Event Horizon, or sign in: let VS Code sign in when it asks. Then:
+
+1. Your browser opens a page with a code of four characters.
+2. Go back to the editor window that you used last. A field is open at the top.
+3. Type the code there and press Enter. The code does not belong in the terminal.
+
+---
+
 ## Capabilities
 
 | Feature | Supported |
@@ -59,7 +71,6 @@ Copilot still appears as a planet (an **icy planet**), shows state, exchanges [s
 ??? failure "No planet appears"
     - Confirm the Event Horizon panel is open.
     - Confirm `.github/hooks/` exists in the **current workspace** — Copilot hooks are per-project, so connecting in one repo doesn't connect another.
-    - If you changed [`eventHorizon.port`](../configuration.md#eventhorizonport), reconnect.
 
 ??? failure "Copilot won't pick up spawned work"
     Expected — Copilot is **not spawnable**. An orchestrator can't launch a Copilot worker. Drive Copilot yourself; it can still claim and update plan tasks.

@@ -18,8 +18,8 @@ import { createPortal } from 'react-dom';
 import { useState, useEffect, useCallback, useRef, useMemo, Component, type ReactNode } from 'react';
 import { Universe } from '@event-horizon/renderer';
 import type { ShipSpawn, SparkSpawn, SpawnBeam, KnowledgeLink } from '@event-horizon/renderer';
-import { CommandCenter, Tooltip, AchievementToasts, CreateSkillWizard, MarketplacePanel, SettingsModal, OperationsView, ProjectGraphSection, useCommandCenterStore } from '@event-horizon/ui';
-import type { CreateSkillRequest, MarketplaceSkillResult, CostInsightsData, RecommendationActionStatus, OpsTab } from '@event-horizon/ui';
+import { knowledgeProjectOf, knowledgeAssignMessage, CommandCenter, Tooltip, AchievementToasts, CreateSkillWizard, MarketplacePanel, SettingsModal, OperationsView, ProjectGraphSection, useCommandCenterStore } from '@event-horizon/ui';
+import type { KnowledgeEntry, KnowledgeAssignOutcome, CreateSkillRequest, MarketplaceSkillResult, CostInsightsData, RecommendationActionStatus, OpsTab } from '@event-horizon/ui';
 import type { AgentState, AgentMetrics, Recommendation } from '@event-horizon/core';
 
 import { useWebviewMessages } from './hooks/useWebviewMessages';
@@ -178,8 +178,11 @@ function App() {
   const [roles, setRoles] = useState<Array<{ id: string; name: string; description: string; skills: string[]; instructions: string; builtIn: boolean }>>([]);
   const [roleAssignments, setRoleAssignments] = useState<Array<{ roleId: string; agentType: string | null; agentId: string | null }>>([]);
   const [agentProfiles, setAgentProfiles] = useState<Array<{ agentType: string; totalTasks: number; completedTasks: number; failedTasks: number; overallSuccessRate: number; avgDurationMs: number; avgCostUsd: number; byRole: Record<string, { total: number; completed: number; failed: number; avgDurationMs: number; avgCostUsd: number; avgTokens: number; successRate: number }>; lastUpdated: number }>>([]);
-  const [knowledgeWorkspace, setKnowledgeWorkspace] = useState<Array<{ key: string; value: string; scope: 'workspace' | 'plan'; author: string; authorId: string; createdAt: number; updatedAt: number }>>([]);
-  const [knowledgePlan, setKnowledgePlan] = useState<Array<{ key: string; value: string; scope: 'workspace' | 'plan'; author: string; authorId: string; createdAt: number; updatedAt: number }>>([]);
+  const [knowledgeWorkspace, setKnowledgeWorkspace] = useState<KnowledgeEntry[]>([]);
+  const [knowledgePlan, setKnowledgePlan] = useState<KnowledgeEntry[]>([]);
+  /** The projects that are open in any window, and that of this one. */
+  const [knowledgeProjects, setKnowledgeProjects] = useState<{ projects: string[]; current: string | null }>({ projects: [], current: null });
+  const [knowledgeAssignOutcome, setKnowledgeAssignOutcome] = useState<KnowledgeAssignOutcome | null>(null);
   const [heartbeatStatuses, setHeartbeatStatuses] = useState<Record<string, string>>({});
   const [traceSpans, setTraceSpans] = useState<Array<{ id: string; runId: string; spanType: string; name: string; agentId: string; parentSpanId?: string; startMs: number; endMs: number; durationMs: number; metadata: Record<string, unknown> }>>([]);
   const [traceAggregate, setTraceAggregate] = useState<Record<string, number>>({});
@@ -397,6 +400,15 @@ function App() {
         setBudgetPausedAgents((prev) => (prev[pausedId] === 'budget' ? prev : { ...prev, [pausedId]: 'budget' }));
         return;
       }
+      if (msg.type === 'knowledge-projects') {
+        const { projects, current } = msg as unknown as typeof knowledgeProjects;
+        setKnowledgeProjects({ projects, current });
+        return;
+      }
+      if (msg.type === 'knowledge-assign-result') {
+        setKnowledgeAssignOutcome(msg as unknown as KnowledgeAssignOutcome);
+        return;
+      }
       // Clear the paused flag when the agent re-spawns (mirrors the batched +
       // single event shapes handled by useWebviewMessages).
       if (msg.type === 'events-batch' && Array.isArray(msg.events)) {
@@ -412,7 +424,12 @@ function App() {
   // ── Skill actions ──
   // Keys of workspace knowledge: lets the Cost panel show a file as added, and
   // stops showing it once the entry is deleted in the Knowledge tab.
-  const knowledgeKeys = useMemo(() => new Set(knowledgeWorkspace.map((e) => e.key)), [knowledgeWorkspace]);
+  // Only entries that agents of this window get: other projects can have the same key.
+  const knowledgeKeys = useMemo(() => {
+    const { current } = knowledgeProjects;
+    const isReceived = (project: string) => current === null || project === 'all' || project === current;
+    return new Set(knowledgeWorkspace.filter((e) => isReceived(knowledgeProjectOf(e))).map((e) => e.key));
+  }, [knowledgeWorkspace, knowledgeProjects]);
   const handleRecommendationAction = useCallback((rec: Recommendation) => {
     if (!rec.action) return;
     setRecommendationStatus((prev) => ({ ...prev, [rec.id]: { state: 'pending', message: '' } }));
@@ -855,9 +872,12 @@ function App() {
           onOpenSkill={handleOpenSkill} onCreateSkill={toggleCreateSkill} onOpenMarketplace={toggleMarketplace}
           onMoveSkill={handleMoveSkill} onDuplicateSkill={handleDuplicateSkill}
           knowledgeWorkspace={knowledgeWorkspace} knowledgePlan={knowledgePlan} knowledgePlanName={plan?.name}
-          onKnowledgeAdd={(key, value, scope, validUntil, tier) => vscodeApi?.postMessage({ type: 'knowledge-add', key, value, scope, validUntil, tier })}
-          onKnowledgeEdit={(key, value, scope, validUntil, tier) => vscodeApi?.postMessage({ type: 'knowledge-edit', key, value, scope, validUntil, tier })}
-          onKnowledgeDelete={(key, scope) => vscodeApi?.postMessage({ type: 'knowledge-delete', key, scope })}
+          onKnowledgeAdd={(key, value, scope, validUntil, tier, project) => vscodeApi?.postMessage({ type: 'knowledge-add', key, value, scope, validUntil, tier, project })}
+          onKnowledgeEdit={(key, value, scope, validUntil, tier, project) => vscodeApi?.postMessage({ type: 'knowledge-edit', key, value, scope, validUntil, tier, project })}
+          onKnowledgeDelete={(key, scope, project) => vscodeApi?.postMessage({ type: 'knowledge-delete', key, scope, project })}
+          onKnowledgeAssign={(key, target, from) => { setKnowledgeAssignOutcome(null); vscodeApi?.postMessage(knowledgeAssignMessage(key, target, from)); }}
+          knowledgeProjects={knowledgeProjects.projects} knowledgeCurrentProject={knowledgeProjects.current}
+          knowledgeAssignOutcome={knowledgeAssignOutcome} onDismissKnowledgeAssignOutcome={() => setKnowledgeAssignOutcome(null)}
           traceSpans={traceSpans as import('@event-horizon/ui').OperationsViewProps['traceSpans']}
           traceAggregate={traceAggregate}
           costInsights={costInsights as CostInsightsData | null}
@@ -896,7 +916,12 @@ function App() {
           </div>
         </div>
       )}
-      <SettingsModal />
+      <SettingsModal
+        onRemoveVerifyApproval={(project, command) => vscodeApi?.postMessage({ type: 'verify-approval-remove', project, command })}
+        onRemoveMcpClient={(id) => vscodeApi?.postMessage({ type: 'mcp-client-remove', id })}
+        onAskAboutClients={(ask) => vscodeApi?.postMessage({ type: 'mcp-clients-ask', ask })}
+        onCreateMcpKey={() => vscodeApi?.postMessage({ type: 'mcp-key-create' })}
+      />
       {hoveredAgentId && hoveredAgent && (
         <div style={{ position: 'fixed', left: Math.min(mousePos.x + 14, window.innerWidth - 180), top: Math.min(Math.max(mousePos.y - 60, 8), window.innerHeight - 250), zIndex: 1000, pointerEvents: 'none' }}>
           <Tooltip agentName={hoveredAgent.name} loadPercent={Math.round((hoveredMetrics?.load ?? 0.5) * 100)} activeTask={hoveredAgent.currentTaskId} cwd={hoveredAgent.cwd} />

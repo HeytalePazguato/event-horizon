@@ -21,6 +21,8 @@
 import * as fsp from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
+import { ensureCommonFolder } from './session/stateStore.js';
+import { makePrivate, readJsonFile, writePrivateFile } from './setupFiles.js';
 
 export const TELEMETRY_INTERVAL_MS = 10_000;
 
@@ -173,16 +175,8 @@ export function defaultTelemetryEnvPaths(home = os.homedir()): TelemetryEnvPaths
   };
 }
 
-async function readJson<T>(file: string): Promise<T | null> {
-  try {
-    return JSON.parse(await fsp.readFile(file, 'utf8')) as T;
-  } catch {
-    return null;
-  }
-}
-
 export async function readTelemetryBackup(paths = defaultTelemetryEnvPaths()): Promise<TelemetryBackup | null> {
-  return readJson<TelemetryBackup>(paths.backupPath);
+  return readJsonFile<TelemetryBackup>(paths.backupPath);
 }
 
 /** Merge the OTel env block into ~/.claude/settings.json. */
@@ -191,20 +185,24 @@ export async function setupTelemetryEnv(
   token: string | null,
   paths = defaultTelemetryEnvPaths(),
 ): Promise<TelemetryEnvStatus> {
-  const settings = (await readJson<Record<string, unknown>>(paths.settingsPath)) ?? {};
+  const settings = (await readJsonFile<Record<string, unknown>>(paths.settingsPath)) ?? {};
   const current = (settings.env && typeof settings.env === 'object' ? settings.env : {}) as Record<string, string>;
   const existingBackup = await readTelemetryBackup(paths);
   const result = computeTelemetryEnv(current, existingBackup, port, token);
-  if (result.status !== 'applied') return result.status;
+  await makePrivate(paths.backupPath);
+  if (result.status !== 'applied') {
+    if (result.status === 'unchanged') await makePrivate(paths.settingsPath);
+    return result.status;
+  }
 
   if (result.backup) {
     result.backup.hadEnvBlock = settings.env !== undefined;
-    await fsp.mkdir(path.dirname(paths.backupPath), { recursive: true });
-    await fsp.writeFile(paths.backupPath, JSON.stringify(result.backup, null, 2), 'utf8');
+    await ensureCommonFolder(path.dirname(paths.backupPath));
+    await writePrivateFile(paths.backupPath, JSON.stringify(result.backup, null, 2));
   }
   settings.env = result.env;
   await fsp.mkdir(path.dirname(paths.settingsPath), { recursive: true });
-  await fsp.writeFile(paths.settingsPath, JSON.stringify(settings, null, 2), 'utf8');
+  await writePrivateFile(paths.settingsPath, JSON.stringify(settings, null, 2));
   return 'applied';
 }
 
@@ -212,13 +210,13 @@ export async function setupTelemetryEnv(
 export async function removeTelemetryEnv(paths = defaultTelemetryEnvPaths()): Promise<boolean> {
   const backup = await readTelemetryBackup(paths);
   if (!backup) return false;
-  const settings = await readJson<Record<string, unknown>>(paths.settingsPath);
+  const settings = await readJsonFile<Record<string, unknown>>(paths.settingsPath);
   if (settings) {
     const current = (settings.env && typeof settings.env === 'object' ? settings.env : {}) as Record<string, string>;
     const restored = restoreTelemetryEnv(current, backup);
     if (Object.keys(restored).length === 0 && backup.hadEnvBlock === false) delete settings.env;
     else settings.env = restored;
-    await fsp.writeFile(paths.settingsPath, JSON.stringify(settings, null, 2), 'utf8');
+    await writePrivateFile(paths.settingsPath, JSON.stringify(settings, null, 2));
   }
   await fsp.rm(paths.backupPath, { force: true });
   return true;

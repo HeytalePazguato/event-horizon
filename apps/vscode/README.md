@@ -39,7 +39,9 @@ Your agent becomes the orchestrator. It analyzes the work, breaks it into parall
 | **Claude Code** | Yes | Yes | Yes | Yes | Yes |
 | **OpenCode** | Yes | Yes | Yes | Yes | Yes |
 | **GitHub Copilot** | Yes | Yes | -- | -- | Partial |
-| **Cursor** | Yes | Yes | -- | Yes | Yes |
+| **Cursor** | Yes | Yes | -- | Yes* | Yes |
+
+\* Cursor workers need the separate Cursor agent CLI (`cursor-agent`). The editor alone is not enough.
 
 One-click connect. MCP server auto-registered. Hooks auto-updated on every activation. Mix and match agents freely -- Claude orchestrating OpenCode workers is a first-class workflow.
 
@@ -59,9 +61,13 @@ Atomic task claiming (no duplicate work), dependency resolution (blocked tasks a
 
 When Agent A edits a file, Agent B is **hard-blocked** -- the tool call doesn't execute. Locks refresh on writes and release on agent termination. For full isolation, agents can work in their own git worktrees with auto-merge on completion.
 
+### Many windows, one session
+
+All local windows of all VS Code based editors share one session, and another window takes over when the hosting one closes. Plans, knowledge and project graphs stay with their project, and agents of other workspaces can read and send messages but not change it.
+
 ### Shared knowledge
 
-A live knowledge base where humans and agents contribute context in real-time. Workspace knowledge persists across sessions. Plan knowledge lives with the plan. Auto-discovers CLAUDE.md, .cursorrules, copilot-instructions.md, and other instruction files.
+A live knowledge base where humans and agents contribute context in real-time. Workspace knowledge is kept per project and persists across sessions. Plan knowledge lives with the plan. Auto-discovers CLAUDE.md, .cursorrules, copilot-instructions.md, and other instruction files.
 
 ### Budget and cost controls
 
@@ -106,13 +112,13 @@ Run `/eh:optimize-context` to scan the workspace (tree-sitter for TS/JS/TSX, PHP
 
 ---
 
-## 52 MCP tools
+## 54 MCP tools
 
 All agents access coordination tools via the MCP server (auto-registered on connect):
 
-**Locking and activity** -- `eh_check_lock` `eh_acquire_lock` `eh_release_lock` `eh_wait_for_unlock` `eh_list_agents` `eh_file_activity`
+**Locking and activity** -- `eh_check_lock` `eh_acquire_lock` `eh_release_lock` `eh_wait_for_unlock` `eh_list_agents` `eh_file_activity` `eh_get_cached_read`
 
-**Plans and tasks** -- `eh_load_plan` `eh_get_plan` `eh_list_plans` `eh_claim_task` `eh_update_task` `eh_verify_task` `eh_retry_task` `eh_recommend_task` `eh_archive_plan` `eh_delete_plan`
+**Plans and tasks** -- `eh_load_plan` `eh_get_plan` `eh_list_plans` `eh_get_task` `eh_claim_task` `eh_update_task` `eh_cancel_task` `eh_verify_task` `eh_retry_task` `eh_recommend_task` `eh_archive_plan` `eh_delete_plan`
 
 **Messaging** -- `eh_send_message` `eh_get_messages` `eh_claim_handle`
 
@@ -157,7 +163,7 @@ Milestones that track your multi-agent journey -- from spawning your first agent
 ## Privacy
 
 - **100% local** -- server on `127.0.0.1:28765`, nothing leaves your machine
-- **Zero agent overhead** -- if Event Horizon is closed, agents run identically
+- **Agents go on without it** -- hooks give up within seconds. If Event Horizon is closed, agents run as usual and their reports are stored on your computer for later
 - **No telemetry** -- no analytics, no tracking, no data collection
 
 ---

@@ -59,6 +59,7 @@ export class AgentProfiler {
   private records: TaskRecord[] = [];
   private profiles: Map<string, AgentTypeProfile> = new Map();
   private maxRecords: number;
+  private listeners: Array<() => void> = [];
 
   constructor(maxRecords = 500) {
     this.maxRecords = maxRecords;
@@ -66,11 +67,12 @@ export class AgentProfiler {
 
   /** Store a task record, evicting oldest if over capacity, then rebuild the profile. */
   recordTask(record: TaskRecord): void {
-    this.records.push(record);
-    if (this.records.length > this.maxRecords) {
-      this.records.shift();
-    }
+    this.records.push({ ...record });
+    const evicted = this.records.length > this.maxRecords ? this.records.shift() : undefined;
     this.rebuildProfile(record.agentType);
+    // Profiles must follow from the records alone, or a restored instance would differ.
+    if (evicted && evicted.agentType !== record.agentType) this.rebuildProfile(evicted.agentType);
+    this.emitChange();
   }
 
   /** Get the computed profile for a given agent type, or null if none exists. */
@@ -143,12 +145,20 @@ export class AgentProfiler {
 
   /** Serialize all records for persistence (e.g. globalState). */
   serialize(): TaskRecord[] {
-    return [...this.records];
+    return this.records.map((r) => ({ ...r }));
   }
 
   /** Restore records from persistence and rebuild all profiles. */
-  restore(records: TaskRecord[]): void {
-    this.records = [...records];
+  restore(records: TaskRecord[] | null | undefined): void {
+    this.records = (records ?? []).map((r) => ({
+      ...r,
+      role: r.role ?? null,
+      // JSON turns NaN and Infinity into null.
+      durationMs: r.durationMs || 0,
+      inputTokens: r.inputTokens || 0,
+      outputTokens: r.outputTokens || 0,
+      estimatedCostUsd: r.estimatedCostUsd || 0,
+    }));
     // Truncate to maxRecords if the restored set exceeds capacity
     if (this.records.length > this.maxRecords) {
       this.records = this.records.slice(this.records.length - this.maxRecords);
@@ -212,7 +222,15 @@ export class AgentProfiler {
       avgDurationMs: totalDuration / filtered.length,
       avgCostUsd: totalCost / filtered.length,
       byRole,
-      lastUpdated: Date.now(),
+      lastUpdated: Math.max(...filtered.map((r) => r.completedAt || 0)),
     });
+  }
+
+  onChange(listener: () => void): void {
+    this.listeners.push(listener);
+  }
+
+  private emitChange(): void {
+    for (const fn of this.listeners) fn();
   }
 }

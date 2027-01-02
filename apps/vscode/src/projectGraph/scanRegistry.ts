@@ -7,12 +7,15 @@
  */
 
 import * as crypto from 'crypto';
+import { sameRoot } from '../projectRoot.js';
 import type { ScanSummary } from './scanner.js';
 
 export type ScanStatus = 'running' | 'done' | 'failed';
 
 export interface ScanHandle {
   scanId: string;
+  /** Project that is scanned. */
+  root: string;
   status: ScanStatus;
   startedAt: number;
   /** Total files matched for scanning. 0 until the directory walk completes. */
@@ -37,9 +40,10 @@ export class ScanRegistry {
   private static readonly MAX_RETAINED = 16;
 
   /** Create a new running handle and return it. The caller drives the scan. */
-  start(): ScanHandle {
+  start(root: string): ScanHandle {
     const handle: ScanHandle = {
       scanId: crypto.randomBytes(8).toString('hex'),
+      root,
       status: 'running',
       startedAt: Date.now(),
       filesMatched: 0,
@@ -48,12 +52,6 @@ export class ScanRegistry {
     this.scans.set(handle.scanId, handle);
     this.evictIfNeeded();
     return handle;
-  }
-
-  /** Set the total file count once the directory walk finishes. */
-  setFilesMatched(scanId: string, n: number): void {
-    const h = this.scans.get(scanId);
-    if (h && h.status === 'running') h.filesMatched = n;
   }
 
   /** Bump the processed counter by one — called from the scanner's progress callback. */
@@ -90,10 +88,10 @@ export class ScanRegistry {
     return this.scans.get(scanId) ?? null;
   }
 
-  /** Returns the currently-running scan, if any. Used to reject concurrent starts. */
-  findRunning(): ScanHandle | null {
+  /** The running scan of a project, if any. Scans of different projects run side by side. */
+  findRunning(root: string): ScanHandle | null {
     for (const h of this.scans.values()) {
-      if (h.status === 'running') return h;
+      if (h.status === 'running' && sameRoot(h.root, root)) return h;
     }
     return null;
   }

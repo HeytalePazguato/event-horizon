@@ -6,7 +6,7 @@
 
 import type { FC } from 'react';
 import { useCommandCenterStore } from '../store.js';
-import type { VisualAgentType } from '../store.js';
+import type { McpClient, VerifyApproval, VisualAgentType } from '../store.js';
 import { DEFAULT_VISUAL_SETTINGS } from '../store.js';
 
 const AGENT_TYPES: { key: VisualAgentType; label: string }[] = [
@@ -148,7 +148,142 @@ const SPEED_LABELS: Record<string, string> = {
   '3': '3x',
 };
 
-export const SettingsModal: FC = () => {
+/** Commands that run without a question, each with a button that takes the permission back. */
+export const VerifyApprovalList: FC<{
+  approvals: VerifyApproval[];
+  onRemove?: (project: string, command: string) => void;
+}> = ({ approvals, onRemove }) => {
+  if (approvals.length === 0) return null;
+  return (
+    <div style={{ ...rowStyle, display: 'block' }}>
+      <div style={{ ...labelStyle, marginBottom: 4 }}>Always allowed verify commands</div>
+      <div style={{ maxHeight: 140, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 4 }}>
+        {approvals.map(({ project, command, shown }) => (
+          <div key={`${project}\n${command}`} style={{ display: 'flex', alignItems: 'flex-start', gap: 6 }}>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ color: '#6a8a7a', fontSize: 8, overflowWrap: 'anywhere' }}>{project}</div>
+              <div style={{ color: '#a8c8b0', fontSize: 9, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{shown}</div>
+            </div>
+            <button
+              type="button"
+              onClick={() => onRemove?.(project, command)}
+              style={{
+                padding: '2px 8px',
+                fontSize: 9,
+                color: '#c07a6a',
+                background: 'transparent',
+                border: '1px solid #3a2828',
+                cursor: 'pointer',
+                fontFamily: 'Consolas, monospace',
+                flexShrink: 0,
+              }}
+            >
+              Remove
+            </button>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+};
+
+const CLIENT_KINDS: Record<McpClient['kind'], string> = { agent: 'connected agent', login: 'signed in', key: 'key', refused: 'refused' };
+
+const timeText = (time: number): string => new Date(time).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+
+const smallButton: React.CSSProperties = {
+  padding: '2px 8px',
+  fontSize: 9,
+  cursor: 'pointer',
+  fontFamily: 'Consolas, monospace',
+  flexShrink: 0,
+};
+
+export interface McpClientListProps {
+  clients: McpClient[];
+  /** False: new programs are refused without a question. */
+  ask: boolean;
+  onRemove?: (id: string) => void;
+  onAsk?: (ask: boolean) => void;
+  onCreateKey?: () => void;
+}
+
+/** Programs that may use the MCP tools, and how new ones get access. */
+export const McpClientList: FC<McpClientListProps> = ({ clients, ask, onRemove, onAsk, onCreateKey }) => (
+  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+    <div style={rowStyle}>
+      <span style={{ ...labelStyle, color: '#8fc08a', fontSize: 9 }}>Ask About New Programs</span>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+        <button
+          type="button"
+          aria-label="Ask about new programs"
+          aria-pressed={ask}
+          onClick={() => onAsk?.(!ask)}
+          style={{
+            ...smallButton,
+            padding: '2px 10px',
+            color: ask ? '#8fc08a' : '#6a5a5a',
+            background: ask ? 'rgba(50,90,60,0.35)' : 'rgba(60,40,40,0.3)',
+            border: `1px solid ${ask ? '#2a4a3a' : '#3a2828'}`,
+            letterSpacing: '0.04em',
+            textTransform: 'uppercase',
+          }}
+        >
+          {ask ? 'On' : 'Off'}
+        </button>
+        <span style={{ color: '#4a6a5a', fontSize: 7, fontStyle: 'italic' }}>{ask ? 'once per sign-in' : 'all new programs are refused'}</span>
+      </div>
+    </div>
+    <div style={{ ...rowStyle, display: 'block' }}>
+      <div style={{ maxHeight: 160, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 4 }}>
+        {clients.length === 0 && <div style={{ color: '#6a8a7a', fontSize: 9, lineHeight: 1.5 }}>
+          No program is connected. Agents that you connect in Event Horizon appear here by themselves. For any other program, start its sign-in; the browser then shows what to do.
+        </div>}
+        {clients.map(({ id, kind, name, since, lastUsed }) => (
+          <div key={id} style={{ display: 'flex', alignItems: 'flex-start', gap: 6 }}>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ color: kind === 'refused' ? '#8a7a6a' : '#a8c8b0', fontSize: 9, overflowWrap: 'anywhere' }}>
+                {name || 'Program without a name'} ({CLIENT_KINDS[kind]})
+              </div>
+              <div style={{ color: '#6a8a7a', fontSize: 8 }}>
+                since {timeText(since)}
+                {kind !== 'refused' && `, ${lastUsed === null ? 'not used yet' : `last used ${timeText(lastUsed)}`}`}
+              </div>
+            </div>
+            <button
+              type="button"
+              aria-label={`Remove ${name || 'program without a name'}`}
+              onClick={() => onRemove?.(id)}
+              style={{ ...smallButton, color: '#c07a6a', background: 'transparent', border: '1px solid #3a2828' }}
+            >
+              Remove
+            </button>
+          </div>
+        ))}
+      </div>
+      <div style={{ marginTop: 6, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+        <span style={{ color: '#4a6a5a', fontSize: 7, fontStyle: 'italic' }}>for a program that cannot sign in</span>
+        <button
+          type="button"
+          onClick={() => onCreateKey?.()}
+          style={{ ...smallButton, color: '#8fc08a', background: 'rgba(50,90,60,0.3)', border: '1px solid #2a4a3a' }}
+        >
+          Create Key
+        </button>
+      </div>
+    </div>
+  </div>
+);
+
+export interface SettingsModalProps {
+  /** The command asks again before it runs. */
+  onRemoveVerifyApproval?: (project: string, command: string) => void;
+  onRemoveMcpClient?: McpClientListProps['onRemove'];
+  onAskAboutClients?: McpClientListProps['onAsk'];
+  onCreateMcpKey?: McpClientListProps['onCreateKey'];
+}
+
+export const SettingsModal: FC<SettingsModalProps> = ({ onRemoveVerifyApproval, onRemoveMcpClient, onAskAboutClients, onCreateMcpKey }) => {
   const settingsOpen      = useCommandCenterStore((s) => s.settingsOpen);
   const toggleSettings    = useCommandCenterStore((s) => s.toggleSettings);
   const visualSettings    = useCommandCenterStore((s) => s.visualSettings);
@@ -159,12 +294,15 @@ export const SettingsModal: FC = () => {
   const setAchievementsEnabled = useCommandCenterStore((s) => s.setAchievementsEnabled);
   const animationSpeed    = useCommandCenterStore((s) => s.animationSpeed);
   const setAnimationSpeed = useCommandCenterStore((s) => s.setAnimationSpeed);
-  const eventServerPort   = useCommandCenterStore((s) => s.eventServerPort);
-  const setEventServerPort = useCommandCenterStore((s) => s.setEventServerPort);
   const fileLockingEnabled = useCommandCenterStore((s) => s.fileLockingEnabled);
   const setFileLockingEnabled = useCommandCenterStore((s) => s.setFileLockingEnabled);
   const worktreeIsolation = useCommandCenterStore((s) => s.worktreeIsolation);
   const setWorktreeIsolation = useCommandCenterStore((s) => s.setWorktreeIsolation);
+  const askBeforeVerify   = useCommandCenterStore((s) => s.askBeforeVerify);
+  const setAskBeforeVerify = useCommandCenterStore((s) => s.setAskBeforeVerify);
+  const verifyApprovals   = useCommandCenterStore((s) => s.verifyApprovals);
+  const mcpClients        = useCommandCenterStore((s) => s.mcpClients);
+  const askAboutClients   = useCommandCenterStore((s) => s.askAboutClients);
   const fontSize          = useCommandCenterStore((s) => s.fontSize);
   const setFontSize       = useCommandCenterStore((s) => s.setFontSize);
 
@@ -386,34 +524,33 @@ export const SettingsModal: FC = () => {
             </div>
           </div>
 
-          {/* Event server port */}
+          {/* Verify commands */}
           <div style={rowStyle}>
-            <span style={{ ...labelStyle, color: '#8fc08a', fontSize: 9 }}>Event Server Port</span>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-              <input
-                type="number"
-                min={1024} max={65535}
-                value={eventServerPort}
-                onChange={(e) => {
-                  const v = parseInt(e.target.value, 10);
-                  if (!isNaN(v)) setEventServerPort(v);
-                }}
-                title="Event server port (requires restart)"
+            <span style={{ ...labelStyle, color: '#8fc08a', fontSize: 9 }}>Ask Before Verify Commands</span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <button
+                type="button"
+                aria-label="Ask before verify commands"
+                aria-pressed={askBeforeVerify}
+                onClick={() => setAskBeforeVerify(!askBeforeVerify)}
                 style={{
-                  width: 64,
-                  padding: '2px 4px',
+                  padding: '2px 10px',
                   fontSize: 9,
-                  background: 'rgba(0,0,0,0.4)',
-                  border: '1px solid #2a4a3a',
-                  color: '#a0c090',
+                  color: askBeforeVerify ? '#8fc08a' : '#d4944a',
+                  background: askBeforeVerify ? 'rgba(50,90,60,0.35)' : 'rgba(80,60,20,0.35)',
+                  border: `1px solid ${askBeforeVerify ? '#2a4a3a' : '#8a6a2a'}`,
+                  cursor: 'pointer',
                   fontFamily: 'Consolas, monospace',
-                  textAlign: 'right',
-                  outline: 'none',
+                  letterSpacing: '0.04em',
+                  textTransform: 'uppercase',
                 }}
-              />
-              <span style={{ color: '#4a6a5a', fontSize: 7, fontStyle: 'italic' }}>restart required</span>
+              >
+                {askBeforeVerify ? 'On' : 'Off'}
+              </button>
+              <span style={{ color: '#4a6a5a', fontSize: 7, fontStyle: 'italic' }}>{askBeforeVerify ? 'once per command and project' : 'plans run any command'}</span>
             </div>
           </div>
+          <VerifyApprovalList approvals={verifyApprovals} onRemove={onRemoveVerifyApproval} />
 
           {/* Font size selector */}
           <div style={rowStyle}>
@@ -445,6 +582,10 @@ export const SettingsModal: FC = () => {
             </div>
           </div>
         </div>
+
+        {/* MCP programs */}
+        <div style={sectionLabel}>Connected Programs</div>
+        <McpClientList clients={mcpClients} ask={askAboutClients} onRemove={onRemoveMcpClient} onAsk={onAskAboutClients} onCreateKey={onCreateMcpKey} />
         </div>{/* end scrollable content */}
       </div>
     </div>

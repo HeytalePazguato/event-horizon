@@ -26,8 +26,8 @@ export interface KnowledgeLike {
 }
 
 export interface ReadInterceptorDeps {
-  /** Workspace knowledge entries to match file paths against. */
-  entries: () => KnowledgeLike[];
+  /** Workspace knowledge entries that an agent of this project receives, its own first. Null for an unknown project. */
+  entries: (project: string | null) => KnowledgeLike[];
   /** Last-modified time of a file, or null if it cannot be read. */
   mtimeMs: (filePath: string) => number | null;
   isSecretPath: (filePath: string) => boolean;
@@ -46,6 +46,8 @@ export interface PreToolUseHookOutput {
 
 const READ_TOOLS = new Set(['Read', 'ReadFile']);
 
+export const isReadTool = (toolName: string | undefined): boolean => toolName !== undefined && READ_TOOLS.has(toolName);
+
 export class ReadInterceptor {
   /** agentId|path|entryVersion already served a digest. */
   private readonly served = new Set<string>();
@@ -58,14 +60,14 @@ export class ReadInterceptor {
   }
 
   /** The hook output to deny this read with, or null to let it through. */
-  decide(agentId: string, filePath: string, toolName: string | undefined): PreToolUseHookOutput | null {
-    if (!toolName || !READ_TOOLS.has(toolName)) return null;
+  decide(agentId: string, filePath: string, toolName: string | undefined, project: string | null = null): PreToolUseHookOutput | null {
+    if (!isReadTool(toolName)) return null;
     if (!this.deps.enabled() || !agentId || !filePath) return null;
     if (this.deps.isSecretPath(filePath)) return null;
 
     const now = (this.deps.now ?? Date.now)();
     const target = this.normalize(filePath);
-    const entry = this.deps.entries().find((e) =>
+    const entry = this.deps.entries(project).find((e) =>
       (e.validUntil === undefined || e.validUntil > now) && this.normalize(e.key) === target);
     if (!entry) return null;
 

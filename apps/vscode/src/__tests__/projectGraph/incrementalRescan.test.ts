@@ -2,8 +2,8 @@
  * Phase 13 — Incremental rescan: gap tests.
  *
  * Covers behaviors NOT in scannerRescan.test.ts:
- *  - concurrent MCP calls serialize via currentRescan
- *  - no-workspace returns informative error from the MCP tool
+ *  - concurrent MCP calls of a project run one after another
+ *  - a missing graph returns informative error from the MCP tool
  *  - resolution fires exactly once per rescanFiles call
  *  - idempotency: unchanged file leaves graph labels intact
  *
@@ -18,9 +18,9 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import * as vscode from 'vscode';
+import { ProjectGraphLifecycle } from '../../projectGraph/lifecycle.js';
 import { ProjectGraphDB } from '../../projectGraph/projectGraphDb.js';
-import { ProjectGraphScanner, type ScanSummary } from '../../projectGraph/scanner.js';
+import { ProjectGraphScanner, type ScanSummary, type ScanTarget } from '../../projectGraph/scanner.js';
 import { TreeSitterExtractor } from '../../projectGraph/treeSitterExtractor.js';
 import { McpServer, FileActivityTracker, type McpServerDeps } from '../../mcpServer.js';
 import { LockManager } from '../../lockManager.js';
@@ -44,20 +44,18 @@ describe('ProjectGraphScanner.rescanFiles — incremental behavior', () => {
   let workspaceDir: string;
   let db: ProjectGraphDB;
   let scanner: ProjectGraphScanner;
+  let target: ScanTarget;
 
   beforeEach(async () => {
     vi.clearAllMocks();
     workspaceDir = fs.mkdtempSync(path.join(os.tmpdir(), 'eh-incremental-'));
-    (vscode.workspace as unknown as { workspaceFolders: { uri: { fsPath: string } }[] }).workspaceFolders = [
-      { uri: { fsPath: workspaceDir } },
-    ];
     db = await ProjectGraphDB.create();
     const ts = new TreeSitterExtractor();
     scanner = new ProjectGraphScanner(
-      db.getStore(),
       { treeSitter: ts },
-      { workspaceFolder: workspaceDir, maxFiles: 1000, includeMarkdown: false },
+      { maxFiles: 1000, includeMarkdown: false },
     );
+    target = { root: workspaceDir, folders: [workspaceDir], store: db.getStore() };
   });
 
   afterEach(async () => {
@@ -71,13 +69,13 @@ describe('ProjectGraphScanner.rescanFiles — incremental behavior', () => {
     fs.writeFileSync(fileA, 'export function alpha() {}\n');
     fs.writeFileSync(fileB, 'export function beta() {}\n');
 
-    await scanner.scanWorkspace();
+    await scanner.scanWorkspace(target);
     const store = db.getStore();
     const countB = store.getNodesByFile(fileB).length;
     expect(countB).toBeGreaterThan(0);
 
     fs.writeFileSync(fileA, 'export function alphaV2() {}\n');
-    const summary = await scanner.rescanFiles([fileA]);
+    const summary = await scanner.rescanFiles(target, [fileA]);
 
     expect(summary.filesProcessed).toBe(1);
     expect(summary.filesMatched).toBe(1);
@@ -93,13 +91,13 @@ describe('ProjectGraphScanner.rescanFiles — incremental behavior', () => {
     const fileC = path.join(workspaceDir, 'c.ts');
     fs.writeFileSync(fileC, 'export function gamma() {}\n');
 
-    await scanner.scanWorkspace();
+    await scanner.scanWorkspace(target);
     const store = db.getStore();
     expect(store.getNodesByFile(fileC).length).toBeGreaterThan(0);
     expect(store.getFileState(fileC)).not.toBeNull();
 
     fs.unlinkSync(fileC);
-    const summary = await scanner.rescanFiles([fileC]);
+    const summary = await scanner.rescanFiles(target, [fileC]);
 
     expect(summary.filesProcessed).toBe(1);
     expect(store.getNodesByFile(fileC)).toHaveLength(0);
@@ -112,7 +110,7 @@ describe('ProjectGraphScanner.rescanFiles — incremental behavior', () => {
     fs.writeFileSync(fileD, 'export function delta() {}\n');
     fs.writeFileSync(fileE, 'export function epsilon() {}\n');
 
-    await scanner.scanWorkspace();
+    await scanner.scanWorkspace(target);
     const since = Date.now();
 
     fs.writeFileSync(fileD, 'export function deltaV2() {}\n');
@@ -120,7 +118,7 @@ describe('ProjectGraphScanner.rescanFiles — incremental behavior', () => {
     fs.utimesSync(fileD, future, future);
 
     // Empty explicit list — only sinceMs should drive which files are rescanned.
-    const summary = await scanner.rescanFiles([], { sinceMs: since });
+    const summary = await scanner.rescanFiles(target, [], { sinceMs: since });
 
     expect(summary.filesProcessed).toBeGreaterThanOrEqual(1);
     const store = db.getStore();
@@ -130,7 +128,7 @@ describe('ProjectGraphScanner.rescanFiles — incremental behavior', () => {
   });
 
   it('empty path list: no-op — filesProcessed=0 and resolution not triggered', async () => {
-    const summary = await scanner.rescanFiles([]);
+    const summary = await scanner.rescanFiles(target, []);
 
     expect(summary.filesProcessed).toBe(0);
     expect(summary.filesMatched).toBe(0);
@@ -143,11 +141,11 @@ describe('ProjectGraphScanner.rescanFiles — incremental behavior', () => {
     const files = ['p.ts', 'q.ts', 'r.ts'].map((f) => path.join(workspaceDir, f));
     files.forEach((f) => fs.writeFileSync(f, `export function fn_${path.basename(f, '.ts')}() {}\n`));
 
-    await scanner.scanWorkspace();
+    await scanner.scanWorkspace(target);
     // Reset after scanWorkspace's own resolution call.
     vi.mocked(runResolution).mockClear();
 
-    const summary = await scanner.rescanFiles(files);
+    const summary = await scanner.rescanFiles(target, files);
 
     expect(summary.filesProcessed).toBe(3);
     // One resolution pass per rescanFiles call, not one per file.
@@ -158,7 +156,7 @@ describe('ProjectGraphScanner.rescanFiles — incremental behavior', () => {
     const fileF = path.join(workspaceDir, 'f.ts');
     fs.writeFileSync(fileF, 'export function stable() {}\n');
 
-    await scanner.scanWorkspace();
+    await scanner.scanWorkspace(target);
     const store = db.getStore();
 
     const labelsBefore = store.getNodesByFile(fileF).map((n) => n.label).sort();
@@ -166,7 +164,7 @@ describe('ProjectGraphScanner.rescanFiles — incremental behavior', () => {
     expect(labelsBefore.length).toBeGreaterThan(0);
 
     // Rescan same file with no disk change.
-    await scanner.rescanFiles([fileF]);
+    await scanner.rescanFiles(target, [fileF]);
 
     const labelsAfter = store.getNodesByFile(fileF).map((n) => n.label).sort();
     const hashAfter = store.getFileState(fileF)?.contentHash;
@@ -193,7 +191,19 @@ function makeMcp(extra: Partial<McpServerDeps> = {}): McpServer {
 }
 
 describe('eh_rescan_files MCP tool', () => {
-  beforeEach(() => vi.clearAllMocks());
+  let project: string;
+  let lifecycle: ProjectGraphLifecycle;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    project = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'eh-rescan-tool-')));
+    lifecycle = new ProjectGraphLifecycle();
+  });
+
+  afterEach(() => {
+    lifecycle.closeAll();
+    fs.rmSync(project, { recursive: true, force: true });
+  });
 
   it('concurrent calls serialize — second call waits for first', async () => {
     let concurrent = 0;
@@ -210,8 +220,11 @@ describe('eh_rescan_files MCP tool', () => {
       } as ScanSummary;
     });
 
+    await lifecycle.openForBuild(project);
     const mcp = makeMcp({
       projectGraphScanner: { rescanFiles: mockRescanFiles } as unknown as ProjectGraphScanner,
+      projectGraphLifecycle: lifecycle,
+      folders: () => [project],
     });
 
     const callRescan = (paths: string[]) =>
@@ -227,16 +240,9 @@ describe('eh_rescan_files MCP tool', () => {
     expect(mockRescanFiles).toHaveBeenCalledTimes(2);
   });
 
-  it('no-workspace: returns informative error without calling the scanner', async () => {
+  it('without a graph: returns informative error without calling the scanner', async () => {
     const mockScanner = { rescanFiles: vi.fn() } as unknown as ProjectGraphScanner;
-    const mockLifecycle = {
-      getActiveStore: () => null,
-    } as unknown as McpServerDeps['projectGraphLifecycle'];
-
-    const mcp = makeMcp({
-      projectGraphScanner: mockScanner,
-      projectGraphLifecycle: mockLifecycle,
-    });
+    const mcp = makeMcp({ projectGraphScanner: mockScanner, projectGraphLifecycle: lifecycle, folders: () => [project] });
 
     const res = await mcp.handleRequest({
       jsonrpc: '2.0', method: 'tools/call',
@@ -247,7 +253,7 @@ describe('eh_rescan_files MCP tool', () => {
     const parsed = JSON.parse(content.text);
 
     expect(parsed.ok).toBe(false);
-    expect(parsed.error).toMatch(/workspace/i);
+    expect(parsed.error).toContain('No project graph yet');
     expect(mockScanner.rescanFiles).not.toHaveBeenCalled();
   });
 });

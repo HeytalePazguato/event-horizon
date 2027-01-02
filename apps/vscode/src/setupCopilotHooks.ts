@@ -7,17 +7,19 @@
  *
  * Does NOT touch ~/.claude/settings.json — that is exclusively for Claude Code.
  *
- * On Windows, VS Code runs hook commands through PowerShell. We use `curl.exe`
- * (bypasses PS alias) and quote `"@-"` (prevents splatting interpretation).
+ * The hooks run a script of ~/.event-horizon (see hookScripts.ts).
  */
 
 import * as vscode from 'vscode';
 import * as fsp from 'fs/promises';
 import * as path from 'path';
 import * as os from 'os';
+import { accessHeaders, endAccess, writeMcpEntry, type AccessReason } from './agentAccess.js';
+import { canProvideMcpServer, copilotMcpChanged } from './copilotMcp.js';
 import { getAuthToken } from './eventServer.js';
+import { EH_PORT, assertPortNotBusy, pointsAtEh } from './port.js';
+import { hookScriptsCurrent, reportCommand, runsHookScript, writeHookScripts } from './hookScripts.js';
 
-const PORT = 28765;
 const HOOKS_DIR = path.join(os.homedir(), '.event-horizon');
 const HOOKS_FILE = path.join(HOOKS_DIR, 'copilot-hooks.json');
 /** Path as it appears in the VS Code setting (tilde-based for portability). */
@@ -40,25 +42,13 @@ const EH_HOOK_EVENTS = [
   'Notification',
 ] as const;
 
-/**
- * Build a curl command that works in both bash and PowerShell.
- * - `curl.exe` bypasses the PowerShell `curl` → `Invoke-WebRequest` alias
- * - `"@-"` prevents PowerShell from interpreting `@-` as a splatting operator
- */
-function buildCurlCommand(): string {
-  const token = getAuthToken();
-  const authHeader = token ? `-H "Authorization: Bearer ${token}"` : '';
-  return `curl.exe -s -X POST http://127.0.0.1:${PORT}/copilot -H "Content-Type: application/json" ${authHeader} --data-binary "@-"`;
+/** See buildEhCommand in setupHooks.ts for PermissionRequest. */
+function expectedCommandFor(event: string): string {
+  return reportCommand(HOOKS_DIR, 'copilot', event !== 'PermissionRequest');
 }
 
 function isEhCommand(cmd: string): boolean {
-  return cmd.includes(`127.0.0.1:${PORT}/copilot`);
-}
-
-function isCurrentEhCommand(cmd: string): boolean {
-  // Legacy commands with ?token= are not current (v2.0.0 breaking change).
-  if (cmd.includes('?token=')) return false;
-  return cmd === buildCurlCommand();
+  return runsHookScript(cmd) || pointsAtEh(cmd, 'copilot');
 }
 
 /** Register our hooks file in VS Code's chat.hookFilesLocations user setting. */
@@ -107,17 +97,16 @@ export async function hasStaleCopilotHooks(): Promise<boolean> {
     const config = JSON.parse(raw) as Record<string, unknown>;
     const hooks = (config.hooks ?? {}) as Record<string, unknown[]>;
     let hasAny = false;
-    let hasCurrent = false;
     for (const event of EH_HOOK_EVENTS) {
       const entries = (hooks[event] ?? []) as Array<Record<string, unknown>>;
       for (const h of entries) {
         if (typeof h.command === 'string' && isEhCommand(h.command)) {
           hasAny = true;
-          if (isCurrentEhCommand(h.command)) hasCurrent = true;
+          if (h.command !== expectedCommandFor(event)) return true;
         }
       }
     }
-    return hasAny && !hasCurrent;
+    return hasAny && !(await hookScriptsCurrent(HOOKS_DIR, EH_PORT, getAuthToken()));
   } catch {
     return false;
   }
@@ -138,57 +127,46 @@ export async function removeCopilotHooks(): Promise<void> {
 }
 
 export async function setupCopilotHooks(): Promise<void> {
-  const currentCmd = buildCurlCommand();
+  assertPortNotBusy();
   const hooks: Record<string, Array<Record<string, unknown>>> = {};
   for (const event of EH_HOOK_EVENTS) {
-    hooks[event] = [{ type: 'command', command: currentCmd }];
+    hooks[event] = [{ type: 'command', command: expectedCommandFor(event) }];
   }
 
-  await fsp.mkdir(HOOKS_DIR, { recursive: true });
+  await writeHookScripts(HOOKS_DIR, EH_PORT, getAuthToken());
   await fsp.writeFile(HOOKS_FILE, JSON.stringify({ hooks }, null, 2), 'utf8');
   await ensureHooksLocationRegistered();
 }
 
 /**
- * Register Event Horizon as an MCP server in VS Code's MCP config.
- * Copilot agent mode reads MCP servers from .vscode/mcp.json (workspace) or
- * the user-level setting via "MCP: Open User Configuration".
- * We write to the workspace .vscode/mcp.json so it's project-scoped.
+ * Gives Copilot the MCP tools. The editor asks this extension for the server and
+ * its key (see copilotMcp.ts), so `.vscode/mcp.json` needs no entry. Editors
+ * without that function get one, without a key because projects share that file, and sign in.
  */
-export async function registerCopilotMcpServer(): Promise<void> {
-  const folders = vscode.workspace.workspaceFolders;
-  if (!folders || folders.length === 0) return;
+export async function registerCopilotMcpServer(reason: AccessReason = 'refresh'): Promise<void> {
+  const provided = canProvideMcpServer();
+  if (provided) await accessHeaders('copilot', reason);
+  const entry = provided ? null : { type: 'http', url: `http://127.0.0.1:${EH_PORT}/mcp` };
+  await writeProjectEntries(entry);
+  copilotMcpChanged();
+}
 
-  // v2.0.0: MCP URL no longer carries ?token=. Clients discover auth via
-  // RFC 9728 .well-known/oauth-protected-resource and obtain JWT access
-  // tokens through OAuth 2.1 client_credentials flow.
-  const mcpUrl = `http://127.0.0.1:${PORT}/mcp`;
+export async function unregisterCopilotMcpServer(): Promise<void> {
+  await endAccess('copilot');
+  await writeProjectEntries(null);
+  copilotMcpChanged();
+}
 
-  for (const folder of folders) {
-    const vscodePath = path.join(folder.uri.fsPath, '.vscode');
-    const mcpJsonPath = path.join(vscodePath, 'mcp.json');
-
-    let config: Record<string, unknown> = {};
-    try {
-      const raw = await fsp.readFile(mcpJsonPath, 'utf8');
-      config = JSON.parse(raw);
-    } catch {
-      // File doesn't exist — start fresh
-    }
-
-    const servers = (config.servers ?? {}) as Record<string, unknown>;
-    servers['event-horizon'] = { type: 'http', url: mcpUrl };
-    config.servers = servers;
-
-    await fsp.mkdir(vscodePath, { recursive: true });
-    await fsp.writeFile(mcpJsonPath, JSON.stringify(config, null, 2), 'utf8');
+async function writeProjectEntries(entry: object | null): Promise<void> {
+  for (const folder of vscode.workspace.workspaceFolders ?? []) {
+    await writeMcpEntry(path.join(folder.uri.fsPath, '.vscode', 'mcp.json'), 'servers', entry, true);
   }
 }
 
 export async function runSetupCopilotHooks(): Promise<void> {
   try {
     await setupCopilotHooks();
-    await registerCopilotMcpServer();
+    await registerCopilotMcpServer('connect');
     void vscode.window.showInformationMessage(
       'Event Horizon: Copilot hooks + MCP tools installed. Copilot agent sessions will now send events and can use coordination tools.',
     );

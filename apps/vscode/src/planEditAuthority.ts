@@ -3,6 +3,9 @@
  * ownership rule that restricts plan-file edits to the plan's orchestrator.
  */
 
+import * as path from 'path';
+import { realPath } from './projectRoot.js';
+
 /** Copy of LockManager's normalization — keep in sync so the two always agree. */
 export function defaultNormalizePath(p: string): string {
   return p.split('\\').join('/').toLowerCase();
@@ -13,8 +16,13 @@ export class PlanEditAuthority {
 
   constructor(private readonly normalize: (p: string) => string = defaultNormalizePath) {}
 
+  /** One key per file: agents may report it through a symlink or a short Windows name. */
+  private keyOf(filePath: string): string {
+    return this.normalize(path.isAbsolute(filePath) ? realPath(filePath) : filePath);
+  }
+
   recordWrite(agentId: string, filePath: string, ts: number = Date.now()): void {
-    const key = this.normalize(filePath);
+    const key = this.keyOf(filePath);
     let list = this.writes.get(key);
     if (!list) {
       list = [];
@@ -27,7 +35,7 @@ export class PlanEditAuthority {
 
   /** Most recent writer of the file within the window, or null. */
   lastWriter(filePath: string, withinMs = 3000): string | null {
-    const list = this.writes.get(this.normalize(filePath));
+    const list = this.writes.get(this.keyOf(filePath));
     if (!list || list.length === 0) return null;
     const now = Date.now();
     let best: { agentId: string; ts: number } | null = null;
@@ -39,11 +47,12 @@ export class PlanEditAuthority {
 
   ownershipRuleFor(
     getPlans: () => Array<{ sourceFile: string; orchestratorAgentId: string | null }>,
-  ): (normPath: string) => string | null {
-    return (normPath) => {
+  ): (normPath: string, filePath?: string) => string | null {
+    return (normPath, filePath = normPath) => {
+      const key = this.keyOf(filePath);
       for (const plan of getPlans()) {
         if (!plan.sourceFile || plan.sourceFile === 'inline' || !plan.orchestratorAgentId) continue;
-        if (this.normalize(plan.sourceFile) === normPath) return plan.orchestratorAgentId;
+        if (this.keyOf(plan.sourceFile) === key) return plan.orchestratorAgentId;
       }
       return null;
     };

@@ -7,13 +7,17 @@
 
 export class SessionStore {
   private sessions = new Map<string, string>();
+  private listeners: Array<() => void> = [];
 
   private key(agentId: string, taskId: string): string {
     return `${agentId}:${taskId}`;
   }
 
   save(agentId: string, taskId: string, sessionId: string): void {
-    this.sessions.set(this.key(agentId, taskId), sessionId);
+    const key = this.key(agentId, taskId);
+    if (this.sessions.get(key) === sessionId) return;
+    this.sessions.set(key, sessionId);
+    this.emitChange();
   }
 
   get(agentId: string, taskId: string): string | null {
@@ -21,15 +25,17 @@ export class SessionStore {
   }
 
   clear(agentId: string, taskId: string): void {
-    this.sessions.delete(this.key(agentId, taskId));
+    if (this.sessions.delete(this.key(agentId, taskId))) this.emitChange();
   }
 
   clearAgent(agentId: string): void {
+    const count = this.sessions.size;
     for (const k of [...this.sessions.keys()]) {
       if (k.startsWith(agentId + ':')) {
         this.sessions.delete(k);
       }
     }
+    if (this.sessions.size !== count) this.emitChange();
   }
 
   serialize(): Record<string, string> {
@@ -40,10 +46,19 @@ export class SessionStore {
     return result;
   }
 
-  restore(data: Record<string, string>): void {
+  /** Replace all state. Does not fire onChange. */
+  restore(data: Record<string, string> | null | undefined): void {
     this.sessions.clear();
-    for (const [k, v] of Object.entries(data)) {
+    for (const [k, v] of Object.entries(data ?? {})) {
       this.sessions.set(k, v);
     }
+  }
+
+  onChange(listener: () => void): void {
+    this.listeners.push(listener);
+  }
+
+  private emitChange(): void {
+    for (const fn of this.listeners) fn();
   }
 }

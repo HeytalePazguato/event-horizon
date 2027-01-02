@@ -33,6 +33,8 @@
  *     a new session with a new ID, so it gets a new alias.
  */
 
+import { copyJson, FifoLog, TrackedMap, type LogPatch, type MapPatch } from './changeLog.js';
+
 export type MessageKind = 'peer' | 'system';
 
 export interface AgentMessage {
@@ -152,28 +154,169 @@ function normalizeWorkspace(cwd: string | null | undefined): string {
     .toLowerCase();
 }
 
+/** Broadcast message ID → the agents that have read it. */
+type BroadcastReads = Array<[string, string[]]>;
+
+export interface MessageQueueState {
+  messages: AgentMessage[];
+  nextId: number;
+  broadcastReads: BroadcastReads;
+  aliasByAgent: Array<[string, string]>;
+  aliasOwner: Array<[string, string]>;
+  handleOwner: Array<[string, string]>;
+  /** Not the inverse of handleOwner: a previous holder keeps its entry after a takeover. */
+  handleByAgent: Array<[string, string]>;
+}
+
+export interface MessageQueuePatch {
+  messages: LogPatch<AgentMessage>;
+  nextId: number;
+  /** IDs of messages that an earlier patch carried and that were read since. */
+  read: string[];
+  broadcastReads: BroadcastReads;
+  aliasByAgent: MapPatch<string>;
+  aliasOwner: MapPatch<string>;
+  handleOwner: MapPatch<string>;
+  handleByAgent: MapPatch<string>;
+}
+
+function addBroadcastRead(reads: Map<string, Set<string>>, messageId: string, agentId: string): void {
+  const readers = reads.get(messageId);
+  if (readers) readers.add(agentId);
+  else reads.set(messageId, new Set([agentId]));
+}
+
+function listBroadcastReads(reads: Map<string, Set<string>>): BroadcastReads {
+  return [...reads].map(([id, agents]) => [id, [...agents]]);
+}
+
 export class MessageQueue {
-  private messages: AgentMessage[] = [];
-  private readonly maxMessages: number;
+  private readonly log: FifoLog<AgentMessage>;
   private nextId = 1;
 
-  /** Track which broadcast messages each agent has read ("agentId:msgId"). */
-  private broadcastReads = new Set<string>();
+  /** Which agents have read each broadcast, by message ID. */
+  private broadcastReads = new Map<string, Set<string>>();
 
   /** agentId → its assigned alias. Written once, never changed or removed. */
-  private aliasByAgent = new Map<string, string>();
+  private aliasByAgent = new TrackedMap<string>();
   /** alias → agentId. Unique by construction, so no ambiguity is possible. */
-  private aliasOwner = new Map<string, string>();
+  private aliasOwner = new TrackedMap<string>();
   /** handle route → the agent holding it. */
-  private handleOwner = new Map<string, string>();
+  private handleOwner = new TrackedMap<string>();
   /** agentId → the handle route it holds. */
-  private handleByAgent = new Map<string, string>();
+  private handleByAgent = new TrackedMap<string>();
+
+  /** Read marks that no patch has carried yet. */
+  private undrainedReads = new Set<string>();
+  private undrainedBroadcastReads = new Map<string, Set<string>>();
+  private drainedNextId = 1;
+
+  private changeListeners: Array<() => void> = [];
 
   /** Notified whenever an address is assigned or claimed, so the host can persist it. */
   private onIdentityChanged: (() => void) | null = null;
 
   constructor(maxMessages = 1000) {
-    this.maxMessages = maxMessages;
+    this.log = new FifoLog(maxMessages);
+  }
+
+  /** Register a callback fired after every change to the messages, read marks or addresses. */
+  onChange(listener: () => void): void {
+    this.changeListeners.push(listener);
+  }
+
+  private notifyChange(): void {
+    for (const fn of this.changeListeners) {
+      try { fn(); } catch { /* ignore listener errors */ }
+    }
+  }
+
+  /** The whole queue as JSON-safe data. */
+  serialize(): MessageQueueState {
+    return copyJson({
+      messages: [...this.log.items],
+      nextId: this.nextId,
+      broadcastReads: listBroadcastReads(this.broadcastReads),
+      aliasByAgent: [...this.aliasByAgent],
+      aliasOwner: [...this.aliasOwner],
+      handleOwner: [...this.handleOwner],
+      handleByAgent: [...this.handleByAgent],
+    });
+  }
+
+  /** Replace the whole queue. Fires no callback and leaves nothing for drainPatch. */
+  restore(data: Partial<MessageQueueState> | null | undefined): void {
+    const state = copyJson(data ?? {});
+    const messages = state.messages ?? [];
+    this.log.load(messages);
+    // Without a counter, continue after the last message so no ID is used twice.
+    this.nextId = state.nextId
+      ?? messages.reduce((max, m) => Math.max(max, Number(m.id.replace('msg-', '')) || 0), 0) + 1;
+    this.broadcastReads = new Map((state.broadcastReads ?? []).map(([id, agents]) => [id, new Set(agents)]));
+    this.aliasByAgent.load(state.aliasByAgent ?? []);
+    this.aliasOwner.load(state.aliasOwner ?? []);
+    this.handleOwner.load(state.handleOwner ?? []);
+    this.handleByAgent.load(state.handleByAgent ?? []);
+    this.undrainedReads.clear();
+    this.undrainedBroadcastReads.clear();
+    this.drainedNextId = this.nextId;
+  }
+
+  /** What changed since the last call or restore, or null. */
+  drainPatch(): MessageQueuePatch | null {
+    const tracked = [this.log, this.aliasByAgent, this.aliasOwner, this.handleOwner, this.handleByAgent];
+    if (!tracked.some((t) => t.hasChanges())
+      && this.undrainedReads.size === 0
+      && this.undrainedBroadcastReads.size === 0
+      && this.nextId === this.drainedNextId) return null;
+
+    const messages = this.log.drain();
+    for (const m of messages.added) this.undrainedReads.delete(m.id); // carries its mark itself
+    const patch = copyJson({
+      messages,
+      nextId: this.nextId,
+      read: [...this.undrainedReads],
+      broadcastReads: listBroadcastReads(this.undrainedBroadcastReads),
+      aliasByAgent: this.aliasByAgent.drain(),
+      aliasOwner: this.aliasOwner.drain(),
+      handleOwner: this.handleOwner.drain(),
+      handleByAgent: this.handleByAgent.drain(),
+    });
+    this.undrainedReads.clear();
+    this.undrainedBroadcastReads.clear();
+    this.drainedNextId = this.nextId;
+    return patch;
+  }
+
+  /** Apply a patch from another window. Fires no callback and is not drained again. */
+  applyPatch(data: MessageQueuePatch): void {
+    const patch = copyJson(data);
+    // Evict first: after clear() a new message can have the ID of an old one.
+    this.forgetReads(this.log.applyPatch(patch.messages));
+    if (this.nextId === this.drainedNextId) this.drainedNextId = patch.nextId;
+    this.nextId = patch.nextId;
+    if (patch.read.length > 0) {
+      const read = new Set(patch.read);
+      for (const m of this.log.items) {
+        if (read.has(m.id)) m.read = true;
+      }
+    }
+    for (const [id, agents] of patch.broadcastReads) {
+      for (const agentId of agents) addBroadcastRead(this.broadcastReads, id, agentId);
+    }
+    this.aliasByAgent.applyPatch(patch.aliasByAgent);
+    this.aliasOwner.applyPatch(patch.aliasOwner);
+    this.handleOwner.applyPatch(patch.handleOwner);
+    this.handleByAgent.applyPatch(patch.handleByAgent);
+  }
+
+  /** An evicted message can never be read again, so its marks go with it. */
+  private forgetReads(evicted: AgentMessage[]): void {
+    for (const { id } of evicted) {
+      this.broadcastReads.delete(id);
+      this.undrainedReads.delete(id);
+      this.undrainedBroadcastReads.delete(id);
+    }
   }
 
   /**
@@ -205,6 +348,7 @@ export class MessageQueue {
     this.aliasByAgent.set(agentId, alias);
     this.aliasOwner.set(alias, agentId);
     this.onIdentityChanged?.();
+    this.notifyChange();
     return alias;
   }
 
@@ -224,11 +368,15 @@ export class MessageQueue {
    */
   restoreAliases(entries: ReadonlyArray<{ agentId: string; alias: string }> | undefined): void {
     if (!entries) return;
+    let changed = false;
     for (const entry of entries) {
       if (!entry?.agentId || !entry?.alias) continue;
+      changed ||= this.aliasByAgent.get(entry.agentId) !== entry.alias
+        || this.aliasOwner.get(entry.alias) !== entry.agentId;
       this.aliasByAgent.set(entry.agentId, entry.alias);
       this.aliasOwner.set(entry.alias, entry.agentId);
     }
+    if (changed) this.notifyChange();
   }
 
   /**
@@ -264,10 +412,12 @@ export class MessageQueue {
     }
 
     const previous = this.handleByAgent.get(agentId);
+    const changed = previous !== route || currentOwner !== agentId;
     if (previous && previous !== route) this.handleOwner.delete(previous);
     this.handleOwner.set(route, agentId);
     this.handleByAgent.set(agentId, route);
     this.onIdentityChanged?.();
+    if (changed) this.notifyChange();
     return { ok: true, route, handle };
   }
 
@@ -289,17 +439,22 @@ export class MessageQueue {
   }
 
   /**
-   * Restore persisted handle ownership. Does not fire the change callback —
-   * this is loading what was already saved, not a new claim.
+   * Restore persisted handle ownership. Does not fire the identity callback —
+   * this is loading what was already saved, not a new claim. onChange does
+   * fire, because other windows do not have these handles yet.
    */
   restoreHandles(entries: ReadonlyArray<{ route: string; agentId: string }> | undefined): void {
     if (!entries) return;
+    let changed = false;
     for (const entry of entries) {
       if (!entry?.route || !entry?.agentId) continue;
+      changed ||= this.handleOwner.get(entry.route) !== entry.agentId
+        || this.handleByAgent.get(entry.agentId) !== entry.route;
       // A route names exactly one holder; last write wins, as when claiming.
       this.handleOwner.set(entry.route, entry.agentId);
       this.handleByAgent.set(entry.agentId, entry.route);
     }
+    if (changed) this.notifyChange();
   }
 
   /** The alias assigned to an agent, if it has been seen. */
@@ -373,13 +528,8 @@ export class MessageQueue {
       read: false,
     };
 
-    this.messages.push(msg);
-
-    // Evict oldest messages if over limit
-    if (this.messages.length > this.maxMessages) {
-      this.messages = this.messages.slice(-this.maxMessages);
-    }
-
+    this.forgetReads(this.log.push(msg));
+    this.notifyChange();
     return msg;
   }
 
@@ -391,7 +541,7 @@ export class MessageQueue {
   private isAddressedTo(msg: AgentMessage, agentId: string): boolean {
     if (msg.fromAgentId === agentId) return false;
     if (msg.toAgentId === agentId) return true;
-    if (msg.toAgentId === '*') return !this.broadcastReads.has(`${agentId}:${msg.id}`);
+    if (msg.toAgentId === '*') return !this.broadcastReads.get(msg.id)?.has(agentId);
     // Route delivery. Aliases map to one session for life; a handle goes to
     // whoever holds it now, which is how mail reaches a restarted agent.
     if (msg.toAlias && this.getRouteOwner(msg.toAlias) === agentId) return true;
@@ -424,7 +574,7 @@ export class MessageQueue {
     // Order by position in the queue, not by timestamp: several messages can
     // land in the same millisecond, which would make the sort arbitrary.
     const addressed: Array<{ msg: AgentMessage; seq: number }> = [];
-    this.messages.forEach((msg, seq) => {
+    this.log.items.forEach((msg, seq) => {
       if (!msg.read && this.isAddressedTo(msg, agentId)) addressed.push({ msg, seq });
     });
 
@@ -447,11 +597,14 @@ export class MessageQueue {
 
     for (const m of selected) {
       if (m.toAgentId === '*') {
-        this.broadcastReads.add(`${agentId}:${m.id}`);
+        addBroadcastRead(this.broadcastReads, m.id, agentId);
+        addBroadcastRead(this.undrainedBroadcastReads, m.id, agentId);
       } else {
         m.read = true;
+        this.undrainedReads.add(m.id);
       }
     }
+    if (selected.length > 0) this.notifyChange();
 
     const pending = { peer: 0, system: 0 };
     for (const { msg } of addressed) {
@@ -468,7 +621,7 @@ export class MessageQueue {
   /** Get total unread count for an agent (for status indicators). */
   getUnreadCount(agentId: string): number {
     let count = 0;
-    for (const m of this.messages) {
+    for (const m of this.log.items) {
       if (m.read) continue;
       if (this.isAddressedTo(m, agentId)) count++;
     }
@@ -487,7 +640,7 @@ export class MessageQueue {
     let peer = 0;
     let system = 0;
     const senders = new Set<string>();
-    for (const m of this.messages) {
+    for (const m of this.log.items) {
       if (m.read || !this.isAddressedTo(m, agentId)) continue;
       if (m.kind === 'peer') {
         peer++;
@@ -504,19 +657,25 @@ export class MessageQueue {
    * Used to suppress repeat system notices that nobody has picked up yet.
    */
   hasUnreadFrom(toAgentId: string, fromAgentId: string): boolean {
-    return this.messages.some(
+    return this.log.items.some(
       (m) => !m.read && m.fromAgentId === fromAgentId && this.isAddressedTo(m, toAgentId),
     );
   }
 
   /** Clear all messages. */
   clear(): void {
-    this.messages = [];
+    const changed = this.nextId !== 1
+      || this.log.items.length > 0
+      || [this.aliasByAgent, this.aliasOwner, this.handleOwner, this.handleByAgent].some((m) => m.size > 0);
+    this.log.clear();
     this.broadcastReads.clear();
+    this.undrainedReads.clear();
+    this.undrainedBroadcastReads.clear();
     this.aliasByAgent.clear();
     this.aliasOwner.clear();
     this.handleOwner.clear();
     this.handleByAgent.clear();
     this.nextId = 1;
+    if (changed) this.notifyChange();
   }
 }

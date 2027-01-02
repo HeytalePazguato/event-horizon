@@ -44,11 +44,48 @@ const EVENT_LOAD_WEIGHT: Partial<Record<AgentEventType, number>> = {
 
 const LOAD_DECAY_PER_MS = 0.0002;
 
+export interface MetricsSnapshot {
+  metrics: AgentMetrics[];
+  /** Terminated agents keep their metrics but have no entry here. */
+  loadByAgent: Record<string, number>;
+}
+
+const NUMERIC_FIELDS = [
+  'load', 'toolCalls', 'toolFailures', 'promptsSubmitted', 'subagentSpawns', 'activeSubagents',
+  'activeTasks', 'errorCount', 'sessionStartedAt', 'inputTokens', 'outputTokens',
+  'estimatedCostUsd', 'lastUpdated',
+] as const;
+
+function copyMetrics(m: AgentMetrics): AgentMetrics {
+  return { ...m, toolBreakdown: { ...m.toolBreakdown } };
+}
+
+function sameMetrics(a: AgentMetrics, b: AgentMetrics): boolean {
+  if (a.estimated !== b.estimated || !NUMERIC_FIELDS.every((f) => Object.is(a[f], b[f]))) return false;
+  const tools = Object.keys({ ...a.toolBreakdown, ...b.toolBreakdown });
+  return tools.every((t) => Object.is(a.toolBreakdown[t], b.toolBreakdown[t]));
+}
+
 export class MetricsEngine {
   private metrics = new Map<string, AgentMetrics>();
   private loadByAgent = new Map<string, number>();
+  private listeners: Array<() => void> = [];
 
   process(event: AgentEvent): void {
+    const { agentId } = event;
+    const current = this.metrics.get(agentId);
+    const before = current && copyMetrics(current);
+    const loadBefore = this.loadByAgent.get(agentId);
+
+    this.update(event);
+
+    const after = this.metrics.get(agentId);
+    const changed =
+      !before || !after || !sameMetrics(before, after) || !Object.is(loadBefore, this.loadByAgent.get(agentId));
+    if (changed) this.emitChange();
+  }
+
+  private update(event: AgentEvent): void {
     const agentId = event.agentId;
     const now = event.timestamp;
 
@@ -137,8 +174,11 @@ export class MetricsEngine {
 
   /** The only way cost enters the engine. Creates the metrics entry if absent. */
   setResolvedCost(agentId: string, costUsd: number, estimated: boolean): void {
-    const m = this.metrics.get(agentId) ?? this.createMetrics(agentId, Date.now());
+    const current = this.metrics.get(agentId);
+    if (current && Object.is(current.estimatedCostUsd, costUsd) && current.estimated === estimated) return;
+    const m = current ?? this.createMetrics(agentId, Date.now());
     this.metrics.set(agentId, { ...m, estimatedCostUsd: costUsd, estimated });
+    this.emitChange();
   }
 
   private createMetrics(agentId: string, now: number): AgentMetrics {
@@ -164,8 +204,9 @@ export class MetricsEngine {
 
   /** Remove all metrics for a terminated agent. */
   remove(agentId: string): void {
-    this.metrics.delete(agentId);
-    this.loadByAgent.delete(agentId);
+    const hadMetrics = this.metrics.delete(agentId);
+    const hadLoad = this.loadByAgent.delete(agentId);
+    if (hadMetrics || hadLoad) this.emitChange();
   }
 
   getMetrics(agentId: string): AgentMetrics | null {
@@ -174,5 +215,39 @@ export class MetricsEngine {
 
   getAllMetrics(): AgentMetrics[] {
     return Array.from(this.metrics.values());
+  }
+
+  serialize(): MetricsSnapshot {
+    return {
+      metrics: Array.from(this.metrics.values(), copyMetrics),
+      loadByAgent: Object.fromEntries(this.loadByAgent),
+    };
+  }
+
+  /** Replace all state. Does not fire onChange. */
+  restore(data: Partial<MetricsSnapshot> | null | undefined): void {
+    this.metrics.clear();
+    this.loadByAgent.clear();
+    for (const saved of data?.metrics ?? []) {
+      const defaults = this.createMetrics(saved.agentId, 0);
+      const m: AgentMetrics = { ...defaults, ...saved, toolBreakdown: { ...saved.toolBreakdown } };
+      // JSON turns NaN and Infinity into null.
+      for (const f of NUMERIC_FIELDS) {
+        if (!Number.isFinite(m[f])) m[f] = defaults[f];
+      }
+      this.metrics.set(m.agentId, m);
+      if (!data?.loadByAgent) this.loadByAgent.set(m.agentId, m.load);
+    }
+    for (const [agentId, load] of Object.entries(data?.loadByAgent ?? {})) {
+      this.loadByAgent.set(agentId, Number.isFinite(load) ? load : 0);
+    }
+  }
+
+  onChange(listener: () => void): void {
+    this.listeners.push(listener);
+  }
+
+  private emitChange(): void {
+    for (const fn of this.listeners) fn();
   }
 }

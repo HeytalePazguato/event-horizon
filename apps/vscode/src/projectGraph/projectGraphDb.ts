@@ -1,8 +1,8 @@
 /**
  * Per-project graph database — a thin sql.js wrapper that holds ONLY the
- * project-graph tables (`graph_nodes`, `graph_edges`, `graph_file_state`,
- * `graph_nodes_fts`). One instance per workspace folder, persisted to
- * `<workspace>/.eh/graph.db` by `ProjectGraphLifecycle`.
+ * project-graph tables (`graph_nodes`, `graph_edges`, `graph_file_state`).
+ * One instance per workspace folder, persisted to `<workspace>/.eh/graph.db`
+ * by `ProjectGraphLifecycle`.
  *
  * Why a separate DB from `EventHorizonDB`:
  *   - Events / sessions / shared knowledge are intentionally cross-project
@@ -17,9 +17,10 @@
  */
 
 import initSqlJs, { type Database } from 'sql.js';
+import { databaseBytes } from '../persistence.js';
 import * as path from 'path';
 import * as fs from 'fs';
-import { GRAPH_SCHEMA_SQL } from './schema.js';
+import { GRAPH_SCHEMA_SQL, GRAPH_VERSION, isKnownDefinition } from './schema.js';
 import { ProjectGraphStore } from './store.js';
 
 /**
@@ -37,6 +38,27 @@ function locateSqlWasm(file: string): string {
   }
 }
 
+/**
+ * Refuses a file that Event Horizon has not written. The file comes with the
+ * project, and a prepared one could keep this thread busy without end: with a
+ * view in place of a table, or with pages that refer to each other many times.
+ */
+function requireOwnGraph(db: Database): void {
+  const rows = db.exec('SELECT type, name, tbl_name, sql FROM sqlite_master')[0]?.values ?? [];
+  const tables = new Set<unknown>();
+  for (const [type, name, table, sql] of rows) {
+    // SQLite's own indexes for primary keys have no definition. The type alone is not
+    // enough for anything else, because a table can have columns that take long to compute.
+    const isKnown = sql === null ? type === 'index' && name === `sqlite_autoindex_${table}_1` : isKnownDefinition(String(sql));
+    if (!isKnown) throw new Error(`Not a project graph: unexpected ${type} "${name}"`);
+    if (type === 'table') tables.add(name);
+  }
+  const missing = ['graph_nodes', 'graph_edges', 'graph_file_state'].find((name) => !tables.has(name));
+  if (missing) throw new Error(`Not a project graph: no table "${missing}"`);
+  const problem = db.exec('PRAGMA quick_check(1)')[0]?.values[0]?.[0];
+  if (problem !== 'ok') throw new Error(`The project graph is damaged: ${problem}`);
+}
+
 export class ProjectGraphDB {
   private db: Database;
   private store: ProjectGraphStore | null = null;
@@ -52,23 +74,28 @@ export class ProjectGraphDB {
    * Create a new graph DB or load one from a previously-saved buffer.
    * @param data Optional buffer from a prior `save()`. When omitted, a
    *   fresh in-memory database is created and marked dirty so the first
-   *   auto-save loop persists it to disk.
+   *   auto-save loop persists it to disk. Rejects if the buffer is not an
+   *   undamaged project graph.
    */
   static async create(data?: ArrayLike<number>): Promise<ProjectGraphDB> {
     const SQL = await initSqlJs({ locateFile: locateSqlWasm });
     const db = data ? new SQL.Database(new Uint8Array(data)) : new SQL.Database();
 
+    if (data) {
+      try {
+        requireOwnGraph(db);
+      } catch (err) {
+        db.close();
+        throw err;
+      }
+    }
+
     db.run('PRAGMA journal_mode = MEMORY');
     db.run('PRAGMA synchronous = OFF');
 
-    // FTS5 may fail on older sql.js builds — apply graph schema in two
-    // phases so the non-FTS tables still land. ProjectGraphStore detects
-    // FTS availability and falls back to LIKE search.
-    try {
-      db.run(GRAPH_SCHEMA_SQL);
-    } catch {
-      /* FTS unavailable — non-FTS tables already created up to that point */
-    }
+    db.run(GRAPH_SCHEMA_SQL);
+    // A graph from a file keeps its number until it is built again.
+    if (!data) db.run(`PRAGMA user_version = ${GRAPH_VERSION}`);
 
     // A fresh DB has nothing on disk yet — flag dirty so the first save
     // tick writes the empty schema. Loading from a buffer means the disk
@@ -100,6 +127,11 @@ export class ProjectGraphDB {
     const data = this.db.export();
     this._dirty = false;
     return data;
+  }
+
+  /** Size of the file that `save()` would write. */
+  sizeBytes(): number {
+    return databaseBytes(this.db);
   }
 
   /** Close the underlying sql.js handle. Idempotent. */

@@ -51,6 +51,23 @@ export interface AgentVisualConfig {
 }
 
 export type VisualAgentType = 'claude-code' | 'copilot' | 'opencode' | 'cursor' | 'unknown';
+/** A verify command of a plan that runs without a question. */
+export interface VerifyApproval {
+  project: string;
+  command: string;
+  /** The command with numbered lines and without misleading characters. */
+  shown: string;
+}
+
+/** A program that may use the MCP tools, or that the user has refused. */
+export interface McpClient {
+  id: string;
+  kind: 'agent' | 'login' | 'key' | 'refused';
+  name: string;
+  since: number;
+  lastUsed: number | null;
+}
+
 export type VisualSettings = Record<VisualAgentType, AgentVisualConfig>;
 
 export const DEFAULT_VISUAL_SETTINGS: VisualSettings = {

@@ -14,6 +14,7 @@
 import type { Node as TSNode } from 'web-tree-sitter';
 import type { GraphNode } from './index.js';
 import type { ExtractionContext } from './treeSitterExtractor.js';
+import { UNKNOWN, chainOfSource } from './typeChain.js';
 
 export function walkCsharp(root: TSNode, ctx: ExtractionContext): void {
   walkCsNode(root, ctx, ctx.moduleNode, null);
@@ -79,20 +80,16 @@ function walkCsNode(
       if (method) {
         ctx.pushNode(method);
         if (classScope) {
-          ctx.pushEdge({
-            id: `member_of:${method.id}:${classScope.id}`,
-            sourceId: method.id,
-            targetId: classScope.id,
-            relationType: 'member_of',
-            tag: 'EXTRACTED',
-            confidence: 1.0,
-            sourceFile: ctx.filePath,
-            sourceLocation: method.sourceLocation,
-            createdAt: ctx.now,
-          });
+          ctx.addMember(method, classScope);
         }
-        const body = node.childForFieldName('body');
-        if (body) walkCsNode(body, ctx, method, classScope);
+        const returns = csTypeName(node.childForFieldName('returns'));
+        if (returns && returns !== 'void') method.properties.returns = returns;
+        // The parameters and variables of a method are not known outside of it.
+        ctx.localTypes.inBlock(() => {
+          for (const part of [node.childForFieldName('parameters'), node.childForFieldName('body')]) {
+            if (part) walkCsNode(part, ctx, method, classScope);
+          }
+        });
       }
       return;
     }
@@ -106,30 +103,22 @@ function walkCsNode(
       return;
     }
     case 'variable_declaration': {
-      // Phase 12 Tier 2: `Foo x = ...` and `var x = new Foo();` both
-      // tell us `x` has type `Foo` without flow-sensitive inference.
-      // The `var x = SomeMethod()` case (return-type inference) is
-      // Tier 3 — out of scope; falls through.
+      // `Foo x = ...` and `var x = new Foo()`, both as a variable and as a field.
       const typeField = node.childForFieldName('type');
-      const declaredType = typeField ? csTypeName(typeField) : null;
+      const written = typeField && typeField.text !== 'var' ? csTypeName(typeField) : null;
       for (const c of node.namedChildren) {
-        if (!c || c.type !== 'variable_declarator') continue;
-        const nameNode = c.childForFieldName('name')
-          ?? findFirstChildOfType(c, 'identifier');
-        if (!nameNode) continue;
-        if (declaredType && declaredType !== 'var') {
-          ctx.localTypes.set(nameNode.text, declaredType);
-        } else {
-          // `var x = new Foo();` — pick up the constructor name as the
-          // declared type.
-          const initializer = c.childForFieldName('initializer') ?? c.lastNamedChild;
-          if (initializer && initializer.type === 'object_creation_expression') {
-            const ctor = initializer.childForFieldName('type');
-            const ctorName = csTypeName(ctor);
-            if (ctorName) ctx.localTypes.set(nameNode.text, ctorName);
-          }
-        }
+        if (c?.type !== 'variable_declarator') continue;
+        const name = (c.childForFieldName('name') ?? findFirstChildOfType(c, 'identifier'))?.text;
+        if (!name) continue;
+        const type = written ?? csChain(c.lastNamedChild, ctx);
+        if (node.parent?.type === 'field_declaration' && classScope) ctx.setField(classScope, name, type);
+        else ctx.localTypes.set(name, type);
       }
+      break;
+    }
+    case 'property_declaration': {
+      const type = csTypeName(node.childForFieldName('type'));
+      if (classScope && type) ctx.setField(classScope, node.childForFieldName('name')?.text ?? '', type);
       break;
     }
     case 'parameter': {
@@ -145,6 +134,13 @@ function walkCsNode(
   }
 
   for (const c of node.namedChildren) if (c) walkCsNode(c, ctx, scope, classScope);
+}
+
+/** What a value is, as a text of `typeChain`. */
+function csChain(value: TSNode | null, ctx: ExtractionContext): string {
+  if (value?.type === 'object_creation_expression') return csTypeName(value.childForFieldName('type')) ?? UNKNOWN;
+  if (value?.type !== 'invocation_expression' && value?.type !== 'identifier' && value?.type !== 'member_access_expression') return UNKNOWN;
+  return chainOfSource(value.text, (name) => ctx.localTypes.get(name));
 }
 
 function makeCsClassishNode(
@@ -235,131 +231,36 @@ function processCsBaseList(decl: TSNode, ctx: ExtractionContext, owner: GraphNod
       relation = 'implements';
     }
     const refPrefix = relation === 'extends' && isClass ? 'class_ref' : 'iface_ref';
-    const refId = `cs:${refPrefix}:${name}`;
-    ctx.ensureRef(refId, name, relation === 'implements' || !isClass ? 'interface' : 'class');
-    ctx.pushEdge({
-      id: `${relation}:${owner.id}:${name}`,
-      sourceId: owner.id,
-      targetId: refId,
-      relationType: relation,
-      tag: 'EXTRACTED',
-      confidence: 1.0,
-      sourceFile: ctx.filePath,
-      sourceLocation: owner.sourceLocation,
-      createdAt: ctx.now,
-    });
+    ctx.addHeritage(owner, name, relation, refPrefix);
   }
 }
 
 function processCsUsing(node: TSNode, ctx: ExtractionContext): void {
-  const startLine = node.startPosition.row + 1;
-  // `using X.Y.Z;` — the namespace path is an identifier-or-qualified-name
-  // child of the directive.
+  // `using X.Y.Z;` names a namespace, which no single file stands for.
   const target = firstNamedChildOfTypes(node, ['qualified_name', 'identifier', 'name_equals', 'alias_qualified_name']);
-  if (!target) return;
-  const fullName = target.text;
-  const refId = `module_ref:${fullName}`;
-  ctx.ensureRef(refId, fullName, 'module', { sourceFile: fullName });
-  ctx.pushEdge({
-    id: `import:${ctx.moduleNode.id}:${startLine}:${fullName}`,
-    sourceId: ctx.moduleNode.id,
-    targetId: refId,
-    relationType: 'imports',
-    tag: 'EXTRACTED',
-    confidence: 1.0,
-    sourceFile: ctx.filePath,
-    sourceLocation: String(startLine),
-    createdAt: ctx.now,
-  });
+  if (target) ctx.addImport(target.text, node);
 }
 
 function processCsInvocation(node: TSNode, ctx: ExtractionContext, scope: GraphNode): void {
   const fn = node.childForFieldName('function') ?? node.firstNamedChild;
-  if (!fn) return;
-  const callee = csQualifiedCallee(fn);
-  if (!callee) return;
-  let { qualified, receiver } = callee;
-  const { bare } = callee;
-  // Phase 12 Tier 2: same upgrade rule as the other extractors. Skip
-  // `this` and `base` — those are resolved via member_of / extends
-  // edges in the post-scan pass, not via the symbol table.
-  if (
-    receiver
-    && receiver !== 'this'
-    && receiver !== 'base'
-    && !receiver.includes('.')
-  ) {
-    const declaredType = ctx.localTypes.get(receiver);
-    if (declaredType) {
-      receiver = declaredType;
-      qualified = `${declaredType}.${bare}`;
-    }
+  const local = (name: string): string | undefined => ctx.localTypes.get(name);
+  if (fn?.type === 'member_binding_expression') {
+    // `_repo?.Find()`
+    const owner = node.parent?.childForFieldName('condition');
+    const name = fn.childForFieldName('name')?.text;
+    if (owner && name) ctx.addMethodCall(scope, chainOfSource(owner.text, local), csMethodName(name), node);
+  } else if (fn?.type === 'member_access_expression' || fn?.type === 'qualified_name') {
+    const dot = fn.text.lastIndexOf('.', fn.text.length - (fn.lastNamedChild?.text.length ?? 0));
+    const owner = fn.text.slice(0, dot);
+    if (dot > 0) ctx.addMethodCall(scope, chainOfSource(owner, local), csMethodName(fn.text.slice(dot + 1)), node);
+  } else if (fn?.type === 'identifier' || fn?.type === 'generic_name') {
+    const name = csMethodName(fn.text);
+    if (local(name) === undefined) ctx.addCall(scope, name, node);
   }
-  const startLine = node.startPosition.row + 1;
-  const startCol = node.startPosition.column;
-  const refId = `cs:func_ref:${qualified}`;
-  const ref = ctx.ensureRef(refId, bare, 'function');
-  if (receiver) {
-    ref.properties = { ...ref.properties, receiver };
-  } else {
-    ref.properties = { ...ref.properties, callerFile: ctx.filePath };
-  }
-  ctx.pushEdge({
-    id: `call:${scope.id}:${startLine}:${startCol}:${qualified}`,
-    sourceId: scope.id,
-    targetId: refId,
-    relationType: 'calls',
-    tag: 'EXTRACTED',
-    confidence: 1.0,
-    sourceFile: ctx.filePath,
-    sourceLocation: String(startLine),
-    createdAt: ctx.now,
-  });
 }
 
-interface CsQualifiedCallee {
-  qualified: string;
-  receiver?: string;
-  bare: string;
-}
-
-/**
- * Phase 12 Tier 1 for C#: capture the receiver from member-access
- * invocations so `Foo.Init()` and `Bar.Init()` produce distinct
- * placeholder IDs. `this.X` and `base.X` are normalised receivers; the
- * resolution pass uses member_of / extends edges to resolve them.
- */
-function csQualifiedCallee(node: TSNode): CsQualifiedCallee | null {
-  if (node.type === 'identifier') {
-    return { qualified: node.text, bare: node.text };
-  }
-  if (node.type === 'member_access_expression') {
-    const expr = node.childForFieldName('expression');
-    const name = node.childForFieldName('name');
-    if (!name) return null;
-    const bare = name.text;
-    const receiver = expr ? expr.text : undefined;
-    return {
-      qualified: receiver ? `${receiver}.${bare}` : bare,
-      receiver,
-      bare,
-    };
-  }
-  if (node.type === 'qualified_name') {
-    // Same shape as member access — `Ns.Cls.Method`.
-    const name = node.childForFieldName('right');
-    const expr = node.childForFieldName('left');
-    if (!name) return { qualified: node.text, bare: node.text };
-    const bare = name.text;
-    const receiver = expr ? expr.text : undefined;
-    return {
-      qualified: receiver ? `${receiver}.${bare}` : bare,
-      receiver,
-      bare,
-    };
-  }
-  return { qualified: node.text, bare: node.text };
-}
+/** `Get` of `Get<Order>`. */
+const csMethodName = (name: string): string => name.replace(/<.*$/s, '').trim();
 
 function extractCsParams(paramsNode: TSNode | null): string[] {
   if (!paramsNode) return [];
@@ -374,13 +275,13 @@ function extractCsParams(paramsNode: TSNode | null): string[] {
 }
 
 function extractCsDocstring(node: TSNode): string | undefined {
-  // C# XML doc comments are sequences of `///` line comments preceding the
-  // declaration. Tree-sitter exposes them as `comment` nodes whose text
-  // starts with `///`. Walk previous siblings until we hit a non-comment.
+  // C# XML doc comments are `///` lines preceding the declaration. The grammar
+  // exposes a run of them as one `documentation_comment` node (blank lines split
+  // the run into several), so walk back over all adjacent ones.
   const lines: string[] = [];
   let prev = node.previousSibling;
-  while (prev && prev.type === 'comment' && prev.text.startsWith('///')) {
-    lines.unshift(prev.text);
+  while (prev && prev.type === 'documentation_comment') {
+    lines.unshift(...prev.text.trimEnd().split(/\r?\n/).map((line) => line.trim()));
     prev = prev.previousSibling;
   }
   return lines.length > 0 ? lines.join('\n') : undefined;

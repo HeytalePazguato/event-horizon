@@ -13,26 +13,37 @@ import type { MessageQueue } from './messageQueue.js';
 import { buildHandleRoute } from './messageQueue.js';
 import type { RoleManager } from './roleManager.js';
 import type { AgentProfiler } from './agentProfiler.js';
+import { ALL_PROJECTS, projectOf } from './knowledgeStore.js';
 import type { SharedKnowledgeStore } from './sharedKnowledge.js';
-import type { SpawnRegistry } from './spawnRegistry.js';
+import type { SpawnedAgentInfo, SpawnRegistry } from './spawnRegistry.js';
 import type { SessionStore } from './sessionStore.js';
 import type { HeartbeatManager } from './heartbeatManager.js';
 import type { WorktreeManager } from './worktreeManager.js';
 import type { BudgetManager } from './budgetManager.js';
-import type { TraceStore, SpanType } from './traceStore.js';
+import type { TraceSpan, TraceStore, SpanType } from './traceStore.js';
 import type { ModelTierManager } from './modelTierManager.js';
 import type { TokenAnalyzer } from './tokenAnalyzer.js';
 import type { FileReadCache } from './fileReadCache.js';
-import type { ProjectGraphStore, ProjectGraphLifecycle, GraphNodeType, RelationType, ScanRegistry } from './projectGraph/index.js';
+import type { ProjectGraphLifecycle, GraphNodeType, GraphTag, RelationType, ScanRegistry } from './projectGraph/index.js';
 import type { ProjectGraphScanner } from './projectGraph/scanner.js';
-import type { GraphQueryEngine } from './projectGraph/queryEngine.js';
-import type { PlanBoard, TaskStatus } from './planBoard.js';
+import { GraphFreshness, staleNote } from './projectGraph/freshness.js';
+import { answerGraphQuestion } from './projectGraph/graphAnswers.js';
+import { GraphQueryEngine, type Direction } from './projectGraph/queryEngine.js';
+import { normalizeSourceFile, type PlanBoard, type TaskStatus } from './planBoard.js';
 import type { MergeDiff } from './planMerge.js';
 import { queryPlan, taskDetail, type PlanQueryField } from './planQuery.js';
 import { resolvePlanPath, readPlanFile } from './planPathResolver.js';
+import { AnswerBase, eventRows, filePart, fileRows, spanRows } from './compactAnswer.js';
+import type { EventSearchEngine } from './eventSearch.js';
+import type { EventSearchOptions } from './persistence.js';
+import { TOOL_ACCESS, checkAccess, readOnlyError, type Access } from './projectAccess.js';
+import { isInside, pathKey, resolveFormerRoot, resolveProjectRoot, sameRoot } from './projectRoot.js';
+import { WindowRegistry } from './session/windowRegistry.js';
+import { runVerifyCommand } from './verifyCommand.js';
+import type { VerifyPermit, VerifyQuestion } from './verifyApprovals.js';
 import * as vscode from 'vscode';
-import { exec } from 'child_process';
 import { createHash } from 'crypto';
+import * as path from 'path';
 
 // ── JSON-RPC types ──────────────────────────────────────────────────────────
 
@@ -58,6 +69,25 @@ export interface McpToolDef {
   inputSchema: Record<string, unknown>;
 }
 
+/** These descriptions are in most tools, and agents pay for each of them, so they are short. */
+const AGENT_ID_PARAM = { agent_id: { type: 'string', description: 'Your session ID' } };
+const ORCHESTRATOR_ID_PARAM = { agent_id: { type: 'string', description: 'Your session ID; you must be the orchestrator' } };
+const AGENT_NAME_PARAM = { agent_name: { type: 'string', description: 'Your display name' } };
+/** `eh_get_plan` tells which one that is. */
+const PLAN_ID_PARAM = { plan_id: { type: 'string', description: 'Default: your own plan' } };
+const CALLER_CWD_PARAM = {
+  cwd: { type: 'string', description: 'Absolute path of your project folder, in case your agent_id is unknown' },
+};
+
+/** How the caller of a graph tool names its project. */
+const GRAPH_PROJECT_PARAMS = { ...AGENT_ID_PARAM, ...CALLER_CWD_PARAM };
+
+/** For tools that return only results of the caller's workspace unless it names another project. */
+const READ_SCOPE_PARAMS = {
+  ...CALLER_CWD_PARAM,
+  project: { type: 'string', description: 'Name or absolute path of another project to read instead' },
+};
+
 export const MCP_TOOLS: McpToolDef[] = [
   {
     name: 'eh_check_lock',
@@ -66,7 +96,7 @@ export const MCP_TOOLS: McpToolDef[] = [
       type: 'object',
       properties: {
         file_path: { type: 'string', description: 'Absolute or relative file path to check' },
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
       },
       required: ['file_path', 'agent_id'],
     },
@@ -78,8 +108,8 @@ export const MCP_TOOLS: McpToolDef[] = [
       type: 'object',
       properties: {
         file_path: { type: 'string', description: 'File to lock' },
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
-        agent_name: { type: 'string', description: 'Human-readable agent name' },
+        ...AGENT_ID_PARAM,
+        ...AGENT_NAME_PARAM,
         reason: { type: 'string', description: 'Why you need this file (shown to other agents)' },
       },
       required: ['file_path', 'agent_id'],
@@ -92,7 +122,7 @@ export const MCP_TOOLS: McpToolDef[] = [
       type: 'object',
       properties: {
         file_path: { type: 'string', description: 'File to unlock' },
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
       },
       required: ['file_path', 'agent_id'],
     },
@@ -103,20 +133,22 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID (for context)' },
+        ...AGENT_ID_PARAM,
       },
       required: ['agent_id'],
     },
   },
   {
     name: 'eh_file_activity',
-    description: 'Get recent file activity across all agents. Shows which files were read/written, by whom, and when.',
+    description: 'Recent file activity in your workspace: which files were read or written, by whom and when, newest first. Repeated activity is one entry with its latest time and the number of times. Paths count from relativeTo.',
     inputSchema: {
       type: 'object',
       properties: {
         file_path: { type: 'string', description: 'Optional: filter to a specific file' },
-        limit: { type: 'number', description: 'Max results (default 20)' },
-        agent_id: { type: 'string', description: 'Your agent/session ID (for context)' },
+        sinceMs: { type: 'number', description: 'Optional: only activity after this timestamp (epoch ms)' },
+        limit: { type: 'number', description: 'Max entries (default 20, or 100 with sinceMs; at most 500)' },
+        ...AGENT_ID_PARAM,
+        ...READ_SCOPE_PARAMS,
       },
       required: ['agent_id'],
     },
@@ -128,8 +160,8 @@ export const MCP_TOOLS: McpToolDef[] = [
       type: 'object',
       properties: {
         file_path: { type: 'string', description: 'File to wait for' },
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
-        agent_name: { type: 'string', description: 'Human-readable agent name' },
+        ...AGENT_ID_PARAM,
+        ...AGENT_NAME_PARAM,
         timeout_seconds: { type: 'number', description: 'Max wait time in seconds (default 30, max 60)' },
       },
       required: ['file_path', 'agent_id'],
@@ -138,26 +170,27 @@ export const MCP_TOOLS: McpToolDef[] = [
   // ── Plan coordination tools ──────────────────────────────────────────────
   {
     name: 'eh_load_plan',
-    description: 'Load a plan from a markdown file. Pass file_path (relative to the workspace or absolute inside it). EH reads and watches the file; edits to the file are picked up automatically, so do not call this again after editing it. Loading a path that is already loaded merges by task ID (claims and notes are kept). Returns a compact summary (no task list); use eh_get_plan to read tasks. `content` is a legacy fallback for when no file exists.',
+    description: 'Load a plan from a markdown file. Pass file_path (relative to your own working directory, or an absolute path in your project). Your project does not have to be open in the editor. EH reads and watches the file; edits to the file are picked up automatically, so do not call this again after editing it. Loading a path that is already loaded merges by task ID (claims and notes are kept). Returns a compact summary (no task list); use eh_get_plan to read tasks.',
     inputSchema: {
       type: 'object',
       properties: {
-        file_path: { type: 'string', description: 'Path to the plan .md file inside the workspace (preferred)' },
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        file_path: { type: 'string', description: 'Path to the plan .md file (preferred); it can also be in an open workspace folder' },
+        ...AGENT_ID_PARAM,
+        ...CALLER_CWD_PARAM,
         plan_id: { type: 'string', description: 'Optional: ID of an existing inline (content-loaded) plan to bind to file_path. Its state is merged and kept.' },
-        content: { type: 'string', description: 'Legacy fallback: markdown content of the plan. Ignored when file_path is given. Do not paste plan content when a file exists.' },
+        content: { type: 'string', description: 'Legacy fallback: the markdown itself. Ignored when file_path is given' },
       },
       required: ['agent_id'],
     },
   },
   {
     name: 'eh_get_plan',
-    description: 'Get a plan by ID, or the most recently loaded plan if no ID given. Default output is compact: each task has only id, title, status, assignee, blockedBy, plus plan-wide counts and a revision number. Filter with status / task_ids, add columns with fields, and pass since_revision with the last revision you saw to get only tasks changed since then, plus removed: [ids] for tasks deleted since then (unchanged: true when nothing changed). Use eh_get_task for one task\'s full detail.',
+    description: 'Get a plan by ID, or your own plan if no ID is given: the one you hold a task in, orchestrate, or the latest of your project (never the plan of another project). Default output is compact: each task has only id, title, status, assignee, blockedBy, plus plan-wide counts and a revision number. Filter with status / task_ids, add columns with fields, and pass since_revision with the last revision you saw to get only tasks changed since then, plus removed: [ids] for tasks deleted since then (unchanged: true when nothing changed). Use eh_get_task for one task\'s full detail.',
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
-        plan_id: { type: 'string', description: 'Plan ID (optional — defaults to the most recently loaded plan)' },
+        ...AGENT_ID_PARAM,
+        ...PLAN_ID_PARAM,
         status: { type: 'array', items: { type: 'string', enum: ['pending', 'claimed', 'in_progress', 'done', 'failed', 'blocked', 'cancelling', 'aborted'] }, description: 'Only return tasks with one of these statuses' },
         task_ids: { type: 'array', items: { type: 'string' }, description: 'Only return these task IDs' },
         since_revision: { type: 'number', description: 'Only return tasks changed after this revision. Pass the revision from your last eh_get_plan / eh_load_plan / eh_update_task response.' },
@@ -173,8 +206,8 @@ export const MCP_TOOLS: McpToolDef[] = [
       type: 'object',
       properties: {
         task_id: { type: 'string', description: 'Task ID from the plan' },
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
-        plan_id: { type: 'string', description: 'Plan ID (optional — defaults to the most recently loaded plan)' },
+        ...AGENT_ID_PARAM,
+        ...PLAN_ID_PARAM,
       },
       required: ['task_id', 'agent_id'],
     },
@@ -187,8 +220,9 @@ export const MCP_TOOLS: McpToolDef[] = [
       properties: {
         task_id: { type: 'string', description: 'Task ID to cancel' },
         reason: { type: 'string', description: 'Why the task is being cancelled (shown to the assignee)' },
-        agent_id: { type: 'string', description: 'Your agent/session ID (must be the plan orchestrator)' },
-        plan_id: { type: 'string', description: 'Plan ID (optional — defaults to the most recently loaded plan)' },
+        ...ORCHESTRATOR_ID_PARAM,
+        ...CALLER_CWD_PARAM,
+        ...PLAN_ID_PARAM,
       },
       required: ['task_id', 'reason', 'agent_id'],
     },
@@ -199,7 +233,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
       },
       required: ['agent_id'],
     },
@@ -211,10 +245,11 @@ export const MCP_TOOLS: McpToolDef[] = [
       type: 'object',
       properties: {
         task_id: { type: 'string', description: 'Task ID from the plan (optional — omit to auto-select the best task)' },
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
-        agent_name: { type: 'string', description: 'Human-readable agent name' },
+        ...AGENT_ID_PARAM,
+        ...CALLER_CWD_PARAM,
+        ...AGENT_NAME_PARAM,
         agent_type: { type: 'string', description: 'Your agent type (claude-code, opencode, copilot). Required when task_id is omitted for auto-selection.' },
-        plan_id: { type: 'string', description: 'Plan ID (optional — defaults to the most recently loaded plan)' },
+        ...PLAN_ID_PARAM,
       },
       required: ['agent_id'],
     },
@@ -227,11 +262,12 @@ export const MCP_TOOLS: McpToolDef[] = [
       properties: {
         task_id: { type: 'string', description: 'Task ID from the plan' },
         task_ids: { type: 'array', items: { type: 'string' }, description: 'Alternative to task_id: update several tasks with the same status/note' },
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
-        agent_name: { type: 'string', description: 'Human-readable agent name' },
+        ...AGENT_ID_PARAM,
+        ...CALLER_CWD_PARAM,
+        ...AGENT_NAME_PARAM,
         status: { type: 'string', enum: ['in_progress', 'done', 'failed', 'blocked', 'aborted'], description: 'New task status' },
         note: { type: 'string', description: 'Optional note for other agents' },
-        plan_id: { type: 'string', description: 'Plan ID (optional — defaults to the most recently loaded plan)' },
+        ...PLAN_ID_PARAM,
       },
       required: ['agent_id', 'status'],
     },
@@ -243,7 +279,8 @@ export const MCP_TOOLS: McpToolDef[] = [
       type: 'object',
       properties: {
         plan_id: { type: 'string', description: 'Plan ID to archive' },
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
+        ...CALLER_CWD_PARAM,
       },
       required: ['plan_id', 'agent_id'],
     },
@@ -255,7 +292,8 @@ export const MCP_TOOLS: McpToolDef[] = [
       type: 'object',
       properties: {
         plan_id: { type: 'string', description: 'Plan ID to delete' },
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
+        ...CALLER_CWD_PARAM,
       },
       required: ['plan_id', 'agent_id'],
     },
@@ -282,7 +320,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
         handle: { type: 'string', description: 'Desired handle: 1-32 chars, starts alphanumeric, letters/digits/dot/dash/underscore only' },
       },
       required: ['agent_id', 'handle'],
@@ -294,8 +332,8 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
-        kind: { type: 'string', enum: ['peer', 'system', 'all'], description: 'peer = messages another Event Horizon-connected agent session sent you via eh_send_message (findings, context, questions, coordination — any content), system = Event Horizon\'s own generated notices, all = both (default). Use "peer" to read agent traffic without wading through system notices.' },
+        ...AGENT_ID_PARAM,
+        kind: { type: 'string', enum: ['peer', 'system', 'all'], description: 'peer = messages of other agents (eh_send_message), system = notices of Event Horizon itself, all = both (default)' },
         from_agent_id: { type: 'string', description: 'Only messages from this sender ID' },
         exclude_from: { type: 'string', description: 'Drop messages from this sender ID (e.g. "event-horizon")' },
         limit: { type: 'number', description: 'Max messages to return (default 50, max 200)' },
@@ -310,7 +348,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
       },
       required: ['agent_id'],
     },
@@ -321,7 +359,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
         role_id: { type: 'string', description: 'Role ID to assign (e.g. researcher, planner, implementer)' },
         agent_type: { type: 'string', description: 'Agent type to assign (e.g. claude-code, copilot, opencode)' },
       },
@@ -334,7 +372,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
         agent_type: { type: 'string', description: 'Agent type to get profile for (e.g. claude-code, copilot)' },
       },
       required: ['agent_id', 'agent_type'],
@@ -346,7 +384,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
         role_id: { type: 'string', description: 'Role ID to get recommendations for' },
       },
       required: ['agent_id', 'role_id'],
@@ -357,13 +395,14 @@ export const MCP_TOOLS: McpToolDef[] = [
 
   {
     name: 'eh_verify_task',
-    description: 'Run the verify command for a completed task and update its verification status. Returns exit code, output, and pass/fail result.',
+    description: 'Run the verify command for a completed task and update its verification status. Returns exit code, output, and pass/fail result. The user is asked before a command runs for the first time in a project; if the answer takes longer, the result is an error and a later call uses the answer.',
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
+        ...CALLER_CWD_PARAM,
         task_id: { type: 'string', description: 'Task ID to verify (must be in done status)' },
-        plan_id: { type: 'string', description: 'Plan ID (optional, defaults to active plan)' },
+        ...PLAN_ID_PARAM,
       },
       required: ['agent_id', 'task_id'],
     },
@@ -374,9 +413,10 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
+        ...CALLER_CWD_PARAM,
         task_id: { type: 'string', description: 'ID of the failed task to retry' },
-        plan_id: { type: 'string', description: 'Plan ID (optional, defaults to active plan)' },
+        ...PLAN_ID_PARAM,
       },
       required: ['agent_id', 'task_id'],
     },
@@ -390,24 +430,25 @@ export const MCP_TOOLS: McpToolDef[] = [
         agent_id: { type: 'string', description: 'The agent ID to get recommendations for' },
         agent_name: { type: 'string', description: 'Agent display name' },
         agent_type: { type: 'string', description: 'REQUIRED. Agent runtime type: claude-code, opencode, copilot, or cursor. NOT a role name like "implementer".' },
-        plan_id: { type: 'string', description: 'Plan ID (optional, defaults to active plan)' },
+        ...PLAN_ID_PARAM,
       },
       required: ['agent_id', 'agent_type'],
     },
   },
   {
     name: 'eh_write_shared',
-    description: 'Write a knowledge entry to the shared store. All agents can read all entries. Use workspace scope for persistent facts (tech stack, conventions), plan scope for task-specific findings.',
+    description: 'Write a knowledge entry to the shared store, for the agents of your project. Use workspace scope for persistent facts (tech stack, conventions), plan scope for task-specific findings.',
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
-        agent_name: { type: 'string', description: 'Your display name' },
+        ...AGENT_ID_PARAM,
+        ...AGENT_NAME_PARAM,
+        ...CALLER_CWD_PARAM,
         key: { type: 'string', description: 'Knowledge key (e.g. "auth-findings", "tech-stack")' },
         value: { type: 'string', description: 'Knowledge value' },
-        scope: { type: 'string', enum: ['workspace', 'plan'], description: 'Scope: workspace (persistent) or plan (scoped to active plan). Defaults to plan.' },
-        plan_id: { type: 'string', description: 'Plan ID for plan-scoped entries (optional, defaults to active plan)' },
-        valid_until: { type: 'string', description: 'Expiration timestamp (ISO 8601 string or epoch ms). Entry will be excluded from reads after this time. Omit for no expiration.' },
+        scope: { type: 'string', enum: ['workspace', 'plan'], description: 'Scope: workspace (persistent) or plan (scoped to one plan). Defaults to plan.' },
+        plan_id: { type: 'string', description: 'For plan scope. Default: your own plan' },
+        valid_until: { type: 'string', description: 'When the entry expires (ISO 8601 or epoch ms). Default: never' },
         tier: { type: 'string', enum: ['L0', 'L1', 'L2'], description: 'MemPalace loading tier. L0 = critical identity (~50-100 tok), L1 = essentials (workspace default, ~500-800 tok), L2 = on-demand (plan default). Use L0 sparingly — every L0 entry costs tokens in every agent session.' },
       },
       required: ['agent_id', 'key', 'value'],
@@ -415,13 +456,15 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'eh_read_shared',
-    description: 'Read shared knowledge entries. Returns merged workspace + active plan entries. By default excludes expired entries.',
+    description: 'Read shared knowledge entries. Returns the workspace entries of your project and those for all projects, merged with those of your own plan, or of plan_id when given. By default excludes expired entries.',
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
+        ...CALLER_CWD_PARAM,
+        project: { type: 'string', description: 'Name or absolute path of another project, to read its workspace entries instead of those of your project. Plan entries are then returned only with plan_id.' },
         key: { type: 'string', description: 'Specific key to read (optional, omit for all entries)' },
-        plan_id: { type: 'string', description: 'Plan ID (optional, defaults to active plan)' },
+        ...PLAN_ID_PARAM,
         include_expired: { type: 'boolean', description: 'Include expired entries (default: false)' },
       },
       required: ['agent_id'],
@@ -429,12 +472,13 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'eh_get_shared_summary',
-    description: 'Get a markdown digest of all shared knowledge, grouped by scope (workspace vs plan) and author. Designed to be injected into agent context.',
+    description: 'Get a markdown digest of the shared knowledge of your project and your plan, grouped by scope (workspace vs plan) and author. Designed to be injected into agent context.',
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
-        plan_id: { type: 'string', description: 'Plan ID (optional, defaults to active plan)' },
+        ...AGENT_ID_PARAM,
+        ...CALLER_CWD_PARAM,
+        ...PLAN_ID_PARAM,
       },
       required: ['agent_id'],
     },
@@ -445,10 +489,11 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
+        ...CALLER_CWD_PARAM,
         key: { type: 'string', description: 'Knowledge key to delete' },
         scope: { type: 'string', enum: ['workspace', 'plan'], description: 'Scope of the entry to delete' },
-        plan_id: { type: 'string', description: 'Plan ID for plan-scoped entries (optional)' },
+        plan_id: { type: 'string', description: 'For plan scope. Default: your own plan' },
       },
       required: ['agent_id', 'key', 'scope'],
     },
@@ -462,25 +507,26 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
-        plan_id: { type: 'string', description: 'Plan ID (optional, defaults to active plan)' },
+        ...AGENT_ID_PARAM,
+        ...CALLER_CWD_PARAM,
+        ...PLAN_ID_PARAM,
       },
       required: ['agent_id'],
     },
   },
   {
     name: 'eh_spawn_agent',
-    description: 'Spawn a new AI agent in a VS Code terminal. Orchestrator-only. prompt is REQUIRED. agent_type is OPTIONAL — when omitted, the server defaults to the orchestrator\'s own runtime (an OpenCode orchestrator gets OpenCode workers, a Claude orchestrator gets Claude workers). Only pass agent_type to override that default (e.g. user specified --agent opencode, or a task has [agent: opencode] metadata).',
+    description: 'Spawn a new AI agent in a VS Code terminal. Orchestrator-only. prompt is REQUIRED.',
     inputSchema: {
       type: 'object',
       properties: {
         agent_id: { type: 'string', description: 'YOUR agent/session ID (the orchestrator calling this tool)' },
-        agent_type: { type: 'string', enum: ['claude-code', 'opencode', 'cursor'], description: 'OPTIONAL. Runtime to spawn (claude-code, opencode, cursor). When omitted, the server defaults to the orchestrator\'s own runtime — which is what you want in 90% of cases. Only set this when the user explicitly overrides with --agent, or a task has [agent: X] metadata.' },
+        agent_type: { type: 'string', enum: ['claude-code', 'opencode', 'cursor'], description: 'Runtime to spawn (default: your own). Only set this when the user overrides it with --agent, or a task has [agent: X] metadata.' },
         role: { type: 'string', description: 'Role to assign (e.g. implementer, tester, reviewer). Determines instructions and skills sent to the agent.' },
         prompt: { type: 'string', description: 'REQUIRED. Detailed instruction for the agent. Must tell it what task to work on and how. Example: "You are assigned task 1.1 (Build auth module). Run /eh:work-on-plan to claim and implement it. The plan is already loaded."' },
-        cwd: { type: 'string', description: 'Working directory (defaults to workspace root)' },
+        cwd: { type: 'string', description: 'Working directory. Defaults to your own, or to the project of the plan when that is another one. The terminal opens in the editor window that has this folder open.' },
         model: { type: 'string', description: 'Model override (e.g. claude-sonnet-4-20250514). Optional — defaults to the CLI default.' },
-        plan_id: { type: 'string', description: 'Plan ID to associate with the spawned agent' },
+        plan_id: { type: 'string', description: 'Plan ID to associate with the spawned agent (optional, defaults to your own plan)' },
         task_id: { type: 'string', description: 'Task ID the agent should work on' },
         interactive: { type: 'boolean', description: 'When true, spawn in interactive REPL mode so the user can type follow-up prompts. Default false (batch -p mode, correct for orchestrated work).' },
       },
@@ -493,7 +539,8 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID (must be orchestrator)' },
+        ...ORCHESTRATOR_ID_PARAM,
+        ...CALLER_CWD_PARAM,
         target_agent_id: { type: 'string', description: 'Agent ID to stop' },
       },
       required: ['agent_id', 'target_agent_id'],
@@ -501,22 +548,24 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'eh_stop_all_workers',
-    description: 'Kill every spawned worker agent — used to abort a plan cleanly. Returns a summary of what was killed and any that may still be running. Orchestrator-only.',
+    description: 'Kill every spawned worker agent of your project and plans, in all editor windows — used to abort a plan cleanly. Returns a summary of what was killed and any that may still be running. Orchestrator-only.',
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID (must be orchestrator)' },
+        ...ORCHESTRATOR_ID_PARAM,
+        ...CALLER_CWD_PARAM,
       },
       required: ['agent_id'],
     },
   },
   {
     name: 'eh_purge_stale_agents',
-    description: 'Remove stale/lost agents from the dashboard. Agents with no heartbeat for >5 minutes (and no running process) are terminated. Returns the list of purged agent IDs.',
+    description: 'Remove stale/lost agents of your workspace from the dashboard. Agents with no heartbeat for >5 minutes (and no running process) are terminated. Returns the list of purged agent IDs.',
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID (for context)' },
+        ...AGENT_ID_PARAM,
+        ...CALLER_CWD_PARAM,
       },
       required: ['agent_id'],
     },
@@ -527,11 +576,12 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID (must be orchestrator)' },
+        ...ORCHESTRATOR_ID_PARAM,
+        ...CALLER_CWD_PARAM,
         task_id: { type: 'string', description: 'Task ID to reassign' },
         new_agent_id: { type: 'string', description: 'New agent ID to assign' },
         new_agent_name: { type: 'string', description: 'New agent display name' },
-        plan_id: { type: 'string', description: 'Plan ID (optional, defaults to active plan)' },
+        ...PLAN_ID_PARAM,
       },
       required: ['agent_id', 'task_id', 'new_agent_id'],
     },
@@ -542,20 +592,21 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID (must be orchestrator)' },
-        plan_id: { type: 'string', description: 'Plan ID (optional, defaults to active plan)' },
+        ...ORCHESTRATOR_ID_PARAM,
+        ...PLAN_ID_PARAM,
       },
       required: ['agent_id'],
     },
   },
   {
     name: 'eh_auto_assign',
-    description: 'Auto-assign all unassigned pending tasks to connected agents using a scoring strategy. Orchestrator-only tool.',
+    description: 'Auto-assign all unassigned pending tasks to the connected agents of the plan\'s workspace using a scoring strategy. Agents of other workspaces get a task only by name, with eh_reassign_task. Orchestrator-only tool.',
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID (must be orchestrator)' },
-        plan_id: { type: 'string', description: 'Plan ID (optional, defaults to active plan)' },
+        ...ORCHESTRATOR_ID_PARAM,
+        ...CALLER_CWD_PARAM,
+        ...PLAN_ID_PARAM,
         strategy: { type: 'string', enum: ['round-robin', 'least-busy', 'capability-match', 'dependency-first'], description: 'Assignment strategy. If omitted, uses the plan\'s configured strategy (or capability-match as fallback).' },
       },
       required: ['agent_id'],
@@ -567,7 +618,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
         task_id: { type: 'string', description: 'Task ID to check for prior session' },
       },
       required: ['agent_id', 'task_id'],
@@ -579,7 +630,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID (must be orchestrator)' },
+        ...ORCHESTRATOR_ID_PARAM,
         target_agent_type: { type: 'string', description: 'REQUIRED. Agent runtime type to sync skills for: claude-code, opencode, or cursor.' },
       },
       required: ['agent_id', 'target_agent_type'],
@@ -594,7 +645,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
       },
       required: ['agent_id'],
     },
@@ -605,7 +656,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID (must be orchestrator)' },
+        ...ORCHESTRATOR_ID_PARAM,
         target_agent_id: { type: 'string', description: 'Agent ID that will use the worktree' },
         task_id: { type: 'string', description: 'Task ID for the worktree branch name' },
         cwd: { type: 'string', description: 'Working directory (git repo root)' },
@@ -619,7 +670,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID (must be orchestrator)' },
+        ...ORCHESTRATOR_ID_PARAM,
         target_agent_id: { type: 'string', description: 'Agent ID whose worktree to remove' },
         task_id: { type: 'string', description: 'Task ID of the worktree' },
         cwd: { type: 'string', description: 'Working directory (git repo root)' },
@@ -634,8 +685,8 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
-        plan_id: { type: 'string', description: 'Plan ID (optional, defaults to active plan)' },
+        ...AGENT_ID_PARAM,
+        ...PLAN_ID_PARAM,
       },
       required: ['agent_id'],
     },
@@ -646,7 +697,8 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
+        ...CALLER_CWD_PARAM,
         plan_id: { type: 'string', description: 'Plan ID' },
         requested_amount_usd: { type: 'number', description: 'New budget limit requested (USD)' },
         reason: { type: 'string', description: 'Why the increase is needed' },
@@ -659,14 +711,15 @@ export const MCP_TOOLS: McpToolDef[] = [
 
   {
     name: 'eh_get_traces',
-    description: 'Get structured trace spans for agent activity. Returns spans with timing, type, and metadata, plus aggregate time distribution.',
+    description: 'Trace spans of the agents in your workspace (type, name, agent, start and duration in ms, details) and the share of time for each type. Paths count from relativeTo.',
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
         filter_agent_id: { type: 'string', description: 'Filter spans by agent ID (optional)' },
         span_type: { type: 'string', description: 'Filter by span type: tool_call, task, agent_session, hook, llm_call (optional)' },
-        limit: { type: 'number', description: 'Max spans to return (default 50)' },
+        limit: { type: 'number', description: 'Newest spans to return (default 30, at most 200)' },
+        ...READ_SCOPE_PARAMS,
       },
       required: ['agent_id'],
     },
@@ -680,23 +733,26 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
+        ...AGENT_ID_PARAM,
       },
       required: ['agent_id'],
     },
   },
   {
     name: 'eh_search_events',
-    description: 'Full-text search over persisted events. Applies MemPalace-style query sanitization to handle long or malformed input. Returns matching events with payload.',
+    description: 'Search the saved events of your workspace, newest first. An event matches if it contains all words of the query (file paths, tool names, messages). Long texts are cut around the match. Paths count from relativeTo.',
     inputSchema: {
       type: 'object',
       properties: {
-        agent_id: { type: 'string', description: 'Your agent/session ID' },
-        query: { type: 'string', description: 'Search query (will be sanitized — long/malformed queries are auto-truncated)' },
+        ...AGENT_ID_PARAM,
+        query: { type: 'string', description: 'Words to find, in any order and case. A long query is reduced to its last question or sentence.' },
         agent_id_filter: { type: 'string', description: 'Filter results to a specific agent ID (optional)' },
         type: { type: 'string', description: 'Filter by event type (e.g. "tool.call", "agent.spawn")' },
         since: { type: 'number', description: 'Filter to events after this timestamp (epoch ms)' },
-        limit: { type: 'number', description: 'Max results to return (default 50)' },
+        limit: { type: 'number', description: 'Max events to return (default 20, at most 200)' },
+        offset: { type: 'number', description: 'Events to skip: nextOffset of the last answer' },
+        full: { type: 'boolean', description: 'Return long texts uncut (default false)' },
+        ...READ_SCOPE_PARAMS,
       },
       required: ['agent_id', 'query'],
     },
@@ -707,10 +763,11 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
+        ...GRAPH_PROJECT_PARAMS,
         source_file: { type: 'string', description: 'Required. The file the concepts were extracted from.' },
         nodes: {
           type: 'array',
-          description: 'Concept nodes to add. Each requires: label (string), type (string — typically "concept"), confidence (number 0-1), and optional properties (object).',
+          description: 'Concept nodes to add, usually of type "concept", confidence 0 to 1',
           items: {
             type: 'object',
             required: ['label', 'type', 'confidence'],
@@ -725,7 +782,7 @@ export const MCP_TOOLS: McpToolDef[] = [
         },
         edges: {
           type: 'array',
-          description: 'Edges between submitted nodes (referenced by label). Each requires: sourceLabel, targetLabel, relationType, confidence.',
+          description: 'Edges between submitted nodes, by label',
           items: {
             type: 'object',
             required: ['sourceLabel', 'targetLabel', 'relationType', 'confidence'],
@@ -744,13 +801,14 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'eh_build_graph',
-    description: 'Start a workspace scan to build or refresh the project knowledge graph. Returns IMMEDIATELY with `{ scanId, status: "started" }` — the scan runs in the background. You MUST then poll `eh_scan_status({ scan_id })` every 2-3 seconds until status flips to "done" or "failed". Only call this when the user has explicitly invoked /eh:optimize-context or otherwise asked you to (re)build the graph. If a scan is already running, the existing scanId is returned (no duplicate scans).',
+    description: 'Start a workspace scan to build or refresh the project knowledge graph. Returns IMMEDIATELY with `{ scanId, status: "started" }` — the scan runs in the background. You MUST then poll `eh_scan_status({ scan_id })` every 2-3 seconds until status flips to "done" or "failed". Only call this when the user has explicitly invoked /eh:optimize-context or otherwise asked you to (re)build the graph. If a scan of your project is already running, its scanId is returned (no duplicate scans). Scans of other projects run independently.',
     inputSchema: {
       type: 'object',
       properties: {
+        ...GRAPH_PROJECT_PARAMS,
         force: {
           type: 'boolean',
-          description: 'When true, ignore the per-file SHA256 hash and rescan every file. Default false.'
+          description: 'Also scan files that did not change (default false)'
         }
       },
       required: []
@@ -758,7 +816,7 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'eh_scan_status',
-    description: 'Poll the status of a workspace scan started by `eh_build_graph`. Returns `{ status: "running" | "done" | "failed", filesProcessed, filesMatched, durationMs?, summary?, error? }`. Call this every 2-3 seconds after `eh_build_graph` until status flips to "done" or "failed". On "done", read `summary` for the final stats (filesProcessed, nodesCreated, edgesCreated, durationMs).',
+    description: 'Poll the status of a workspace scan started by `eh_build_graph`. Returns `{ status: "running" | "done" | "failed", filesProcessed, filesMatched, durationMs?, summary?, error? }`. Call this every 2-3 seconds after `eh_build_graph` until status flips to "done" or "failed". A scan whose window was closed is reported as "failed": start a new one. On "done", read `summary` for the final stats (filesProcessed, nodesCreated, edgesCreated, durationMs).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -769,22 +827,27 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'eh_query_graph',
-    description: 'Query the project knowledge graph. Pick an op: search (FTS by query), callers (incoming calls edges), callees (outgoing calls edges), neighbors (1-hop), path (shortest path between two nodes), explain (full detail of a node), recent_activity (agents who touched a file recently). Returns structured graph data.',
+    description: 'Query the project graph: functions, methods, classes, types, files, document sections and how they relate. Cheaper than grep for: who calls a function (callers; it keeps methods with the same name apart, but can miss calls through callbacks and interfaces), who imports or extends something, what a file declares (explain with its path), where a topic is handled when you do not know the names (search). Use grep for constants, strings, JSX and types in annotations, or for a rare name: the graph does not have them or is not cheaper. Answers are `path: ["name:line"]`, paths count from relativeTo; callers show the lines of the calls; `?` marks a match by name only.',
     inputSchema: {
       type: 'object',
       properties: {
-        op: { type: 'string', enum: ['search', 'callers', 'callees', 'neighbors', 'path', 'explain', 'recent_activity'] },
-        query: { type: 'string' },
-        node_id: { type: 'string' },
-        source_id: { type: 'string' },
-        target_id: { type: 'string' },
+        ...GRAPH_PROJECT_PARAMS,
+        op: {
+          type: 'string', enum: ['search', 'callers', 'callees', 'neighbors', 'path', 'explain', 'recent_activity'],
+          description: 'search: by words, best first. path: how source_id reaches target_id. recent_activity: agents that touched file_path',
+        },
+        query: { type: 'string', description: 'For search: names or plain words' },
+        node_id: { type: 'string', description: '`name`, `Class.method`, `path`, `path:name` or `path:line`, as answers show them' },
+        source_id: { type: 'string', description: 'Like node_id' },
+        target_id: { type: 'string', description: 'Like node_id' },
         file_path: { type: 'string' },
-        since_ms: { type: 'number' },
-        depth: { type: 'number' },
-        type: { type: 'string' },
-        tag: { type: 'string', enum: ['EXTRACTED', 'INFERRED', 'AMBIGUOUS'] },
-        limit: { type: 'number' },
-        relation_types: { type: 'array', items: { type: 'string' } },
+        since_ms: { type: 'number', description: 'Epoch ms, default: last 24 hours' },
+        depth: { type: 'number', description: 'Steps for callers and callees (default 1) or path (default 6)' },
+        type: { type: 'string', enum: ['function', 'class', 'interface', 'module', 'doc_section', 'concept', 'knowledge'] },
+        tag: { type: 'string', enum: ['EXTRACTED', 'INFERRED', 'AMBIGUOUS'], description: 'INFERRED also shows unresolved names' },
+        limit: { type: 'number', description: 'Rows, at most 200' },
+        offset: { type: 'number', description: 'nextOffset of the last answer' },
+        relation_types: { type: 'array', items: { type: 'string' }, description: 'calls, imports, extends, implements, member_of, references' },
         direction: { type: 'string', enum: ['in', 'out', 'both'] },
       },
       required: ['op'],
@@ -792,26 +855,31 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'eh_curate_context',
-    description: 'Given a task description, return a token-budgeted slice of the project knowledge graph (code, docs, recent agent activity, knowledge entries) that is most relevant to that task. Use this BEFORE reading raw files. Requires a built project graph; if absent, returns a hint to invoke /eh:optimize-context.',
+    description: 'The files, functions, calls and shared knowledge that matter most for a task, with their lines, from the project graph. Call it first in code that you do not know; skip it when you know the files. The whole answer stays within token_budget and says what was cut.',
     inputSchema: {
       type: 'object',
       properties: {
-        task_description: { type: 'string' },
-        token_budget: { type: 'number', description: 'Approximate token cap for the returned subgraph. Default 4000.' },
-        seed_files: { type: 'array', items: { type: 'string' }, description: 'Optional explicit anchor files to seed expansion.' },
-        include_activity: { type: 'boolean', description: 'Include recent agent activity nodes (last 7 days). Default true.' },
-        include_knowledge: { type: 'boolean', description: 'Include shared-knowledge nodes referencing seeds. Default true.' },
+        ...GRAPH_PROJECT_PARAMS,
+        task_description: { type: 'string', description: 'In words; names of code in it count most' },
+        token_budget: { type: 'number', description: 'Size of the whole answer (default 4000, at least 200)' },
+        seed_files: { type: 'array', items: { type: 'string' }, description: 'Files that surely matter' },
+        include_activity: { type: 'boolean', description: 'Agents that worked on the files in the last 7 days (default true)' },
+        include_knowledge: { type: 'boolean', description: 'Default true' },
       },
       required: ['task_description'],
     },
   },
   {
     name: 'eh_get_cached_read',
-    description: 'Look up a file already read by another agent in the shared read cache. Returns the cached content, token estimate, mtime, and the agents that have read it — or { found: false } when the path is not cached. Use to dedup file reads across cooperating agents before reading from disk.',
+    description: 'Look up a file already read by another agent in the shared read cache. Returns the content, token estimate, mtime and the agents that have read it, or { found: false } when the path is not cached. A long file comes in parts: pass nextOffset as offset. Use it before reading a file from disk.',
     inputSchema: {
       type: 'object',
       properties: {
-        path: { type: 'string', description: 'Absolute file path to look up in the shared read cache.' },
+        path: { type: 'string', description: 'File to look up: an absolute path, or relative to your folder.' },
+        offset: { type: 'number', description: 'First line to return (default 1)' },
+        limit: { type: 'number', description: 'Number of lines to return' },
+        ...AGENT_ID_PARAM,
+        ...READ_SCOPE_PARAMS,
       },
       required: ['path'],
     },
@@ -822,7 +890,8 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        paths: { type: 'array', items: { type: 'string' }, description: 'File paths to rescan' },
+        ...GRAPH_PROJECT_PARAMS,
+        paths: { type: 'array', items: { type: 'string' }, description: 'Files of your project to rescan. Relative paths count from your working directory.' },
         sinceMs: { type: 'number', description: 'Optional: also scan files modified after this timestamp (ms)' },
       },
       required: ['paths'],
@@ -838,30 +907,84 @@ export interface FileActivityEntry {
   agentName: string;
   action: 'read' | 'write' | 'edit';
   timestamp: number;
+  /** Folder that the agent worked in. */
+  cwd?: string;
 }
 
 export class FileActivityTracker {
   private entries: FileActivityEntry[] = [];
   private readonly maxEntries: number;
+  /** Entries at the end of the list that no patch has carried yet. */
+  private undrained = 0;
+  /** Entries that left the list after a patch or a restore carried them. */
+  private dropped = 0;
+  private changeListeners: Array<() => void> = [];
 
   constructor(maxEntries = 500) {
     this.maxEntries = maxEntries;
   }
 
   record(entry: FileActivityEntry): void {
-    this.entries.push(entry);
-    if (this.entries.length > this.maxEntries) {
-      this.entries = this.entries.slice(-this.maxEntries);
+    this.entries.push({ ...entry });
+    this.undrained++;
+    const excess = this.entries.length - this.maxEntries;
+    if (excess > 0) {
+      const drained = Math.min(excess, this.entries.length - this.undrained);
+      this.dropped += drained;
+      this.undrained -= excess - drained;
+      this.entries = this.entries.slice(excess);
+    }
+    this.notifyChange();
+  }
+
+  /** Register a callback fired after every change to the entries. */
+  onChange(listener: () => void): void {
+    this.changeListeners.push(listener);
+  }
+
+  private notifyChange(): void {
+    for (const fn of this.changeListeners) {
+      try { fn(); } catch { /* ignore listener errors */ }
     }
   }
 
-  query(filePath?: string, limit = 20): FileActivityEntry[] {
-    let results = this.entries;
-    if (filePath) {
-      const norm = filePath.split('\\').join('/').toLowerCase();
-      results = results.filter((e) => e.filePath.split('\\').join('/').toLowerCase() === norm);
-    }
-    return results.slice(-limit).reverse();
+  /** All entries as JSON-safe data, oldest first. */
+  serialize(): { entries: FileActivityEntry[] } {
+    return { entries: this.entries.map((e) => ({ ...e })) };
+  }
+
+  /** Replace all entries. Does not fire onChange and leaves nothing for drainPatch. */
+  restore(data: { entries?: FileActivityEntry[] } | null | undefined): void {
+    this.entries = (data?.entries ?? []).map((e) => ({ ...e }));
+    this.undrained = 0;
+    this.dropped = 0;
+  }
+
+  /** What changed since the last call or restore, or null: entries gone from the front, and new ones. */
+  drainPatch(): { dropped: number; added: FileActivityEntry[] } | null {
+    if (this.undrained === 0 && this.dropped === 0) return null;
+    const added = this.entries.slice(this.entries.length - this.undrained).map((e) => ({ ...e }));
+    const patch = { dropped: this.dropped, added };
+    this.undrained = 0;
+    this.dropped = 0;
+    return patch;
+  }
+
+  /** Apply a patch from another window. Does not fire onChange and is not drained again. */
+  applyPatch(patch: { dropped: number; added: FileActivityEntry[] }): void {
+    const ownFrom = this.entries.length - this.undrained;
+    this.entries = [
+      ...this.entries.slice(Math.min(patch.dropped, ownFrom), ownFrom),
+      ...patch.added.map((e) => ({ ...e })),
+      ...this.entries.slice(ownFrom),
+    ];
+  }
+
+  /** Newest first. Without `files` for every file; else for those with one of the paths. */
+  query(files?: string[], since = 0): FileActivityEntry[] {
+    const norm = (file: string): string => file.split('\\').join('/').toLowerCase();
+    const wanted = files && new Set(files.map(norm));
+    return this.entries.filter((e) => e.timestamp >= since && (!wanted || wanted.has(norm(e.filePath)))).reverse();
   }
 }
 
@@ -927,32 +1050,99 @@ export interface McpServerDeps {
   showBudgetRequest?: (planId: string, currentLimit: number, requestedAmount: number, reason: string) => Promise<boolean>;
   traceStore?: TraceStore;
   workspaceRoot?: string;
+  /** Open folders of all windows. Absent where there is only this editor window. */
+  folders?: () => string[];
+  /** Whether one window has both projects open. Absent where there is only this editor window. */
+  sameWorkspace?: (rootA: string, rootB: string) => boolean;
+  /** Asks the user before a verify command runs. Without it none runs. */
+  permitVerify?: (question: VerifyQuestion) => Promise<VerifyPermit>;
   modelTierManager?: ModelTierManager;
   tokenAnalyzer?: TokenAnalyzer;
   fileReadCache?: FileReadCache;
-  eventSearch?: { search: (query: string, opts?: { agentId?: string; type?: string; since?: number; limit?: number }) => unknown[] };
-  projectGraphStore?: ProjectGraphStore;
+  eventSearch?: { search: (query: string, opts?: EventSearchOptions) => unknown[] } & Partial<Pick<EventSearchEngine, 'workspaces' | 'searchWorkspaces'>>;
   projectGraphLifecycle?: ProjectGraphLifecycle;
   projectGraphScanner?: ProjectGraphScanner;
-  projectGraphQueryEngine?: GraphQueryEngine;
   scanRegistry?: ScanRegistry;
   isAgentExtractionEnabled?: () => boolean;
   /** Callback to inject events into the main event pipeline (for synthetic terminate, etc.). */
   onEvent?: (event: AgentEvent) => void;
-  /** Lifecycle-owned purge: terminates dead stale/lost agents and returns their ids. */
-  purgeStaleAgents?: () => string[];
+  /** Lifecycle-owned purge: terminates dead stale/lost agents, all or those of `among`, and returns their ids. */
+  purgeStaleAgents?: (among?: string[]) => string[];
   /** Fired after a plan is loaded/merged/rebound from a real file, so the host can watch it. */
   onPlanLoaded?: (planId: string, absPath: string) => void;
   /** Fired after a plan is archived or deleted, so the host can stop watching it. */
   onPlanClosed?: (planId: string) => void;
 }
 
+/**
+ * Reads workspace knowledge only. Undefined would also read the store's shared
+ * bucket of entries written without a plan, which may come from any project.
+ */
+export const NO_PLAN_ID = '';
+
+const NO_GRAPHS = 'Project graph scanner not available. It needs the setting eventHorizon.persistence.enabled.';
+const noGraph = (root: string): string => `No project graph yet for ${root}. Invoke /eh:optimize-context to build one.`;
+
+/** What an agent receives of the shared knowledge without naming a project or plan. */
+export interface KnowledgeScopeOfAgent {
+  /** Null if it is unknown. */
+  project: string | null;
+  planId: string;
+}
+
+/** Of which projects a tool returns results. */
+interface ReadScope {
+  /** Folder that relative paths count from. */
+  base: string | null;
+  /** Whether a working folder belongs to it. Without a folder the project is unknown. */
+  includes(folder: string | null | undefined): Promise<boolean>;
+  /** What to tell the agent about results from these folders. Empty if it has asked for one project. */
+  leftOut(folders: Iterable<string | null | undefined>): Promise<{ note?: string }>;
+}
+
+const MAX_PROJECTS_NAMED = 3;
+
+/** An integer from a tool call between `min` and `max`, else `fallback`. */
+function countArg(value: unknown, fallback: number, max: number, min = 1): number {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.min(Math.max(Math.floor(value), min), max) : fallback;
+}
+
+/** What a tool call would change. */
+interface ChangeTarget {
+  /** Empty if no project is known. */
+  roots: string[];
+  plan?: PlanBoard;
+  /** The agent that started the worker. */
+  startedBy?: string;
+}
+
+/** `plan_id` of a tool call; an empty one counts as missing. */
+function planIdArg(args: Record<string, unknown>): string | undefined {
+  const id = args.plan_id;
+  return id === undefined || id === null || id === '' ? undefined : String(id);
+}
+
+function uniqueRoots(roots: Array<string | null | undefined>): string[] {
+  return [...new Map(roots.flatMap((root) => (root ? [[pathKey(root), root] as const] : []))).values()];
+}
+
 export class McpServer {
   private deps: McpServerDeps;
-  private currentRescan: Promise<void> | null = null;
+  private readonly graphFreshness = new GraphFreshness();
 
   constructor(deps: McpServerDeps) {
     this.deps = deps;
+  }
+
+  private openFolders(): string[] {
+    return this.deps.folders?.() ?? (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath);
+  }
+
+  /** The folder to assume where none is known; none when it could be one of several projects. */
+  private defaultRoot(): string | undefined {
+    const folders = this.deps.folders?.();
+    if (!folders) return this.deps.workspaceRoot;
+    return folders.length === 1 ? folders[0] : undefined;
   }
 
   /** Wire the event search engine after the DB is initialized (called from extension.ts). */
@@ -960,46 +1150,367 @@ export class McpServer {
     this.deps.eventSearch = eventSearch;
   }
 
-  setProjectGraphStore(store: ProjectGraphStore): void {
-    this.deps.projectGraphStore = store;
-  }
-
-  /**
-   * Wire the per-project graph lifecycle. Once set, all graph MCP handlers
-   * resolve the active store via `lifecycle.getActiveStore()` at call time
-   * instead of using a fixed reference, so workspace-folder swaps land
-   * automatically.
-   */
-  setProjectGraphLifecycle(lifecycle: ProjectGraphLifecycle): void {
+  /** The project graphs, which the graph tools use. */
+  setProjectGraph(lifecycle: ProjectGraphLifecycle, scanner: ProjectGraphScanner): void {
     this.deps.projectGraphLifecycle = lifecycle;
-  }
-
-  /**
-   * Resolve the currently-active project graph store. Prefers the lifecycle
-   * (per-workspace `<folder>/.eh/graph.db`) when wired; falls back to a
-   * direct store reference for legacy callers and tests. Returns `null`
-   * when no workspace folder is open.
-   */
-  private getActiveGraphStore(): ProjectGraphStore | null {
-    if (this.deps.projectGraphLifecycle) {
-      return this.deps.projectGraphLifecycle.getActiveStore();
-    }
-    return this.deps.projectGraphStore ?? null;
-  }
-
-  setProjectGraphScanner(scanner: ProjectGraphScanner): void {
     this.deps.projectGraphScanner = scanner;
   }
 
-  setProjectGraphQueryEngine(engine: GraphQueryEngine): void {
-    this.deps.projectGraphQueryEngine = engine;
+  /**
+   * The project that a tool call means, and the folder that relative paths
+   * count from: an explicit `cwd`, else that of the agent, else the only
+   * open project. Takes the agent ID as given, like `defaultPlanFor`.
+   */
+  private async projectFor(args: Record<string, unknown>): Promise<{ root: string; cwd: string } | { error: string }> {
+    const folders = this.openFolders();
+    const given = typeof args.cwd === 'string' && args.cwd !== '' ? args.cwd : undefined;
+    const cwd = given ?? this.deps.agentStateManager.getAgent(String(args.agent_id ?? ''))?.cwd;
+    const root = cwd ? await resolveProjectRoot(cwd, folders) : null;
+    if (cwd && root) return { root, cwd };
+    if (given) return { error: `cwd is not an absolute path of a project folder: ${given}` };
+
+    const open = await this.openProjects();
+    if (open.length === 1) return { root: open[0], cwd: open[0] };
+    return {
+      error: open.length === 0
+        ? 'No project folder is open. Pass cwd with the absolute path of your project folder.'
+        : `${open.length} projects are open (${open.join(', ')}). Pass cwd with the absolute path of your project folder.`,
+    };
+  }
+
+  private async openProjects(): Promise<string[]> {
+    const folders = this.openFolders();
+    const roots = await Promise.all(folders.map((folder) => resolveProjectRoot(folder, folders)));
+    return uniqueRoots(roots);
+  }
+
+  /** The project to which a tool call writes knowledge: that of the agent, whatever the call says, if it is known. */
+  private async projectToWrite(args: Record<string, unknown>): Promise<{ root: string } | { error: string }> {
+    const cwd = this.deps.agentStateManager.getAgent(String(args.agent_id))?.cwd;
+    const own = cwd ? await resolveProjectRoot(cwd, this.openFolders()) : null;
+    return own ? { root: own } : this.projectFor(args);
+  }
+
+  /** What the agent receives when it names no plan. `cwd` is the folder that it reports with a call. */
+  async knowledgeScopeOf(agentId: string, cwd?: unknown): Promise<KnowledgeScopeOfAgent> {
+    const found = await this.projectFor({ agent_id: agentId, cwd });
+    const project = 'error' in found ? null : found.root;
+    const plan = await this.defaultPlanFor(agentId);
+    // The only active plan is the default of an agent without a folder, whatever project it has.
+    const isOwn = !plan?.projectRoot || (project !== null && sameRoot(plan.projectRoot, project));
+    const own = isOwn ? plan : this.deps.planBoardManager.getDefaultPlan(agentId, project);
+    return { project, planId: own?.id ?? NO_PLAN_ID };
+  }
+
+  // ── Access between projects ──
+
+  /** The project of the calling agent. `cwd` is only a claim, so it counts where the agent's folder tells none. */
+  private async namedProject(args: Record<string, unknown>): Promise<{ root: string; cwd: string } | null> {
+    for (const cwd of [this.deps.agentStateManager.getAgent(String(args.agent_id ?? ''))?.cwd, args.cwd]) {
+      if (typeof cwd !== 'string' || cwd === '') continue;
+      const root = await resolveFormerRoot(cwd, this.openFolders());
+      if (root) return { root, cwd };
+    }
+    return null;
+  }
+
+  /** The open projects, or without an open folder those of the plans and agents. */
+  private async knownProjects(): Promise<string[]> {
+    const open = await this.openProjects();
+    if (open.length > 0) return open;
+    const plans = this.deps.planBoardManager.getAllPlans().filter((p) => p.status !== 'archived').map((p) => p.projectRoot);
+    const agents = this.deps.agentStateManager.getAllAgents().map(({ id }) => this.namedProject({ agent_id: id }));
+    return uniqueRoots([...plans, ...(await Promise.all(agents)).map((project) => project?.root)]);
+  }
+
+  /** The project of the calling agent. An agent of unknown origin belongs to the only project. */
+  private async callerRoot(args: Record<string, unknown>): Promise<string | null> {
+    const named = await this.namedProject(args);
+    if (named) return named.root;
+    const known = await this.knownProjects();
+    return known.length === 1 ? known[0] : null;
+  }
+
+  private async sameWorkspace(a: string | null, b: string | null): Promise<boolean> {
+    // What is of unknown origin can only belong to another workspace if there are several projects.
+    if (!a || !b) return (await this.knownProjects()).length <= 1;
+    if (this.deps.sameWorkspace) {
+      if (this.deps.sameWorkspace(a, b)) return true;
+    } else {
+      const window = new WindowRegistry();
+      window.set({ windowId: '', editorName: '', extensionVersion: '', folders: this.openFolders() });
+      if (window.sameWorkspace(a, b)) return true;
+    }
+    // An open subfolder is a project of its own, but not another workspace than its repository.
+    if (!isInside(a, b) && !isInside(b, a)) return false;
+    const [repoA, repoB] = await Promise.all([resolveProjectRoot(a, []), resolveProjectRoot(b, [])]);
+    return repoA !== null && repoB !== null && sameRoot(repoA, repoB);
+  }
+
+  /**
+   * Whose results the caller gets of a tool that could return those of all
+   * projects: its own workspace, or only the project that the call names.
+   */
+  private async readScope(args: Record<string, unknown>): Promise<ReadScope | { error: string }> {
+    const wanted = typeof args.project === 'string' ? args.project.trim() : '';
+    let root: string | null;
+    let base: string | null;
+    if (wanted) {
+      const named = await this.findProject(wanted);
+      if ('error' in named) return named;
+      root = base = named.root;
+    } else {
+      const own = typeof args.cwd === 'string' && args.cwd !== '' ? await this.projectFor(args) : await this.namedProject(args);
+      if (own && 'error' in own) return own;
+      root = own?.root ?? await this.callerRoot(args);
+      base = own?.cwd ?? root;
+      if (!root && (await this.knownProjects()).length > 1) {
+        return { error: 'Several projects are known, but not yours. Pass cwd with the absolute path of your project folder, or the name of a project.' };
+      }
+    }
+
+    const roots = new Map<string, Promise<string>>();
+    const rootOf = (folder: string): Promise<string> => {
+      let found = roots.get(folder);
+      // A folder that is gone or too wide to be a project belongs to no other one.
+      if (!found) roots.set(folder, found = resolveFormerRoot(folder, this.openFolders()).then((r) => r ?? path.resolve(folder)));
+      return found;
+    };
+    const checks = new Map<string, Promise<boolean>>();
+    const check = async (folder: string | null): Promise<boolean> => {
+      const other = folder === null ? null : await rootOf(folder);
+      if (!wanted) return this.sameWorkspace(root, other);
+      return other !== null && (sameRoot(root!, other) || isInside(root!, other));
+    };
+    return {
+      base,
+      includes: (folder) => {
+        const key = folder || '';
+        let result = checks.get(key);
+        if (!result) checks.set(key, result = check(folder || null));
+        return result;
+      },
+      leftOut: async (folders) => {
+        if (wanted) return {};
+        const all = [...new Set(folders)];
+        const projects = uniqueRoots(await Promise.all(all.map((folder) => (folder ? rootOf(folder) : null))));
+        if (projects.length === 0) return all.length > 0 ? { note: 'Results without a known project are left out.' } : {};
+        const more = projects.length - MAX_PROJECTS_NAMED;
+        const names = `${projects.slice(0, MAX_PROJECTS_NAMED).join(', ')}${more > 0 ? ` and ${more} more` : ''}`;
+        return { note: `Results of other projects are left out: ${names}. Pass project to read one.` };
+      },
+    };
+  }
+
+  /** True when the agent orchestrates the plan, or was started for it or given a task in it by its orchestrator. */
+  private isAssigned(agentId: string, target: ChangeTarget): boolean {
+    if (!agentId) return false;
+    if (target.startedBy === agentId) return true;
+    const { planBoardManager, spawnRegistry } = this.deps;
+    const plans = target.plan ? [target.plan] : planBoardManager.getAllPlans()
+      .filter((p) => p.status === 'active' && target.roots.some((root) => p.projectRoot && sameRoot(root, p.projectRoot)));
+    // A link that is only a guess gives no rights.
+    const worker = spawnRegistry?.findRecord(agentId, true);
+    return plans.some(({ id, orchestratorAgentId, tasks }) => orchestratorAgentId === agentId
+      // Agents of other workspaces cannot claim a task, so the orchestrator gave it to them.
+      || tasks.some((task) => task.assignee === agentId)
+      || (!!worker && (worker.planId === id || (!!orchestratorAgentId && worker.spawnedBy === orchestratorAgentId))));
+  }
+
+  private async accessTo(target: ChangeTarget, args: Record<string, unknown>): Promise<Access> {
+    const agentRoot = await this.callerRoot(args);
+    const assigned = this.isAssigned(String(args.agent_id ?? ''), target);
+    for (const targetRoot of target.roots.length > 0 ? target.roots : [null]) {
+      const sameWorkspace = await this.sameWorkspace(agentRoot, targetRoot);
+      if (checkAccess({ agentRoot, targetRoot, sameWorkspace, assigned }) === 'change') return 'change';
+    }
+    return 'read';
+  }
+
+  private async planTarget(plan: PlanBoard): Promise<ChangeTarget> {
+    // Other folders may be open than when the plan was loaded, so the place of its file counts as well.
+    const ofFile = path.isAbsolute(plan.sourceFile) ? await resolveFormerRoot(path.dirname(plan.sourceFile), this.openFolders()) : null;
+    const roots = uniqueRoots([plan.projectRoot, ofFile]);
+    if (roots.length > 0) return { plan, roots };
+    // The plan can have been loaded before its orchestrator had reported a folder.
+    const ofOrchestrator = await this.namedProject({ agent_id: plan.orchestratorAgentId });
+    return { plan, roots: uniqueRoots([ofOrchestrator?.root]) };
+  }
+
+  private async folderTarget(folder: unknown): Promise<ChangeTarget[]> {
+    const root = typeof folder === 'string' ? await resolveFormerRoot(folder, this.openFolders()) : null;
+    return root ? [{ roots: [root] }] : [];
+  }
+
+  private async workerTarget({ cwd, planId, spawnedBy: startedBy }: SpawnedAgentInfo): Promise<ChangeTarget> {
+    const plan = planId ? this.deps.planBoardManager.getPlan(planId) : null;
+    const [target = { roots: [] }] = plan ? [await this.planTarget(plan)] : await this.folderTarget(cwd);
+    return { ...target, startedBy };
+  }
+
+  /** What a tool with the access `change` would change. Empty where the tool itself reports what is missing. */
+  private async targetsOf(name: string, args: Record<string, unknown>): Promise<ChangeTarget[]> {
+    const { agentStateManager, planBoardManager, spawnRegistry, worktreeManager } = this.deps;
+    const agentId = String(args.agent_id ?? '');
+    const planTargets = async (plan: PlanBoard | null): Promise<ChangeTarget[]> => (plan ? [await this.planTarget(plan)] : []);
+
+    switch (name) {
+      case 'eh_claim_task':
+      case 'eh_update_task':
+      case 'eh_verify_task':
+      case 'eh_retry_task':
+      case 'eh_cancel_task':
+      case 'eh_reassign_task':
+      case 'eh_auto_assign':
+      case 'eh_archive_plan':
+      case 'eh_delete_plan':
+      case 'eh_request_budget_increase':
+        return planTargets(await this.planFor(agentId, planIdArg(args)));
+
+      case 'eh_claim_orchestrator': {
+        const targets = await planTargets(await this.planFor(agentId, planIdArg(args)));
+        // Nobody else could ever take over a plan without a project and an orchestrator.
+        return targets.filter(({ roots, plan }) => roots.length > 0 || plan?.orchestratorAgentId);
+      }
+
+      case 'eh_load_plan': {
+        const file = await this.planFile(args);
+        if (!file || 'error' in file) return [];
+        const inline = await planTargets(planBoardManager.getAllPlans().find((p) => p.id === args.plan_id && p.sourceFile === 'inline') ?? null);
+        const source = normalizeSourceFile(file.absPath);
+        const loaded = planBoardManager.getAllPlans()
+          .find((p) => p.status !== 'archived' && normalizeSourceFile(p.sourceFile) === source);
+        const ofFile = loaded ? await planTargets(loaded) : file.planRoot ? [{ roots: [file.planRoot] }] : [];
+        return [...inline, ...ofFile];
+      }
+
+      case 'eh_write_shared':
+      case 'eh_delete_shared':
+        // Workspace entries are always those of the agent's own project.
+        return args.scope === 'workspace' ? [] : planTargets(await this.planFor(agentId, planIdArg(args)));
+
+      case 'eh_spawn_agent': {
+        const caller = await this.actingAgent(args);
+        const plan = await this.planFor(caller, planIdArg(args));
+        const folder = await this.workerFolder(args.cwd as string | undefined, agentStateManager.getAgent(caller)?.cwd, plan);
+        return [...await planTargets(plan), ...('error' in folder ? [] : await this.folderTarget(folder.cwd))];
+      }
+
+      case 'eh_stop_agent': {
+        const targetId = args.target_agent_id as string;
+        const agent = agentStateManager.getAgent(targetId);
+        const spawnId = spawnRegistry?.findSpawnId(targetId, { type: agent?.type, cwd: agent?.cwd });
+        const worker = spawnId ? spawnRegistry!.getSpawnedAgent(spawnId) : undefined;
+        return worker ? [await this.workerTarget(worker)] : this.folderTarget(agent?.cwd);
+      }
+
+      case 'eh_stop_all_workers':
+      case 'eh_purge_stale_agents': {
+        // These choose only what the agent may change, so they need nothing but a known agent.
+        const plan = planBoardManager.getDefaultPlan(agentId, null);
+        return plan ? planTargets(plan) : [{ roots: uniqueRoots([await this.callerRoot(args)]) }];
+      }
+
+      case 'eh_create_worktree':
+        return this.folderTarget(args.cwd);
+
+      case 'eh_remove_worktree': {
+        const worktree = worktreeManager?.getForTask(args.target_agent_id as string, args.task_id as string);
+        const plan = worktree?.planId ? planBoardManager.getPlan(worktree.planId) : null;
+        return [...await this.folderTarget(args.cwd), ...(plan ? await planTargets(plan) : await this.folderTarget(worktree?.path))];
+      }
+
+      case 'eh_build_graph':
+      case 'eh_extract_concepts':
+      case 'eh_rescan_files': {
+        const project = await this.projectFor(args);
+        return 'error' in project ? [] : [{ roots: [project.root] }];
+      }
+
+      default:
+        throw new Error(`No access rule for tool: ${name}`);
+    }
+  }
+
+  /** The answer to an agent that may not do what it asks for, or null. */
+  private async refusal(name: string, args: Record<string, unknown>): Promise<{ error: string; access: Access } | null> {
+    if (TOOL_ACCESS[name] === 'read' || TOOL_ACCESS[name] === 'open') return null;
+    for (const target of await this.targetsOf(name, args)) {
+      const access = await this.accessTo(target, args);
+      if (access === 'change') continue;
+      const error = readOnlyError({
+        agentRoot: await this.callerRoot(args),
+        isAgentKnown: (await this.namedProject(args)) !== null,
+        targetRoot: target.roots[0] ?? null,
+        plan: target.plan,
+      });
+      return { error, access };
+    }
+    return null;
+  }
+
+  /** Like `resolveAgentId`, but never an agent of another workspace, whose rights the caller would get. */
+  private async actingAgent(args: Record<string, unknown>): Promise<string> {
+    const given = args.agent_id as string;
+    const resolved = this.resolveAgentId(given);
+    if (resolved === given) return given;
+    const [caller, other] = await Promise.all([this.callerRoot(args), this.callerRoot({ agent_id: resolved })]);
+    return (await this.sameWorkspace(caller, other)) ? resolved : given;
+  }
+
+  /** The plan file that `eh_load_plan` means and the project it belongs to. Null without a path. */
+  private async planFile(
+    args: Record<string, unknown>,
+  ): Promise<{ absPath: string; planRoot: string | null } | { error: string } | null> {
+    const rawPath = typeof args.file_path === 'string' && args.file_path.trim() ? args.file_path : undefined;
+    if (!rawPath) return null;
+    const folders = this.openFolders();
+    const project = await this.namedProject(args);
+    const resolved = await resolvePlanPath(rawPath, folders, project ? { cwd: project.cwd, projectRoot: project.root } : undefined);
+    if (!resolved.ok) return { error: resolved.error };
+    const { absPath } = resolved;
+    // A file in another open folder belongs to that folder's project, not to the loader's.
+    const planRoot = project && isInside(project.root, absPath)
+      ? project.root
+      : await resolveProjectRoot(path.dirname(absPath), folders);
+    return { absPath, planRoot };
+  }
+
+  /** A project by its path or by the name of its folder. */
+  private async findProject(wanted: string): Promise<{ root: string } | { error: string }> {
+    const { sharedKnowledge, planBoardManager } = this.deps;
+    const known = uniqueRoots([
+      ...await this.openProjects(),
+      ...sharedKnowledge.getAllEntries(NO_PLAN_ID).workspace.map((e) => e.projectRoot),
+      ...planBoardManager.getAllPlans().map((p) => p.projectRoot),
+    ]);
+    if (path.isAbsolute(wanted)) {
+      // A folder that was a project while it was open can be part of another one now.
+      const root = known.find((r) => sameRoot(r, wanted)) ?? await resolveProjectRoot(wanted, this.openFolders());
+      return { root: root ?? path.resolve(wanted) };
+    }
+    const found = known.filter((root) => path.basename(root).toLowerCase() === wanted.toLowerCase());
+    if (found.length === 1) return { root: found[0] };
+    return {
+      error: found.length === 0
+        ? `Unknown project: ${wanted}. Known projects: ${known.join(', ') || 'none'}`
+        : `Several projects have the name ${wanted}. Pass the path of one: ${found.join(', ')}`,
+    };
+  }
+
+  /** The graph that a tool call means, ready to read, or what to tell the agent. */
+  private async graphFor(args: Record<string, unknown>) {
+    const project = await this.projectFor(args);
+    if ('error' in project) return project;
+    const store = await this.deps.projectGraphLifecycle?.attachIfExists(project.root);
+    return store ? { ...project, store } : { error: noGraph(project.root) };
   }
 
   setOnEvent(onEvent: (event: AgentEvent) => void): void {
     this.deps.onEvent = onEvent;
   }
 
-  setPurgeStaleAgents(purgeStaleAgents: () => string[]): void {
+  setPurgeStaleAgents(purgeStaleAgents: (among?: string[]) => string[]): void {
     this.deps.purgeStaleAgents = purgeStaleAgents;
   }
 
@@ -1042,6 +1553,104 @@ export class McpServer {
     }
 
     return rawId; // No match — return as-is
+  }
+
+  /**
+   * The plan an agent means when it names none. Takes the agent ID as given:
+   * the guess of `resolveAgentId` may be an agent of another project.
+   */
+  async defaultPlanFor(agentId: string): Promise<PlanBoard | null> {
+    const { agentStateManager, planBoardManager } = this.deps;
+    const own = planBoardManager.getDefaultPlan(agentId, null);
+    if (own) return own;
+    const cwd = agentStateManager.getAgent(agentId)?.cwd;
+    if (cwd) {
+      const root = await resolveProjectRoot(cwd, this.openFolders());
+      return planBoardManager.getDefaultPlan(agentId, root);
+    }
+    // The first tool call can arrive before any hook event has reported a cwd.
+    const active = planBoardManager.getAllPlans().filter((p) => p.status === 'active');
+    return active.length === 1 ? active[0] : null;
+  }
+
+  /** The named plan, whatever its project, else the agent's default plan. */
+  private async planFor(agentId: string, planId?: string): Promise<PlanBoard | null> {
+    return planId ? this.deps.planBoardManager.getPlan(planId) : this.defaultPlanFor(agentId);
+  }
+
+  /** Error fields for a call whose plan could not be found. */
+  private noPlan(planId?: string): { error: string; plans?: Array<{ plan_id: string; name: string; project: string | null }> } {
+    if (planId) return { error: `Plan not found: ${planId}` };
+    const plans = this.deps.planBoardManager.getAllPlans()
+      .filter((p) => p.status !== 'archived')
+      .map((p) => ({ plan_id: p.id, name: p.name, project: p.projectRoot }));
+    return {
+      error: plans.length > 0
+        ? 'You have no default plan; pass the plan_id of one of the available plans.'
+        : 'No plan loaded. Use eh_load_plan first.',
+      plans,
+    };
+  }
+
+  /**
+   * True when the agent orchestrates any plan. `isOrchestrator` also promotes
+   * the caller on the only active plan; here that plan must be the caller's,
+   * and one that it may change.
+   */
+  private async mayOrchestrate(agentId: string, plan: PlanBoard | null, args: Record<string, unknown>): Promise<boolean> {
+    const { planBoardManager } = this.deps;
+    if (planBoardManager.getAllOrchestratorAgentIds().has(agentId)) return true;
+    const active = planBoardManager.getAllPlans().filter((p) => p.status === 'active');
+    return plan !== null && active.length === 1 && active[0].id === plan.id
+      && (await this.accessTo(await this.planTarget(plan), args)) === 'change'
+      && planBoardManager.isOrchestrator(agentId, plan.id);
+  }
+
+  /**
+   * Links a session to the spawned worker it probably is, so that it can be
+   * stopped and its tasks released. The plan for which the worker was started
+   * counts only if the session names its task. An orchestrator is not taken for
+   * a worker.
+   */
+  private linkWorker(agentId: string, planId?: string, taskId?: string): void {
+    if (this.deps.planBoardManager.getAllOrchestratorAgentIds().has(agentId)) return;
+    const agent = this.deps.agentStateManager.getAgent(agentId);
+    this.deps.spawnRegistry?.linkSession(agentId, { type: agent?.type, cwd: agent?.cwd, planId, taskId });
+  }
+
+  /** Folder of a new worker. Without `given` it is in the project of the plan, or else in that of the caller. */
+  private async workerFolder(
+    given: string | undefined,
+    callerCwd: string | undefined,
+    plan: PlanBoard | null,
+  ): Promise<{ cwd: string | undefined } | { error: string }> {
+    if (given && path.isAbsolute(given)) return { cwd: given };
+    const folders = this.openFolders();
+    const callerRoot = callerCwd ? await resolveProjectRoot(callerCwd, folders) : null;
+    const planRoot = plan?.projectRoot;
+    const own = callerRoot && (!planRoot || sameRoot(callerRoot, planRoot)) ? callerCwd : undefined;
+    const base = own ?? planRoot ?? this.defaultRoot();
+    if (base) return { cwd: given ? path.resolve(base, given) : base };
+    if (!given && folders.length <= 1) return { cwd: folders[0] };
+    return { error: 'The project of the worker is not known. Pass cwd with the absolute path of its folder.' };
+  }
+
+  /** IDs of the workers that an orchestrator started or that belong to its plans or project. */
+  private async workersOf(agentId: string, registry: SpawnRegistry, args: Record<string, unknown>): Promise<string[]> {
+    const { agentStateManager, planBoardManager } = this.deps;
+    const folders = this.openFolders();
+    const rootOf = async (cwd: string | undefined): Promise<string | null> => (cwd ? resolveProjectRoot(cwd, folders) : null);
+    const own = (await rootOf(agentStateManager.getAgent(agentId)?.cwd)) ?? (await this.defaultPlanFor(agentId))?.projectRoot ?? this.defaultRoot();
+    const ids: string[] = [];
+    for (const [id, worker] of registry.getSpawnedAgents()) {
+      const { cwd, planId, spawnedBy } = worker;
+      const root = await rootOf(cwd);
+      const isOwn = spawnedBy === agentId
+        || (!!planId && planBoardManager.getPlan(planId)?.orchestratorAgentId === agentId)
+        || (!!own && !!root && sameRoot(own, root));
+      if (isOwn && (await this.accessTo(await this.workerTarget(worker), args)) === 'change') ids.push(id);
+    }
+    return ids;
   }
 
   /**
@@ -1192,7 +1801,8 @@ export class McpServer {
     try {
       const result = await this.executeTool(toolName, args);
       return this.success(req.id ?? null, {
-        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+        // Without indentation, which would cost the agent tokens.
+        content: [{ type: 'text', text: JSON.stringify(result) }],
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1202,6 +1812,12 @@ export class McpServer {
 
   private async executeTool(name: string, args: Record<string, unknown>): Promise<unknown> {
     const { lockManager, agentStateManager, fileActivityTracker, planBoardManager, messageQueue } = this.deps;
+
+    // First, because a worker may change the plan for which it was started. The
+    // link also lets eh_stop_agent(sessionId) find the underlying process later.
+    if (name === 'eh_claim_task') this.linkWorker(args.agent_id as string, planIdArg(args), args.task_id as string | undefined);
+    const refusal = await this.refusal(name, args);
+    if (refusal) return refusal;
 
     switch (name) {
       case 'eh_check_lock': {
@@ -1263,10 +1879,23 @@ export class McpServer {
       }
 
       case 'eh_file_activity': {
-        const filePath = args.file_path as string | undefined;
-        const limit = typeof args.limit === 'number' ? Math.min(args.limit, 100) : 20;
-        const entries = fileActivityTracker.query(filePath, limit);
-        return { entries };
+        const scope = await this.readScope(args);
+        if ('error' in scope) return scope;
+        const filePath = typeof args.file_path === 'string' && args.file_path ? args.file_path : undefined;
+        const since = typeof args.sinceMs === 'number' ? args.sinceMs : undefined;
+        const files = filePath && scope.base ? [filePath, path.resolve(scope.base, filePath)] : filePath ? [filePath] : undefined;
+        const own: FileActivityEntry[] = [];
+        const foreign = new Set<string | undefined>();
+        for (const entry of fileActivityTracker.query(files, since)) {
+          const ofAgent = entry.cwd ?? agentStateManager.getAgent(entry.agentId)?.cwd;
+          const ofFile = path.isAbsolute(entry.filePath) ? path.dirname(entry.filePath) : ofAgent;
+          // Also what others do to the files of this workspace, and what its agents do elsewhere.
+          if (await scope.includes(ofFile) || (ofAgent && await scope.includes(ofAgent))) own.push(entry);
+          else foreign.add(ofFile);
+        }
+        const base = new AnswerBase(scope.base);
+        const { rows, total } = fileRows(own, base, countArg(args.limit, since === undefined ? 20 : 100, 500));
+        return { ...base.header(), entries: rows, ...(total > rows.length && { more: total - rows.length }), ...await scope.leftOut(foreign) };
       }
 
       case 'eh_wait_for_unlock': {
@@ -1284,13 +1913,13 @@ export class McpServer {
       // ── Plan coordination tools ────────────────────────────────────────────
 
       case 'eh_load_plan': {
-        const rawPath = typeof args.file_path === 'string' && args.file_path.trim() ? args.file_path : undefined;
         const content = typeof args.content === 'string' ? args.content : undefined;
         const agentId = args.agent_id as string;
         const rebindId = typeof args.plan_id === 'string' && args.plan_id ? args.plan_id : undefined;
 
-        if (!rawPath && !content) {
-          throw new Error('Pass file_path (path to the plan .md inside the workspace). `content` is only a legacy fallback.');
+        const file = await this.planFile(args);
+        if (!file && !content) {
+          throw new Error('Pass file_path (path to the plan .md inside your project). `content` is only a legacy fallback.');
         }
 
         let board: PlanBoard;
@@ -1298,13 +1927,10 @@ export class McpServer {
         let applied = true;
         let absPath: string | null = null;
 
-        if (rawPath) {
-          const folders = (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath);
-          const resolved = await resolvePlanPath(rawPath, folders);
-          if (!resolved.ok) {
-            return { loaded: false, error: resolved.error };
-          }
-          absPath = resolved.absPath;
+        if (file) {
+          if ('error' in file) return { loaded: false, error: file.error };
+          const { planRoot } = file;
+          absPath = file.absPath;
           let markdown: string;
           try {
             markdown = await readPlanFile(absPath);
@@ -1314,19 +1940,19 @@ export class McpServer {
 
           const rebindTarget = rebindId ? planBoardManager.getPlan(rebindId) : null;
           if (rebindId && rebindTarget && rebindTarget.id === rebindId && rebindTarget.sourceFile === 'inline') {
-            const res = planBoardManager.rebindPlan(rebindId, markdown, absPath);
+            const res = planBoardManager.rebindPlan(rebindId, markdown, absPath, planRoot);
             if (!res.success || !res.board) return { loaded: false, error: res.error ?? 'Rebind failed' };
             board = res.board;
             diff = res.diff ?? null;
             applied = res.applied ?? true;
           } else {
-            const res = planBoardManager.loadOrMergePlan(markdown, absPath, agentId);
+            const res = planBoardManager.loadOrMergePlan(markdown, absPath, agentId, planRoot);
             board = res.board;
             diff = res.diff;
             applied = res.applied;
           }
         } else {
-          board = planBoardManager.loadPlan(content!, 'inline', agentId);
+          board = planBoardManager.loadPlan(content!, 'inline', agentId, (await this.namedProject(args))?.root);
         }
 
         // Auto-assign orchestrator role to the agent that loaded the plan
@@ -1360,10 +1986,11 @@ export class McpServer {
       }
 
       case 'eh_get_plan': {
-        const planId = args.plan_id as string | undefined;
-        const plan = planBoardManager.getPlan(planId);
+        const planId = planIdArg(args);
+        const plan = await this.planFor(args.agent_id as string, planId);
         if (!plan) {
-          return { loaded: false, message: planId ? `Plan not found: ${planId}` : 'No plan loaded. Use eh_load_plan first.' };
+          const { error, ...rest } = this.noPlan(planId);
+          return { loaded: false, message: error, ...rest };
         }
         const strArray = (v: unknown): string[] | undefined =>
           Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : undefined;
@@ -1376,11 +2003,11 @@ export class McpServer {
       }
 
       case 'eh_get_task': {
-        const planId = args.plan_id as string | undefined;
+        const planId = planIdArg(args);
         const taskId = args.task_id as string;
-        const plan = planBoardManager.getPlan(planId);
+        const plan = await this.planFor(args.agent_id as string, planId);
         if (!plan) {
-          return { found: false, error: planId ? `Plan not found: ${planId}` : 'No plan loaded' };
+          return { found: false, ...this.noPlan(planId) };
         }
         const task = taskDetail(plan, taskId);
         if (!task) return { found: false, plan_id: plan.id, error: `Task not found: ${taskId}` };
@@ -1388,11 +2015,13 @@ export class McpServer {
       }
 
       case 'eh_cancel_task': {
-        const planId = args.plan_id as string | undefined;
+        const planId = planIdArg(args);
         const taskId = args.task_id as string;
         const agentId = args.agent_id as string;
         const reason = args.reason as string;
-        const result = planBoardManager.cancelTask(planId, taskId, agentId, reason);
+        const plan = await this.planFor(agentId, planId);
+        if (!plan) return { success: false, ...this.noPlan(planId) };
+        const result = planBoardManager.cancelTask(plan.id, taskId, agentId, reason);
         if (!result.success) return { success: false, error: result.error };
         return { success: true, status: result.status, assignee: result.assignee ?? null };
       }
@@ -1418,25 +2047,15 @@ export class McpServer {
         const agentId = args.agent_id as string;
         const agentName = (args.agent_name as string) ?? agentId;
         const agentType = args.agent_type as string | undefined;
-        const planId = args.plan_id as string | undefined;
-
-        // Opportunistically link this session UUID to a recent unlinked spawn
-        // so eh_stop_agent(sessionId) can find the underlying process later.
-        const { spawnRegistry: sr } = this.deps;
-        if (sr && !sr.getSpawnIdForSession(agentId)) {
-          sr.linkSession(agentId);
-        }
+        const planId = planIdArg(args);
 
         // Auto-select best task when task_id is empty/missing
         if (!taskId || taskId.trim() === '') {
           if (!agentType) {
             throw new Error('agent_type is required when task_id is omitted (for auto-selection)');
           }
-
-          const plan = planBoardManager.getPlan(planId);
-          if (!plan) {
-            return { claimed: false, error: planId ? `Plan not found: ${planId}` : 'No plan loaded' };
-          }
+          const plan = await this.planFor(agentId, planId);
+          if (!plan) return { claimed: false, ...this.noPlan(planId) };
 
           const { roleManager: rm, agentProfiler: ap } = this.deps;
           const getMetrics = this.deps.getMetrics;
@@ -1500,7 +2119,7 @@ export class McpServer {
           const best = scored[0];
           taskId = best.task.id;
 
-          const claimResult = planBoardManager.claimTask(taskId, agentId, agentName, planId);
+          const claimResult = planBoardManager.claimTask(taskId, agentId, agentName, plan.id);
           if (!claimResult.success) {
             return { claimed: false, error: claimResult.error, plan_id: claimResult.planId, task: claimResult.task ? { id: claimResult.task.id, status: claimResult.task.status, assignee: claimResult.task.assigneeName } : undefined };
           }
@@ -1516,7 +2135,9 @@ export class McpServer {
           };
         }
 
-        const result = planBoardManager.claimTask(taskId, agentId, agentName, planId);
+        const plan = await this.planFor(agentId, planId);
+        if (!plan) return { claimed: false, ...this.noPlan(planId) };
+        const result = planBoardManager.claimTask(taskId, agentId, agentName, plan.id);
         if (!result.success) {
           return { claimed: false, error: result.error, plan_id: result.planId, task: result.task ? { id: result.task.id, status: result.task.status, assignee: result.task.assigneeName } : undefined };
         }
@@ -1528,7 +2149,7 @@ export class McpServer {
         const agentName = (args.agent_name as string) ?? agentId;
         const status = args.status as string;
         const note = args.note as string | undefined;
-        const planId = args.plan_id as string | undefined;
+        const planId = planIdArg(args);
 
         const taskIds: string[] = Array.isArray(args.task_ids)
           ? args.task_ids.filter((x): x is string => typeof x === 'string' && x !== '')
@@ -1542,7 +2163,12 @@ export class McpServer {
           throw new Error(`Invalid status: ${status}. Must be one of: ${validStatuses.join(', ')}`);
         }
 
-        return planBoardManager.updateTasks(taskIds, agentId, status as TaskStatus, note, agentName, planId);
+        const plan = await this.planFor(agentId, planId);
+        if (!plan) {
+          const missing = this.noPlan(planId);
+          return { updated: [], failed: taskIds.map((id) => ({ id, error: missing.error })), revision: 0, ...missing };
+        }
+        return planBoardManager.updateTasks(taskIds, agentId, status as TaskStatus, note, agentName, plan.id);
       }
 
       case 'eh_archive_plan': {
@@ -1600,7 +2226,7 @@ export class McpServer {
 
       case 'eh_claim_handle': {
         const agentId = this.resolveAgentId(args.agent_id as string);
-        const cwd = agentStateManager.getAgent(agentId)?.cwd ?? this.deps.workspaceRoot ?? null;
+        const cwd = agentStateManager.getAgent(agentId)?.cwd ?? this.defaultRoot() ?? null;
         // A handle is only blocked by an agent that is still running — the
         // replacement for a stopped agent takes the name back.
         const result = messageQueue.claimHandle(
@@ -1689,10 +2315,10 @@ export class McpServer {
 
       case 'eh_verify_task': {
         const taskId = args.task_id as string;
-        const planId = args.plan_id as string | undefined;
-        const plan = planBoardManager.getPlan(planId);
+        const planId = planIdArg(args);
+        const plan = await this.planFor(args.agent_id as string, planId);
         if (!plan) {
-          return { verified: false, error: planId ? `Plan not found: ${planId}` : 'No plan loaded' };
+          return { verified: false, ...this.noPlan(planId) };
         }
         const task = plan.tasks.find((t) => t.id === taskId);
         if (!task) {
@@ -1703,52 +2329,45 @@ export class McpServer {
         }
         if (!task.verifyCommand) {
           // No verify command — mark as passed by default
-          task.verificationStatus = 'passed';
-          plan.lastUpdatedAt = Date.now();
+          planBoardManager.setVerification(plan.id, taskId, 'passed');
           return { verified: true, exitCode: 0, output: 'No verify command defined — auto-passed.', verificationStatus: 'passed' };
         }
 
-        // Execute verify command
-        const cwd = this.deps.workspaceRoot ?? process.cwd();
+        const command = task.verifyCommand;
+        const cwd = plan.projectRoot ?? this.defaultRoot()
+          ?? agentStateManager.getAgent(args.agent_id as string)?.cwd ?? process.cwd();
+        const permit = await this.deps.permitVerify?.({ project: cwd, command, taskId })
+          ?? { allowed: false, error: 'Event Horizon cannot ask the user about the verify command yet. Try again in a few seconds.' };
+        if (!permit.allowed) return { verified: false, error: permit.error };
+        // The plan can have changed while the question was open.
+        const now = planBoardManager.getPlan(plan.id)?.tasks.find((t) => t.id === taskId);
+        if (now?.status !== 'done' || now.verifyCommand !== command) {
+          return { verified: false, error: 'The task changed while the user was asked about its verify command. Call eh_verify_task again.' };
+        }
         try {
-          const result = await new Promise<{ exitCode: number; output: string }>((resolve) => {
-            exec(task.verifyCommand!, { cwd, timeout: 60_000, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
-              const output = ((stdout ?? '') + (stderr ? `\n--- stderr ---\n${stderr}` : '')).slice(0, 2000);
-              if (error) {
-                // code is a string (e.g. an errno name) when the process never ran; report it as a failure.
-                resolve({ exitCode: typeof error.code === 'number' ? error.code : 1, output });
-              } else {
-                resolve({ exitCode: 0, output });
-              }
-            });
-          });
+          const result = await runVerifyCommand(command, cwd);
 
           const mtm = this.deps.modelTierManager;
           if (result.exitCode === 0) {
-            task.verificationStatus = 'passed';
-            plan.lastUpdatedAt = Date.now();
+            planBoardManager.setVerification(plan.id, taskId, 'passed');
             if (mtm && task.modelTier && task.role && task.complexity) {
               mtm.recordAttempt(task.modelTier, task.role, task.complexity, true, 0);
             }
             return { verified: true, exitCode: 0, output: result.output, verificationStatus: 'passed' };
           } else {
-            task.verificationStatus = 'failed';
             const agentId = args.agent_id as string;
-            task.notes.push({
+            planBoardManager.setVerification(plan.id, taskId, 'failed', {
               agentId,
               agentName: agentId,
               text: `Verification failed (exit ${result.exitCode}): ${result.output.slice(0, 500)}`,
-              ts: Date.now(),
             });
-            plan.lastUpdatedAt = Date.now();
             if (mtm && task.modelTier && task.role && task.complexity) {
               mtm.recordAttempt(task.modelTier, task.role, task.complexity, false, 0);
             }
             return { verified: false, exitCode: result.exitCode, output: result.output, verificationStatus: 'failed' };
           }
         } catch (err) {
-          task.verificationStatus = 'failed';
-          plan.lastUpdatedAt = Date.now();
+          planBoardManager.setVerification(plan.id, taskId, 'failed');
           return { verified: false, exitCode: -1, output: `Execution error: ${String(err)}`.slice(0, 2000), verificationStatus: 'failed' };
         }
       }
@@ -1757,25 +2376,18 @@ export class McpServer {
 
       case 'eh_retry_task': {
         const taskId = args.task_id as string;
-        const planId = args.plan_id as string | undefined;
-        const result = planBoardManager.retryTask(taskId, planId);
+        const planId = planIdArg(args);
+        const plan = await this.planFor(args.agent_id as string, planId);
+        if (!plan) return { retried: false, ...this.noPlan(planId) };
+        let escalatedModel: string | null = null;
+        const result = planBoardManager.retryTask(taskId, plan.id, (modelTier) => {
+          escalatedModel = this.deps.modelTierManager?.getNextTier(modelTier) ?? null;
+          return escalatedModel;
+        });
         if (!result.success) {
           return { retried: false, error: result.error };
         }
-
-        // Escalate model tier if ModelTierManager is available
         const task = result.task!;
-        let escalatedModel: string | null = null;
-        const mtm = this.deps.modelTierManager;
-        if (mtm && task.modelTier) {
-          const nextTier = mtm.getNextTier(task.modelTier);
-          if (nextTier) {
-            task.modelTier = nextTier;
-            escalatedModel = nextTier;
-          }
-        }
-        // Reset verification status for the retried task
-        task.verificationStatus = null;
 
         return {
           retried: true,
@@ -1790,10 +2402,10 @@ export class McpServer {
       case 'eh_recommend_task': {
         const agentId = args.agent_id as string;
         const agentType = args.agent_type as string;
-        const planId = args.plan_id as string | undefined;
-        const plan = planBoardManager.getPlan(planId);
+        const planId = planIdArg(args);
+        const plan = await this.planFor(agentId, planId);
         if (!plan) {
-          return { recommendation: null, error: 'No plan loaded' };
+          return { recommendation: null, ...this.noPlan(planId) };
         }
 
         const { roleManager: rm, agentProfiler: ap } = this.deps;
@@ -1900,7 +2512,12 @@ export class McpServer {
         const key = args.key as string;
         const value = args.value as string;
         const scope = (args.scope as 'workspace' | 'plan') ?? 'plan';
-        const planId = args.plan_id as string | undefined;
+        const planId = planIdArg(args) ?? (scope === 'workspace' ? undefined : (await this.defaultPlanFor(agentId))?.id);
+        if (scope !== 'workspace' && !planId) return { written: false, key, scope, ...this.noPlan() };
+        const project = scope === 'workspace'
+          ? await this.projectToWrite(args)
+          : { root: this.deps.planBoardManager.getPlan(planId)?.projectRoot ?? undefined };
+        if ('error' in project) return { written: false, key, scope, error: project.error };
         // Parse valid_until — accept ISO 8601 string or epoch ms
         let validUntil: number | undefined;
         if (args.valid_until) {
@@ -1910,21 +2527,26 @@ export class McpServer {
           if (!Number.isFinite(validUntil)) validUntil = undefined;
         }
         const tier = (args.tier === 'L0' || args.tier === 'L1' || args.tier === 'L2') ? args.tier : undefined;
-        const entry = sharedKnowledge.write(key, value, scope, agentName, agentId, planId, validUntil, tier);
-        return { written: true, key: entry.key, scope: entry.scope, author: entry.author, validUntil: entry.validUntil, tier: entry.tier };
+        const entry = sharedKnowledge.write(key, value, scope, agentName, agentId, planId, validUntil, tier, undefined, project.root);
+        return { written: true, key: entry.key, scope: entry.scope, project: entry.projectRoot, author: entry.author, validUntil: entry.validUntil, tier: entry.tier };
       }
 
       case 'eh_read_shared': {
         const { sharedKnowledge } = this.deps;
         const key = args.key as string | undefined;
-        const planId = args.plan_id as string | undefined;
+        const named = typeof args.project === 'string' && args.project !== '' ? await this.findProject(args.project) : undefined;
+        if (named && 'error' in named) return { entries: [], count: 0, error: named.error };
+        const own = named
+          ? { project: named.root, planId: NO_PLAN_ID }
+          : await this.knowledgeScopeOf(args.agent_id as string, args.cwd);
         const includeExpired = args.include_expired === true;
-        const entries = sharedKnowledge.read(key, planId, includeExpired);
+        const entries = sharedKnowledge.read(key, planIdArg(args) ?? own.planId, includeExpired, own.project);
         return {
           entries: entries.map((e) => ({
             key: e.key,
             value: e.value,
             scope: e.scope,
+            project: e.scope === 'workspace' ? projectOf(e) : e.projectRoot,
             author: e.author,
             updatedAt: e.updatedAt,
             validUntil: e.validUntil,
@@ -1937,8 +2559,8 @@ export class McpServer {
 
       case 'eh_get_shared_summary': {
         const { sharedKnowledge } = this.deps;
-        const planId = args.plan_id as string | undefined;
-        return { summary: sharedKnowledge.getSummary(planId) };
+        const own = await this.knowledgeScopeOf(args.agent_id as string, args.cwd);
+        return { summary: sharedKnowledge.getSummary(own.project, planIdArg(args) ?? own.planId) };
       }
 
       case 'eh_delete_shared': {
@@ -1946,8 +2568,13 @@ export class McpServer {
         const agentId = args.agent_id as string;
         const key = args.key as string;
         const scope = args.scope as 'workspace' | 'plan';
-        const planId = args.plan_id as string | undefined;
-        const deleted = sharedKnowledge.delete(key, scope, agentId, planId);
+        const planId = planIdArg(args) ?? (scope === 'workspace' ? undefined : (await this.defaultPlanFor(agentId))?.id);
+        if (scope !== 'workspace' && !planId) return { deleted: false, key, scope, ...this.noPlan() };
+        if (scope !== 'workspace') return { deleted: sharedKnowledge.delete(key, scope, agentId, planId), key, scope };
+        const project = await this.projectToWrite(args);
+        if ('error' in project) return { deleted: false, key, scope, error: project.error };
+        // The user may have assigned the agent's entry to all projects.
+        const deleted = [project.root, ALL_PROJECTS].some((p) => sharedKnowledge.delete(key, scope, agentId, undefined, p));
         return { deleted, key, scope };
       }
 
@@ -1955,10 +2582,12 @@ export class McpServer {
 
       case 'eh_claim_orchestrator': {
         const rawAgentId = args.agent_id as string;
-        const agentId = this.resolveAgentId(rawAgentId);
-        const planId = args.plan_id as string | undefined;
+        const agentId = await this.actingAgent(args);
+        const planId = planIdArg(args);
         const connectedIds = new Set(this.deps.agentStateManager.getAllAgents().map((a) => a.id));
-        const result = planBoardManager.claimOrchestrator(agentId, planId, connectedIds);
+        const plan = await this.planFor(rawAgentId, planId);
+        if (!plan) return { claimed: false, ...this.noPlan(planId) };
+        const result = planBoardManager.claimOrchestrator(agentId, plan.id, connectedIds);
         if (!result.success) {
           return { claimed: false, error: result.error };
         }
@@ -1970,11 +2599,14 @@ export class McpServer {
       }
 
       case 'eh_spawn_agent': {
-        const agentId = this.resolveAgentId(args.agent_id as string);
-        if (!planBoardManager.isOrchestrator(agentId)) {
+        const agentId = await this.actingAgent(args);
+        // Authority, runtime and cwd below are those of the resolved agent, so the plan is too.
+        const explicitPlanId = planIdArg(args);
+        const plan = await this.planFor(agentId, explicitPlanId);
+        if (!(await this.mayOrchestrate(agentId, plan, args))) {
+          if (!plan) return this.noPlan(explicitPlanId);
           // Include diagnostic info to help debug orchestrator mismatches
-          const activePlan = planBoardManager.getPlan();
-          const orchId = activePlan?.orchestratorAgentId ?? '(no plan loaded)';
+          const orchId = plan.orchestratorAgentId ?? '(none)';
           return { error: `Only the orchestrator can spawn agents. Your agent_id="${agentId}" but the orchestrator is "${orchId}". Use eh_claim_orchestrator first, then use the SAME agent_id in all subsequent calls.` };
         }
         const { spawnRegistry } = this.deps;
@@ -2010,21 +2642,21 @@ export class McpServer {
           };
         }
 
-        // Fallback chain for cwd: explicit arg → orchestrator's cwd from agent state → spawn registry's default (workspace folder)
-        let cwd = args.cwd as string | undefined;
-        if (!cwd && orchestrator?.cwd) cwd = orchestrator.cwd;
+        const folder = await this.workerFolder(args.cwd as string | undefined, orchestrator?.cwd, plan);
+        if ('error' in folder) return folder;
+        const { cwd } = folder;
 
         const model = args.model as string | undefined;
-        const planId = args.plan_id as string | undefined;
+        // Without a default plan (all archived) the worker is spawned without one.
+        const planId = explicitPlanId ?? plan?.id;
         const taskId = args.task_id as string | undefined;
         const interactive = args.interactive === true;
 
         // Budget precheck: under hard enforcement, refuse to spawn when the
         // target plan is already over budget — before spending on a new agent.
-        const budgetPlanId = planBoardManager.getPlan(planId)?.id ?? planId;
-        if (budgetPlanId && this.deps.budgetManager?.shouldHalt(budgetPlanId)) {
-          const remaining = this.deps.budgetManager.getRemaining(budgetPlanId).remaining;
-          return { error: 'budget_exceeded', planId: budgetPlanId, remaining };
+        if (planId && this.deps.budgetManager?.shouldHalt(planId)) {
+          const remaining = this.deps.budgetManager.getRemaining(planId).remaining;
+          return { error: 'budget_exceeded', planId, remaining };
         }
 
         // Sync skills before spawning
@@ -2032,13 +2664,13 @@ export class McpServer {
           await this.deps.syncSkills(agentType);
         }
 
-        const result = await spawnRegistry.spawn(agentType, { prompt, role, cwd, model, planId, taskId, interactive });
+        const result = await spawnRegistry.spawn(agentType, { prompt, role, cwd, model, planId, taskId, interactive, spawnedBy: agentId });
         return result;
       }
 
       case 'eh_stop_agent': {
-        const agentId = this.resolveAgentId(args.agent_id as string);
-        if (!planBoardManager.isOrchestrator(agentId)) {
+        const agentId = await this.actingAgent(args);
+        if (!(await this.mayOrchestrate(agentId, await this.defaultPlanFor(agentId), args))) {
           return { error: 'Only the orchestrator can stop agents.' };
         }
         const { spawnRegistry } = this.deps;
@@ -2046,20 +2678,21 @@ export class McpServer {
           return { error: 'Spawn registry not available' };
         }
         const targetAgentId = args.target_agent_id as string;
-        const result = await spawnRegistry.stop(targetAgentId);
+        const target = this.deps.agentStateManager.getAgent(targetAgentId);
+        const result = await spawnRegistry.stop(targetAgentId, { type: target?.type, cwd: target?.cwd });
         return result;
       }
 
       case 'eh_stop_all_workers': {
-        const agentId = this.resolveAgentId(args.agent_id as string);
-        if (!planBoardManager.isOrchestrator(agentId)) {
+        const agentId = await this.actingAgent(args);
+        if (!(await this.mayOrchestrate(agentId, await this.defaultPlanFor(agentId), args))) {
           return { error: 'Only the orchestrator can stop all workers.' };
         }
         const { spawnRegistry } = this.deps;
         if (!spawnRegistry) {
           return { error: 'Spawn registry not available' };
         }
-        const result = await spawnRegistry.stopAll();
+        const result = await spawnRegistry.stopAll(await this.workersOf(agentId, spawnRegistry, args));
         return result;
       }
 
@@ -2068,23 +2701,26 @@ export class McpServer {
         if (!purgeStaleAgents) {
           return { error: 'Lifecycle manager not available' };
         }
-        const purged = purgeStaleAgents();
+        const among: string[] = [];
+        for (const { id } of agentStateManager.getAllAgents()) {
+          const target = { roots: uniqueRoots([await this.callerRoot({ agent_id: id })]) };
+          if ((await this.accessTo(target, args)) === 'change') among.push(id);
+        }
+        const purged = purgeStaleAgents(among);
         return { purged, count: purged.length };
       }
 
       case 'eh_reassign_task': {
-        const agentId = this.resolveAgentId(args.agent_id as string);
-        if (!planBoardManager.isOrchestrator(agentId)) {
+        const agentId = await this.actingAgent(args);
+        const planId = planIdArg(args);
+        const board = await this.planFor(args.agent_id as string, planId);
+        if (!board) return { reassigned: false, ...this.noPlan(planId) };
+        if (!(await this.mayOrchestrate(agentId, board, args))) {
           return { error: 'Only the orchestrator can reassign tasks.' };
         }
         const taskId = args.task_id as string;
         const newAgentId = args.new_agent_id as string;
         const newAgentName = (args.new_agent_name as string) ?? newAgentId;
-        const planId = args.plan_id as string | undefined;
-        const board = planBoardManager.getPlan(planId);
-        if (!board) {
-          return { reassigned: false, error: planId ? `Plan not found: ${planId}` : 'No plan loaded' };
-        }
         const task = board.tasks.find((t) => t.id === taskId);
         if (!task) {
           return { reassigned: false, error: `Task not found: ${taskId}` };
@@ -2096,7 +2732,7 @@ export class McpServer {
         task.claimedAt = null;
         board.lastUpdatedAt = Date.now();
         // Re-claim for new agent
-        const claimResult = planBoardManager.claimTask(taskId, newAgentId, newAgentName, planId);
+        const claimResult = planBoardManager.claimTask(taskId, newAgentId, newAgentName, board.id);
         if (!claimResult.success) {
           return { reassigned: false, error: claimResult.error };
         }
@@ -2108,10 +2744,11 @@ export class McpServer {
 
       case 'eh_get_team_status': {
         const agentId = args.agent_id as string;
-        if (!planBoardManager.isOrchestrator(agentId)) {
-          return { error: 'Only the orchestrator can get team status.' };
+        const planId = planIdArg(args);
+        const board = await this.planFor(agentId, planId);
+        if (!(await this.mayOrchestrate(agentId, board, args))) {
+          return board ? { error: 'Only the orchestrator can get team status.' } : this.noPlan(planId);
         }
-        const planId = args.plan_id as string | undefined;
         const agents = this.deps.agentStateManager.getAllAgents();
         const getMetrics = this.deps.getMetrics;
         // Pull context layers per agent (CIP Phase 3) so orchestrator sees who's near limit
@@ -2119,9 +2756,7 @@ export class McpServer {
 
         const agentInfos = agents.map((a) => {
           const m = getMetrics?.(a.id);
-          const currentTask = planId
-            ? planBoardManager.getPlan(planId)?.tasks.find((t) => t.assignee === a.id && (t.status === 'claimed' || t.status === 'in_progress'))
-            : null;
+          const currentTask = board?.tasks.find((t) => t.assignee === a.id && (t.status === 'claimed' || t.status === 'in_progress'));
           const ctx = contextLayers[a.id];
           return {
             id: a.id,
@@ -2139,7 +2774,6 @@ export class McpServer {
         });
 
         let planProgress = null;
-        const board = planBoardManager.getPlan(planId);
         if (board) {
           const done = board.tasks.filter((t) => t.status === 'done').length;
           planProgress = {
@@ -2151,26 +2785,30 @@ export class McpServer {
           };
         }
 
-        return { agents: agentInfos, planProgress };
+        return { agents: agentInfos, planProgress, ...(board ? {} : this.noPlan(planId)) };
       }
 
       case 'eh_auto_assign': {
         const agentId = args.agent_id as string;
-        if (!planBoardManager.isOrchestrator(agentId)) {
+        const planId = planIdArg(args);
+        const board = await this.planFor(agentId, planId);
+        if (!board) return { assigned: [], ...this.noPlan(planId) };
+        if (!(await this.mayOrchestrate(agentId, board, args))) {
           return { error: 'Only the orchestrator can auto-assign tasks.' };
-        }
-        const planId = args.plan_id as string | undefined;
-        const board = planBoardManager.getPlan(planId);
-        if (!board) {
-          return { assigned: [], error: planId ? `Plan not found: ${planId}` : 'No plan loaded' };
         }
 
         // Use plan's configured strategy, or override via param, fallback to capability-match
         const strategy = (args.strategy as string) ?? (board.strategy !== 'manual' ? board.strategy : 'capability-match');
 
-        const agents = this.deps.agentStateManager.getAllAgents();
-        if (agents.length === 0) {
+        const connected = this.deps.agentStateManager.getAllAgents();
+        if (connected.length === 0) {
           return { assigned: [], error: 'No agents connected' };
+        }
+        const target = await this.planTarget(board);
+        const access = await Promise.all(connected.map((a) => this.accessTo(target, { agent_id: a.id })));
+        const agents = connected.filter((_, i) => access[i] === 'change');
+        if (agents.length === 0) {
+          return { assigned: [], error: 'No connected agent works in the workspace of this plan. To give a task to an agent of another workspace, name it with eh_reassign_task.' };
         }
 
         let pending = board.tasks.filter((t) => t.status === 'pending' && !t.assignee);
@@ -2302,7 +2940,7 @@ export class McpServer {
 
       case 'eh_sync_skills': {
         const agentId = args.agent_id as string;
-        if (!planBoardManager.isOrchestrator(agentId)) {
+        if (!(await this.mayOrchestrate(agentId, await this.defaultPlanFor(agentId), args))) {
           return { error: 'Only the orchestrator can sync skills.' };
         }
         const targetType = args.target_agent_type as string;
@@ -2317,20 +2955,18 @@ export class McpServer {
 
       case 'eh_heartbeat': {
         const agentId = args.agent_id as string;
-        const { heartbeatManager, spawnRegistry } = this.deps;
+        const { heartbeatManager } = this.deps;
         if (!heartbeatManager) return { error: 'Heartbeat manager not available' };
         heartbeatManager.beat(agentId);
         // Opportunistically link this session UUID to a recent unlinked spawn
         // so eh_stop_agent(sessionId) can find the underlying process later.
-        if (spawnRegistry && !spawnRegistry.getSpawnIdForSession(agentId)) {
-          spawnRegistry.linkSession(agentId);
-        }
+        this.linkWorker(agentId);
         return { status: 'alive', agent_id: agentId, timestamp: Date.now() };
       }
 
       case 'eh_create_worktree': {
         const agentId = args.agent_id as string;
-        if (!planBoardManager.isOrchestrator(agentId)) {
+        if (!(await this.mayOrchestrate(agentId, await this.defaultPlanFor(agentId), args))) {
           return { error: 'Only the orchestrator can create worktrees.' };
         }
         const { worktreeManager } = this.deps;
@@ -2349,7 +2985,7 @@ export class McpServer {
 
       case 'eh_remove_worktree': {
         const agentId = args.agent_id as string;
-        if (!planBoardManager.isOrchestrator(agentId)) {
+        if (!(await this.mayOrchestrate(agentId, await this.defaultPlanFor(agentId), args))) {
           return { error: 'Only the orchestrator can remove worktrees.' };
         }
         const { worktreeManager } = this.deps;
@@ -2368,11 +3004,11 @@ export class McpServer {
       }
 
       case 'eh_get_budget': {
-        const planId = args.plan_id as string | undefined;
+        const planId = planIdArg(args);
         const { budgetManager } = this.deps;
         if (!budgetManager) return { error: 'Budget manager not available' };
-        const board = planBoardManager.getPlan(planId);
-        if (!board) return { error: planId ? `Plan not found: ${planId}` : 'No plan loaded' };
+        const board = await this.planFor(args.agent_id as string, planId);
+        if (!board) return this.noPlan(planId);
         const summary = budgetManager.getRemaining(board.id);
         const breakdown = budgetManager.getBreakdown(board.id);
         return {
@@ -2409,10 +3045,35 @@ export class McpServer {
         if (!traceStore) return { error: 'Trace store not available' };
         const filterAgentId = args.filter_agent_id as string | undefined;
         const spanType = args.span_type as SpanType | undefined;
-        const limit = typeof args.limit === 'number' ? Math.min(args.limit, 200) : 50;
-        const spans = traceStore.getSpans(filterAgentId, spanType, limit);
-        const aggregate = traceStore.getAggregate(filterAgentId);
-        return { spans, aggregate, totalSpans: traceStore.size, openSpans: traceStore.openCount };
+        const scope = await this.readScope(args);
+        if ('error' in scope) return scope;
+        const foreign = new Set<string | undefined>();
+        const inScope = async <T extends Pick<TraceSpan, 'agentId' | 'metadata'>>(spans: readonly T[]): Promise<T[]> => {
+          const own: T[] = [];
+          for (const span of spans) {
+            if (filterAgentId && span.agentId !== filterAgentId) continue;
+            const folder = (span.metadata.cwd as string | undefined) ?? agentStateManager.getAgent(span.agentId)?.cwd;
+            if (await scope.includes(folder)) own.push(span);
+            else foreign.add(folder);
+          }
+          return own;
+        };
+        const ofType = <T extends Pick<TraceSpan, 'spanType'>>(spans: T[]): T[] => (spanType ? spans.filter((s) => s.spanType === spanType) : spans);
+        const all = await inScope(traceStore.finished());
+        const finished = ofType(all);
+        const open = ofType(await inScope(traceStore.open()));
+        const shown = finished.slice(-countArg(args.limit, 30, 200));
+        const base = new AnswerBase(scope.base);
+        for (const { agentId } of shown) {
+          const agent = agentStateManager.getAgent(agentId);
+          base.agent(agentId, { name: agent?.name, type: agent?.type });
+        }
+        const spans = spanRows(shown, base);
+        return {
+          ...base.header(), spans,
+          aggregate: traceStore.getAggregate(undefined, all), totalSpans: finished.length, openSpans: open.length,
+          ...await scope.leftOut(foreign),
+        };
       }
 
       // ── Cost insights ──────────────────────────────────────────────────────
@@ -2447,30 +3108,46 @@ export class McpServer {
         const { eventSearch } = this.deps;
         if (!eventSearch) return { error: 'Event search not available (persistence may be disabled)' };
         const query = args.query as string;
-        const limit = typeof args.limit === 'number' ? Math.min(args.limit, 200) : 50;
-        const opts: { agentId?: string; type?: string; since?: number; limit?: number } = { limit };
-        if (args.agent_id_filter) opts.agentId = args.agent_id_filter as string;
-        if (args.type) opts.type = args.type as string;
-        if (typeof args.since === 'number') opts.since = args.since;
-        const results = eventSearch.search(query, opts);
-        return { query, count: results.length, events: results };
+        const scope = await this.readScope(args);
+        if ('error' in scope) return scope;
+        // Saved calls of the knowledge tools can contain entries of another project.
+        const filter: EventSearchOptions = { hideKnowledge: true };
+        if (args.agent_id_filter) filter.agentId = args.agent_id_filter as string;
+        if (args.type) filter.type = args.type as string;
+        if (typeof args.since === 'number') filter.since = args.since;
+
+        const own: Array<string | null> = [];
+        const foreign: Array<string | null> = [];
+        for (const folder of eventSearch.workspaces?.() ?? []) ((await scope.includes(folder)) ? own : foreign).push(folder);
+        const limit = countArg(args.limit, 20, 200);
+        const offset = countArg(args.offset, 0, Number.MAX_SAFE_INTEGER, 0);
+        const ofOwn = foreign.length > 0 ? { ...filter, workspaces: own } : filter;
+        // One more than asked tells whether there are others.
+        const found = eventSearch.search(query, { ...ofOwn, limit: limit + 1, offset }) as AgentEvent[];
+        const left = foreign.length > 0 ? eventSearch.searchWorkspaces?.(query, { ...filter, workspaces: foreign }) ?? [] : [];
+
+        const base = new AnswerBase(scope.base);
+        const events = eventRows(found.slice(0, limit), base, { query, full: args.full === true });
+        return {
+          ...base.header(), count: events.length, events,
+          ...(found.length > limit && { nextOffset: offset + limit }),
+          ...await scope.leftOut(left),
+        };
       }
 
       case 'eh_extract_concepts': {
-        const projectGraphStore = this.getActiveGraphStore();
         const { isAgentExtractionEnabled } = this.deps;
-        if (!projectGraphStore) {
-          return { error: 'No workspace folder open. Open a folder in VS Code before using project-graph tools.' };
-        }
         if (isAgentExtractionEnabled && !isAgentExtractionEnabled()) {
-          return { error: 'eh_extract_concepts disabled — enable eventHorizon.projectGraph.allowAgentLLMExtraction to use this tool.' };
+          return { error: 'eh_extract_concepts disabled. Enable eventHorizon.projectGraph.allowAgentLLMExtraction to use this tool.' };
         }
+        const graph = await this.graphFor(args);
+        if ('error' in graph) return graph;
+        const { store, root: workspace } = graph;
 
         const sourceFile = args.source_file as string;
         const rawNodes = (args.nodes as Array<Record<string, unknown>>) ?? [];
         const rawEdges = (args.edges as Array<Record<string, unknown>>) ?? [];
         const confidenceFloor = typeof args.confidence_floor === 'number' ? args.confidence_floor : 0.5;
-        const workspace = this.deps.workspaceRoot;
         const now = Date.now();
 
         const fileHash = createHash('sha256').update(sourceFile).digest('hex').slice(0, 12);
@@ -2506,7 +3183,7 @@ export class McpServer {
             createdAt: now,
             updatedAt: now,
           };
-          projectGraphStore.upsertNode(node as Parameters<typeof projectGraphStore.upsertNode>[0]);
+          store.upsertNode(node as Parameters<typeof store.upsertNode>[0]);
           nodesInserted++;
         }
 
@@ -2521,13 +3198,11 @@ export class McpServer {
 
           let sourceId = labelToId.get(sourceLabel);
           if (!sourceId) {
-            const found = projectGraphStore.searchNodes(sourceLabel, { limit: 1 });
-            sourceId = found.find((n) => n.label === sourceLabel)?.id;
+            sourceId = store.getNodesByLabel(sourceLabel)[0]?.id;
           }
           let targetId = labelToId.get(targetLabel);
           if (!targetId) {
-            const found = projectGraphStore.searchNodes(targetLabel, { limit: 1 });
-            targetId = found.find((n) => n.label === targetLabel)?.id;
+            targetId = store.getNodesByLabel(targetLabel)[0]?.id;
           }
 
           if (!sourceId || !targetId) {
@@ -2546,7 +3221,7 @@ export class McpServer {
             sourceFile,
             createdAt: now,
           };
-          projectGraphStore.upsertEdge(edge as Parameters<typeof projectGraphStore.upsertEdge>[0]);
+          store.upsertEdge(edge as Parameters<typeof store.upsertEdge>[0]);
           edgesInserted++;
         }
 
@@ -2558,58 +3233,37 @@ export class McpServer {
 
       case 'eh_build_graph': {
         const { projectGraphScanner, projectGraphLifecycle, scanRegistry } = this.deps;
-        if (!projectGraphScanner) {
-          return { error: 'project graph scanner not available — extension activation may have skipped wiring' };
+        if (!projectGraphLifecycle || !projectGraphScanner) {
+          return { error: NO_GRAPHS };
         }
         if (!scanRegistry) {
           return { error: 'scan registry not wired — extension activation incomplete' };
         }
-        if (projectGraphLifecycle && !projectGraphLifecycle.getActiveWorkspace()) {
-          return { error: 'No workspace folder open. Open a folder in VS Code before running /eh:optimize-context.' };
-        }
+        const project = await this.projectFor(args);
+        if ('error' in project) return project;
+        const { root } = project;
         // Reuse an in-flight scan instead of spawning a duplicate. Idempotent
         // for callers that retry on slow networks or accidentally double-fire.
-        const existing = scanRegistry.findRunning();
+        const existing = scanRegistry.findRunning(root);
         if (existing) {
           return {
             scanId: existing.scanId,
             status: 'started',
+            project: root,
             note: 'A scan is already in progress; returning the existing scanId.',
           };
         }
-        const handle = scanRegistry.start();
-        // Background scan. We deliberately don't await — return the scanId
-        // immediately so the JSON-RPC call completes within the slow-client
-        // timeout. The skill polls eh_scan_status until done.
-        void (async (): Promise<void> => {
-          try {
-            // openForBuild starts with a fresh empty DB so a re-run produces
-            // a clean rebuild (no stale rows for renamed/deleted files).
-            if (projectGraphLifecycle) {
-              const folder = projectGraphLifecycle.getActiveWorkspace();
-              if (folder) await projectGraphLifecycle.openForBuild(folder);
-            }
-            // Wrap the scanner's vscode.Progress callback so we mirror progress
-            // into the registry handle. The scanner reports once per file.
-            const progress = {
-              report: (_value: { message?: string; increment?: number }): void => {
-                scanRegistry.incrementProcessed(handle.scanId);
-              },
-            };
-            const summary = await projectGraphScanner.scanWorkspace(progress, { force: true });
-            scanRegistry.setFilesMatched(handle.scanId, summary.filesMatched);
-            if (projectGraphLifecycle) {
-              // Flush synchronously so a fast dev-host reload after
-              // /eh:optimize-context doesn't lose the just-built graph.
-              projectGraphLifecycle.flush();
-              projectGraphLifecycle.notifyDataChange();
-            }
-            scanRegistry.finish(handle.scanId, summary);
-          } catch (err) {
-            scanRegistry.fail(handle.scanId, err instanceof Error ? err.message : String(err));
-          }
-        })();
-        return { scanId: handle.scanId, status: 'started' };
+        const handle = scanRegistry.start(root);
+        // The scanner reports once per file.
+        const progress = { report: (): void => scanRegistry.incrementProcessed(handle.scanId) };
+        // Not awaited: the answer must not wait for the scan. Agents ask for its status.
+        projectGraphLifecycle.build(root, (store, signal) =>
+          projectGraphScanner.scanWorkspace({ root, folders: [root], store, signal }, progress, { force: true }),
+        ).then(
+          (summary) => scanRegistry.finish(handle.scanId, summary),
+          (err: unknown) => scanRegistry.fail(handle.scanId, err instanceof Error ? err.message : String(err)),
+        );
+        return { scanId: handle.scanId, status: 'started', project: root };
       }
 
       case 'eh_scan_status': {
@@ -2621,10 +3275,15 @@ export class McpServer {
         if (!scanId) return { error: 'scan_id is required' };
         const handle = scanRegistry.get(scanId);
         if (!handle) {
-          return { error: `Unknown scanId: ${scanId} (it may have been evicted; start a new scan).` };
+          return {
+            scanId,
+            status: 'failed',
+            error: `Unknown scanId: ${scanId}. The window that ran the scan may have been closed, which ends the scan and keeps the previous graph. Start a new scan with eh_build_graph.`,
+          };
         }
         return {
           scanId: handle.scanId,
+          project: handle.root,
           status: handle.status,
           filesProcessed: handle.filesProcessed,
           filesMatched: handle.filesMatched,
@@ -2635,67 +3294,31 @@ export class McpServer {
       }
 
       case 'eh_query_graph': {
-        const engine = this.deps.projectGraphQueryEngine;
-        if (!engine) {
-          return { ok: false, message: 'No project graph yet — invoke /eh:optimize-context to build one.' };
-        }
-        if (!engine.hasActiveStore()) {
-          return { ok: false, message: 'No workspace folder open. Open a folder in VS Code before using project-graph tools.' };
-        }
-
-        const op = args.op as string;
-        const nodeId = args.node_id as string | undefined;
-        const sourceId = args.source_id as string | undefined;
-        const targetId = args.target_id as string | undefined;
-        const filePath = args.file_path as string | undefined;
-        const queryStr = args.query as string | undefined;
-        const depth = typeof args.depth === 'number' ? args.depth : undefined;
-        const limit = typeof args.limit === 'number' ? args.limit : undefined;
-        const sinceMs = typeof args.since_ms === 'number' ? args.since_ms : undefined;
-        const nodeType = args.type as GraphNodeType | undefined;
-        const tag = args.tag as 'EXTRACTED' | 'INFERRED' | 'AMBIGUOUS' | undefined;
-        const relationTypes = Array.isArray(args.relation_types)
-          ? (args.relation_types as RelationType[])
-          : undefined;
-        const direction = args.direction as 'in' | 'out' | 'both' | undefined;
-
-        switch (op) {
-          case 'search':
-            if (!queryStr) return { error: 'query is required for op=search' };
-            return engine.search(queryStr, { type: nodeType, tag, limit: limit ?? 25 });
-          case 'callers':
-            if (!nodeId) return { error: 'node_id is required for op=callers' };
-            return engine.callers(nodeId, depth ?? 2);
-          case 'callees':
-            if (!nodeId) return { error: 'node_id is required for op=callees' };
-            return engine.callees(nodeId, depth ?? 2);
-          case 'neighbors':
-            if (!nodeId) return { error: 'node_id is required for op=neighbors' };
-            return engine.neighbors(nodeId, { relationTypes, direction: direction ?? 'both', limit: limit ?? 50 });
-          case 'path':
-            if (!sourceId) return { error: 'source_id is required for op=path' };
-            if (!targetId) return { error: 'target_id is required for op=path' };
-            return engine.shortestPath(sourceId, targetId, { maxDepth: depth ?? 6, relationTypes });
-          case 'explain':
-            if (!nodeId) return { error: 'node_id is required for op=explain' };
-            return engine.explain(nodeId);
-          case 'recent_activity':
-            if (!filePath) return { error: 'file_path is required for op=recent_activity' };
-            return engine.recentActivity(filePath, sinceMs ?? Date.now() - 24 * 60 * 60 * 1000);
-          default:
-            return { error: `Unknown op: ${op}` };
-        }
+        const graph = await this.graphFor(args);
+        if ('error' in graph) return { ok: false, message: graph.error };
+        const text = (name: string): string | undefined => (typeof args[name] === 'string' ? args[name] as string : undefined);
+        const number = (name: string): number | undefined => (Number.isFinite(args[name]) ? args[name] as number : undefined);
+        const { answer, files } = answerGraphQuestion(graph.store, new GraphQueryEngine(graph.store), graph.root, {
+          op: String(args.op),
+          query: text('query'),
+          nodeId: text('node_id'),
+          sourceId: text('source_id'),
+          targetId: text('target_id'),
+          filePath: text('file_path'),
+          sinceMs: number('since_ms'),
+          depth: number('depth'),
+          type: text('type') as GraphNodeType | undefined,
+          tag: text('tag') as GraphTag | undefined,
+          limit: number('limit'),
+          offset: number('offset'),
+          relationTypes: Array.isArray(args.relation_types) ? (args.relation_types as RelationType[]) : undefined,
+          direction: text('direction') as Direction | undefined,
+        });
+        const note = staleNote(graph.store, await this.graphFreshness.changedFiles(graph.store), files);
+        return { ...answer, ...(note && { stale: note }) };
       }
 
       case 'eh_curate_context': {
-        const engine = this.deps.projectGraphQueryEngine;
-        if (!engine) {
-          return { ok: false, message: 'No project graph yet — invoke /eh:optimize-context to build one.' };
-        }
-        if (!engine.hasActiveStore()) {
-          return { ok: false, message: 'No workspace folder open. Open a folder in VS Code before using project-graph tools.' };
-        }
-
         const taskDescription = args.task_description as string | undefined;
         if (!taskDescription) return { error: 'task_description is required' };
 
@@ -2705,21 +3328,32 @@ export class McpServer {
         const includeKnowledge = typeof args.include_knowledge === 'boolean' ? args.include_knowledge : undefined;
 
         const { ContextCurator } = await import('./projectGraph/contextCurator.js');
-        const curator = new ContextCurator(engine);
-        if (this.deps.fileReadCache) curator.setFileReadCache(this.deps.fileReadCache);
-        return curator.curate({ taskDescription, tokenBudget, seedFiles, includeActivity, includeKnowledge });
+        const graph = await this.graphFor(args);
+        if ('error' in graph) return { ok: false, message: graph.error };
+        const { store, root } = graph;
+        const changed = await this.graphFreshness.changedFiles(store);
+        return new ContextCurator(new GraphQueryEngine(store), store, root, this.deps.fileReadCache).curate({
+          taskDescription, tokenBudget, seedFiles, includeActivity, includeKnowledge,
+          note: (files) => staleNote(store, changed, files),
+        });
       }
 
       case 'eh_get_cached_read': {
-        const path = args.path as string;
-        const entry = this.deps.fileReadCache?.get(path);
-        if (!entry) {
-          return { found: false };
-        }
+        const scope = await this.readScope(args);
+        if ('error' in scope) return { found: false, ...scope };
+        const given = args.path as string;
+        const file = scope.base ? path.resolve(scope.base, given) : given;
+        const entry = this.deps.fileReadCache?.get(given) ?? this.deps.fileReadCache?.get(file);
+        if (!entry) return { found: false };
+        const folder = path.dirname(entry.path);
+        if (!(await scope.includes(folder))) return { found: false, ...await scope.leftOut([folder]) };
         return {
           found: true,
-          path: entry.path,
-          content: entry.content,
+          ...filePart(
+            entry.content,
+            typeof args.offset === 'number' ? args.offset : undefined,
+            typeof args.limit === 'number' ? args.limit : undefined,
+          ),
           tokenEstimate: entry.tokenEstimate,
           mtimeMs: entry.mtimeMs,
           readers: [...entry.readers],
@@ -2728,37 +3362,23 @@ export class McpServer {
 
       case 'eh_rescan_files': {
         const { projectGraphScanner, projectGraphLifecycle } = this.deps;
-        if (!projectGraphScanner) {
-          return { error: 'project graph scanner not available — extension activation may have skipped wiring' };
+        if (!projectGraphLifecycle || !projectGraphScanner) {
+          return { error: NO_GRAPHS };
         }
+        const project = await this.projectFor(args);
+        if ('error' in project) return { ok: false, ...project };
+        const { root, cwd } = project;
 
-        if (projectGraphLifecycle) {
-          const folder = projectGraphLifecycle.getActiveStore();
-          if (!folder) {
-            return { ok: false, error: 'No workspace folder open. Open a folder before rescanning.' };
-          }
-        }
-
-        const paths = Array.isArray(args.paths) ? (args.paths as string[]) : [];
+        const paths = Array.isArray(args.paths) ? args.paths.map((p) => path.resolve(cwd, String(p))) : [];
         const sinceMs = typeof args.sinceMs === 'number' ? args.sinceMs : undefined;
 
-        // Serialize concurrent calls: wait for pending rescan, then run this one.
-        // Promise chain: second call waits for first to complete.
-        const rescanPromise = (async () => {
-          if (this.currentRescan) {
-            await this.currentRescan;
-          }
-          try {
-            return await projectGraphScanner.rescanFiles(paths, { sinceMs });
-          } finally {
-            this.currentRescan = null;
-          }
-        })();
-
-        this.currentRescan = rescanPromise.then(() => undefined);
-
         try {
-          return await rescanPromise;
+          const summary = await projectGraphLifecycle.update(root, async (store, signal) => {
+            const result = await projectGraphScanner.rescanFiles({ root, folders: [root], store, signal }, paths, { sinceMs });
+            this.graphFreshness.forget(store);
+            return result;
+          });
+          return summary ?? { ok: false, error: noGraph(root) };
         } catch (err) {
           return { error: `Rescan failed: ${(err as Error).message ?? String(err)}` };
         }
